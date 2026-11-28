@@ -16,6 +16,12 @@ const STEPS = ['import', '2dpreview', 'link2d', '3dconfig', '3dpreview', 'bench'
 const MIRROR = '.lumiscore-entry-legacy'
 const OUT = 'lumiscore-legacy'
 
+// 降级包只产 legacy chunk（renderModernChunks: false）：
+// plugin-legacy 的“现代浏览器探测”片段（import'data:text/javascript,if(!import.meta.resolve)throw …'）
+// 只在同时出现代 chunk 时插入，入口 chunk 开头那句 __vite_legacy_guard 同理。
+// 老内核（Chrome 8x / 部分安卓 WebView）没有 import.meta.resolve，一抛就停在那儿，
+// 所以这里干脆不出 module 脚本：插进来的全是普通脚本，任何内核都直接跑 SystemJS 降级包。
+
 const flowMirror = (root: string): Plugin => ({
   name: 'lumiscore-flow-mirror-legacy',
   apply: 'build',
@@ -67,13 +73,11 @@ export default defineConfig({
   plugins: [
     flowMirror(process.cwd()),
     legacy({
+      // 只产 legacy chunk：页面上不再有 type="module" 脚本，也就没有 import.meta.resolve 探测。
+      renderModernChunks: false,
       // 降级 chunk：老 Android WebView / 旧 Safari 也能跑
       targets: ['chrome >= 49', 'ios >= 10', 'ie >= 11'],
       additionalLegacyPolyfills: ['regenerator-runtime/runtime'],
-      // 关键：插件会用 modernTargets 覆盖 build.target，且映射到 esbuild 目标。
-      // 'ie 11' 会被映射成 esbuild 不认的目标、实际不降级；'chrome 49' 能真正
-      // 把 ?. / ?? / async 等 ES2017+ 语法降下来，现代 chunk 稳定停在 es2015 级。
-      modernTargets: 'chrome 49',
     }),
   ],
   resolve: {
@@ -84,6 +88,8 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     target: 'es2015',
+    // import map 是 Vite 8 的实验特性（依赖 import.meta.resolve），老内核没有该 API，强制关掉。
+    chunkImportMap: false,
     rollupOptions: {
       input: {
         root: 'deploy/index.html',
