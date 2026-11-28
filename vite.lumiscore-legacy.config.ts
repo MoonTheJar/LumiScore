@@ -52,7 +52,7 @@ const flowMirror = (root: string): Plugin => ({
     }
     const rootHtml = join(out, 'deploy', 'index.html')
     if (existsSync(rootHtml)) {
-      const html = readFileSync(rootHtml, 'utf8').replaceAll('../assets/', 'assets/')
+      const html = readFileSync(rootHtml, 'utf8').replaceAll('../assets/', './assets/')
       writeFileSync(join(out, 'index.html'), html)
       rmSync(rootHtml, { force: true })
       rmSync(join(out, 'deploy'), { recursive: true })
