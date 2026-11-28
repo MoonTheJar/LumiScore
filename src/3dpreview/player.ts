@@ -61,7 +61,7 @@ export interface PlayerCallbacks {
 // ── MIDI 解析（照抄 midee src/core/midi/parser.ts） ───────────────
 /**
  * 播放源选择：默认标准 MIDI（XML 生成）；用户在设置里显式选择后才用原始 MIDI。
- * 原 MIDI 永远不用于连线 / 3D 计算（量化往返会拉伸演奏事件）。
+ * 第五页球段与点亮使用当前播放源的真实事件时间戳。
  */
 export function playbackMidiB64(): string | null {
   const std = sessionStorage.getItem('midee.midi')

@@ -1,5 +1,6 @@
 /* ── 首屏令牌副本（boot-time tokens）──────────────────────────
-   真源是 src/shell/shell.css 顶部那段。这里只复制「第一帧就要用」的部分，
+   真源是 src/shell/shell.css 顶部那段（色值源：shared/theme-atlas 的 dailan 默认主题）。
+   这里只复制「第一帧就要用」的部分，
    由 <link> 在各流程页 head 里最先加载（体积很小，阻塞也无所谓）。
 
    为什么要有这份文件：外壳样式原本只由 JS 注入（shell.ts 里 import './shell.css'），
@@ -12,18 +13,23 @@
    所以不依赖 <link> 的先后顺序，将来某天没跟上改动也只影响第一帧，不会改到成品外观。 */
 
 :root[data-boot='1'] {
-  --sh-bg: #f4f6f9;
-  --sh-surface: #ffffff;
-  --sh-surface-2: #f7f8fa;
-  --sh-surface-3: #eef1f5;
-  --sh-border: #e5e8ee;
-  --sh-border-strong: #d3d8e2;
-  --sh-text: #141922;
-  --sh-muted: #69727f;
-  --sh-faint: #9aa2ad;
-  --sh-accent: #2f6bff;
-  --sh-accent-soft: #eaf0ff;
-  --sh-accent-text: #ffffff;
+  --sh-bg: #e9f0f9;
+  --sh-surface: #fbfdff;
+  --sh-surface-2: #eef3fa;
+  --sh-surface-3: #dee6f1;
+  --sh-border: #cfd9e7;
+  --sh-border-strong: #dfe6ef;
+  --sh-text: #242c37;
+  --sh-muted: #535b67;
+  --sh-faint: #808791;
+  --sh-accent: #4073bd;
+  --sh-accent-hover: #3264ac;
+  --sh-accent-pressed: #28579a;
+  --sh-accent-soft: #ddebff;
+  --sh-accent-text: #f8fafd;
+  --sh-accent-text-2: #29528d;
+  --sh-topbar: #f6f9fe;
+  --sh-bottombar: #f2f6fd;
   --sh-danger: #d63c3c;
   --sh-ok: #17a35c;
   --sh-shadow-1: 0 1px 2px rgba(16, 24, 40, 0.05);
@@ -38,18 +44,23 @@
 }
 
 :root[data-boot='1'][data-theme='dark'] {
-  --sh-bg: #0b0d13;
-  --sh-surface: #14181f;
-  --sh-surface-2: #191e27;
-  --sh-surface-3: #212734;
-  --sh-border: #262c38;
-  --sh-border-strong: #333a49;
-  --sh-text: #e6e9f0;
-  --sh-muted: #98a1b0;
-  --sh-faint: #6f7887;
-  --sh-accent: #7aa2ff;
-  --sh-accent-soft: #1b2740;
-  --sh-accent-text: #0b0d13;
+  --sh-bg: #0d1015;
+  --sh-surface: #20252c;
+  --sh-surface-2: #15191f;
+  --sh-surface-3: #070a0e;
+  --sh-border: #333a44;
+  --sh-border-strong: #292e35;
+  --sh-text: #dbe0e8;
+  --sh-muted: #9ea5af;
+  --sh-faint: #6e737c;
+  --sh-accent: #89b8fc;
+  --sh-accent-hover: #a2c8ff;
+  --sh-accent-pressed: #7ba9ee;
+  --sh-accent-soft: #22334b;
+  --sh-accent-text: #0e1a2b;
+  --sh-accent-text-2: #a6c8fa;
+  --sh-topbar: #1c2026;
+  --sh-bottombar: #171b22;
   --sh-danger: #ff7a7a;
   --sh-ok: #4ad295;
   --sh-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);

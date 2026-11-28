@@ -32,8 +32,8 @@ export class WaterSurface {
   enabled = true
 
   constructor(opts: WaterOptions) {
-    const tw = opts.textureWidth ?? 1024
-    const th = opts.textureHeight ?? 1024
+    const tw = opts.textureWidth ?? 512
+    const th = opts.textureHeight ?? 512
     this.segX = 120
     this.segZ = 24
     const geo = new THREE.PlaneGeometry(opts.width, opts.depth, this.segX, this.segZ)

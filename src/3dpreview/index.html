@@ -952,13 +952,18 @@
         </div>
         <div class="cam-row cam-row--slide" data-i18n-title="cam.tol.hint" title="0=不居中（纯时间轴）；越大越允许球偏离画面中心再拉回">
           <span data-i18n="cam.tol">居中容忍度</span>
-          <input id="camTolSlide" type="range" min="0" max="10" step="0.1" value="1.5" />
-          <input id="camTol" type="number" min="0" max="10" step="0.1" value="1.5" />
+          <input id="camTolSlide" type="range" min="0" max="0.25" step="0.01" value="0.08" />
+          <input id="camTol" type="number" min="0" max="0.25" step="0.01" value="0.08" />
         </div>
-        <div class="cam-row cam-row--slide" data-i18n-title="cam.off.hint" title="球停在中心线多远的地方（世界单位）：正=焦点超前，球偏左；负=焦点滞后，球偏右">
-          <span data-i18n="cam.off">居中偏移</span>
-          <input id="camOffSlide" type="range" min="-10" max="10" step="0.1" value="0" />
-          <input id="camOff" type="number" min="-10" max="10" step="0.1" value="0" />
+        <div class="cam-row cam-row--slide" data-i18n-title="cam.off.hint" title="地面 X 轴焦点偏移：正=沿谱长向右，负=向左；随相机高度自动缩放">
+          <span data-i18n="cam.off">水平偏移</span>
+          <input id="camOffSlide" type="range" min="-1" max="1" step="0.05" value="0" />
+          <input id="camOff" type="number" min="-1" max="1" step="0.05" value="0" />
+        </div>
+        <div class="cam-row cam-row--slide" data-i18n-title="cam.offY.hint" title="地面 Y 轴焦点偏移：正=向高音谱面上方，负=向低音谱面下方；随相机高度自动缩放">
+          <span data-i18n="cam.offY">上下偏移</span>
+          <input id="camOffYSlide" type="range" min="-1" max="1" step="0.05" value="0" />
+          <input id="camOffY" type="number" min="-1" max="1" step="0.05" value="0" />
         </div>
         <div class="cam-row cam-row--slide">
           <span data-i18n="cam.radius">高度 r</span>

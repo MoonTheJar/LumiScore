@@ -5,6 +5,8 @@
 //   4. 注入音符唯一 id（正确内容；供连线页/3D 锚定符头）
 // 每一步产出分级日志，交由导入弹窗按 无法处理错误 / 自动矫正 / 反复展开 / 正确内容 展示。
 
+import { t } from '../shell/i18n'
+
 export type LogLevel = 'fatal' | 'auto' | 'repeat' | 'ok'
 
 export interface PreprocessResult {
@@ -72,10 +74,10 @@ export function ensureNoteTypes(xml: string): string {
 export function verovioProbe(tk: VerovioLike, xml: string): string | null {
   try {
     const ok = tk.loadData(xml)
-    if (!ok) return 'Verovio 拒绝加载该乐谱（结构异常）'
+    if (!ok) return t('imp.vrv.reject')
     return null
   } catch (err) {
-    return `Verovio 无法解析：${String(err).slice(0, 160)}`
+    return t('imp.vrv.parse', { err: String(err).slice(0, 160) })
   }
 }
 
@@ -101,7 +103,7 @@ function durToType(beats: number): { type: string; dots?: number } {
 function tagNoteIds(xml: string, autoLog: string[], okLog: string[]): string {
   const doc = new DOMParser().parseFromString(xml, 'application/xml')
   const pe = doc.getElementsByTagName('parsererror')[0]
-  if (pe) throw new Error('XML 解析失败：' + pe.textContent?.slice(0, 120))
+  if (pe) throw new Error(t('imp.xml.parseFail', { err: pe.textContent?.slice(0, 120) ?? '' }))
   let k = 0
   let graceFixed = 0
   let typeFixed = 0
@@ -148,9 +150,9 @@ function tagNoteIds(xml: string, autoLog: string[], okLog: string[]): string {
       }
     }
   }
-  if (graceFixed) autoLog.push(`为 ${graceFixed} 个装饰音补 0 时长，避免后续音符时序被整体推迟`)
-  if (typeFixed) autoLog.push(`为 ${typeFixed} 个缺少时值类型（<type>）的音符自动补全，符杆/符尾渲染恢复正常`)
-  okLog.push(`已标注 ${k} 个音符身份（用于连线与 3D 锚定）`)
+  if (graceFixed) autoLog.push(t('imp.ac.grace', { n: graceFixed }))
+  if (typeFixed) autoLog.push(t('imp.ac.type', { n: typeFixed }))
+  okLog.push(t('imp.ac.ids', { n: k }))
   return new XMLSerializer().serializeToString(doc)
 }
 
@@ -232,7 +234,11 @@ function expandRepeats(xml: string, log: string[]): string {
       if ((m.dacapo || (m.dalsegno && segnoIdx >= 0)) && !jumped) {
         jumped = true
         i = m.dacapo ? 0 : segnoIdx
-        log.push(`${m.dacapo ? 'D.C.' : 'D.S.'} 跳转：回到第 ${i + 1} 小节${infos.some((x) => x.fine) ? '（至 Fine）' : ''}`)
+        log.push(t('imp.rep.jump', {
+          ds: m.dacapo ? 'D.C.' : 'D.S.',
+          n: i + 1,
+          fine: infos.some((x) => x.fine) ? t('imp.rep.toFine') : '',
+        }))
         continue
       }
       if (jumped && m.fine) break
@@ -249,7 +255,7 @@ function expandRepeats(xml: string, log: string[]): string {
     }
     if (!order.length || order.length === measures.length) continue
     expanded = true
-    log.push(`反复段落展开：小节 ${measures.length} → ${order.length}（展开后谱面单向演奏，不再显示反复记号）`)
+    log.push(t('imp.rep.expand', { a: measures.length, b: order.length }))
     const frag = doc.createDocumentFragment()
     order.forEach((idx, k) => {
       const clone = infos[idx]!.el.cloneNode(true) as Element
@@ -282,11 +288,11 @@ function expandRepeats(xml: string, log: string[]): string {
 export function checkXmlStructure(rawXml: string): string[] {
   const probe = new DOMParser().parseFromString(rawXml, 'application/xml')
   const parseErr = probe.getElementsByTagName('parsererror')[0]
-  if (parseErr) return ['不是合法的 XML 文件：' + (parseErr.textContent ?? '').slice(0, 160)]
+  if (parseErr) return [t('imp.struct.notXml', { err: (parseErr.textContent ?? '').slice(0, 160) })]
   const parts = Array.from(probe.getElementsByTagName('part'))
-  if (!parts.length) return ['XML 中没有找到 <part>（不是有效的 MusicXML 乐谱）']
+  if (!parts.length) return [t('imp.struct.noPart')]
   const noteCount = parts.reduce((n, p) => n + p.getElementsByTagName('note').length, 0)
-  if (!noteCount) return ['乐谱中没有任何音符（<note>），无法处理']
+  if (!noteCount) return [t('imp.struct.noNote')]
   return []
 }
 
@@ -327,7 +333,7 @@ export function preprocessScore(rawXml: string, tk: VerovioLike): PreprocessResu
   const noteCount = Array.from(probe.getElementsByTagName('part')).reduce(
     (n, p) => n + p.getElementsByTagName('note').length, 0,
   )
-  ok.push(`结构校验通过：${partCount} 个声部、${noteCount} 个音符`)
+  ok.push(t('imp.struct.ok', { parts: partCount, notes: noteCount }))
 
   const ac = autocorrectXml(rawXml)
   fatal.push(...ac.fatal)
@@ -340,7 +346,7 @@ export function preprocessScore(rawXml: string, tk: VerovioLike): PreprocessResu
   const finalXml = ep.repeat.length ? autocorrectXml(ep.xml).xml : ep.xml
   const err = verovioProbe(tk, finalXml)
   if (err) fatal.push(err)
-  else ok.push('渲染引擎校验通过，乐谱可以正常显示')
+  else ok.push(t('imp.vrv.ok'))
 
   return { xml: finalXml, fatal, auto, repeat, ok }
 }

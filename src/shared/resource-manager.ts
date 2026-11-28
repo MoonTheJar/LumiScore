@@ -15,7 +15,7 @@
 //   - download: 取一个资源，返回 { value, bytes }（value 存进 IndexedDB）
 //   - inUse:    该资源当前是否被场景占用（决定状态显示「使用中/闲置中」）
 
-export type ResCategory = 'soundfont' | 'texture' | 'font' | 'piano'
+export type ResCategory = 'soundfont' | 'texture' | 'font' | 'piano' | 'score'
 export type ResStatus = 'idle' | 'queued' | 'downloading' | 'done' | 'failed' | 'error'
 
 export interface ResState {
@@ -26,6 +26,8 @@ export interface ResState {
   label?: string
   /** 折叠分类名（来自目录） */
   group?: string
+  /** 分类英文名；语言切换时优先使用，避免英文界面混入中文分组 */
+  groupEn?: string
   status: ResStatus
   progress: number
   bytes: number
@@ -41,6 +43,8 @@ export interface ResDef {
   label?: string
   /** 折叠分类名（可选，如「钢琴」「Wood」） */
   group?: string
+  /** 折叠分类英文名（可选） */
+  groupEn?: string
 }
 
 export interface CategoryDriver {
@@ -128,6 +132,8 @@ function applyDef(s: ResState, def: ResDef): void {
   else delete s.label
   if (def.group) s.group = def.group
   else delete s.group
+  if (def.groupEn) s.groupEn = def.groupEn
+  else delete s.groupEn
 }
 
 export function registerCategory(cat: ResCategory, driver: CategoryDriver): void {
@@ -320,6 +326,43 @@ async function runDownload(id: string): Promise<void> {
   } finally {
     emit()
   }
+}
+
+/** 直接落库一个资源（自定义导入等不经过下载队列的场景）：
+ *  写 IndexedDB + meta + 内存 state（status done）+ emit。
+ *  实现与 runDownload 成功段保持一致。 */
+export async function storeCustomResource(
+  id: string,
+  cat: ResCategory,
+  name: string,
+  value: unknown,
+  bytes: number,
+): Promise<void> {
+  const driver = drivers.get(cat)
+  await dbPut(id, value)
+  const updatedAt = Date.now()
+  const meta = loadMeta()
+  meta[id] = { category: cat, name, bytes, downloadedAt: updatedAt }
+  saveMeta(meta)
+  const existing = states.get(id)
+  if (existing) {
+    existing.category = cat
+    existing.name = name
+    existing.status = 'done'
+    existing.progress = 100
+    existing.bytes = bytes
+    existing.inUse = driver?.inUse?.(id) ?? false
+    existing.updatedAt = updatedAt
+    delete existing.error
+  } else {
+    states.set(id, {
+      id, category: cat, name,
+      status: 'done', progress: 100, bytes,
+      inUse: driver?.inUse?.(id) ?? false, updatedAt,
+    })
+  }
+  driver?.activate?.(id, value)
+  emit()
 }
 
 /** 重新下载：先删再下 */

@@ -8,7 +8,7 @@ import {
   getAutoPoll, getAutoSoundfont, getDownloadMirror,
   onAudioPrefChange, setAutoPoll, setAutoSoundfont, setDownloadMirror,
 } from './audio-prefs'
-import { SOUND_BASE_LABELS } from '../3dpreview/smplr-soundfont'
+import { soundBaseLabels } from '../3dpreview/smplr-soundfont'
 
 export interface AudioPrefsKeys {
   sf: string
@@ -47,7 +47,7 @@ export function createAudioPrefs(keys: AudioPrefsKeys): AudioPrefsHandle {
   const sf = el.querySelector<HTMLInputElement>('[data-apref="sf"]')!
   const poll = el.querySelector<HTMLInputElement>('[data-apref="poll"]')!
   const mirror = createSelect({
-    options: SOUND_BASE_LABELS.map((l, i) => ({ v: String(i), l })),
+    options: soundBaseLabels().map((l, i) => ({ v: String(i), l })),
     value: String(getDownloadMirror()),
     onChange: (v) => setDownloadMirror(Number(v)),
     ariaLabel: t(keys.mirror),
@@ -69,6 +69,7 @@ export function createAudioPrefs(keys: AudioPrefsKeys): AudioPrefsHandle {
   const offPref = onAudioPrefChange(syncFromStore)
   const offLocale = onLocaleChange(() => {
     applyI18n(el)
+    mirror.setOptions(soundBaseLabels().map((l, i) => ({ v: String(i), l })))
     mirror.el.setAttribute('aria-label', t(keys.mirror))
   })
 

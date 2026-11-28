@@ -9,6 +9,7 @@ import { Soundfont, getSoundfontNames } from 'smplr'
 import { registerCache } from '../shared/cache-registry'
 import { getStored, registerCategory } from '../shared/resource-manager'
 import { getAutoPoll, getDownloadMirror } from '../shared/audio-prefs'
+import { t } from '../shell/i18n'
 
 /** 播放器需要的最小乐器接口（Tone 合成器与 smplr 共同实现） */
 export interface InstrumentRuntime {
@@ -26,8 +27,13 @@ export const SOUND_BASES = [
   'https://cdn.jsdelivr.net/gh/gleitz/midi-js-soundfonts@master/FluidR3_GM/', // jsDelivr
 ]
 
-/** 镜像源中文名（供下载资源页下拉展示） */
-export const SOUND_BASE_LABELS = ['官方 GitHub', '作者镜像', 'jsDelivr Fastly', 'jsDelivr CDN']
+/** 镜像源显示名（供下载资源页下拉展示） */
+export const soundBaseLabels = (): string[] => [
+  t('cache.mirror.official'),
+  t('cache.mirror.author'),
+  t('cache.mirror.fastly'),
+  t('cache.mirror.cdn'),
+]
 
 /** 兜底镜像（SOUND_BASES 至少有一个元素，这里取首个；类型安全起见给字面量兜底） */
 const FALLBACK_BASE = SOUND_BASES[0] ?? 'https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/'
@@ -180,6 +186,10 @@ export const GM_PROGRAM_NAMES = [
 export const GM_FAMILY_NAMES: string[] = [
   '钢琴', '色彩打击', '风琴', '吉他', '贝斯', '弦乐', '合奏', '铜管',
   '簧管', '管乐', '合成主音', '合成铺底', '合成效果', '民族', '打击', '音效',
+]
+export const GM_FAMILY_NAMES_EN: string[] = [
+  'Piano', 'Chromatic percussion', 'Organ', 'Guitar', 'Bass', 'Strings', 'Ensemble', 'Brass',
+  'Reed', 'Pipe', 'Synth lead', 'Synth pad', 'Synth effects', 'Ethnic', 'Percussive', 'Sound effects',
 ]
 // GM 128 乐器中文名（与 GM_PROGRAM_NAMES 一一对应）
 export const GM_CHINESE_NAMES: string[] = [
@@ -475,6 +485,7 @@ registerCategory('soundfont', {
     name: n,
     label: GM_CHINESE_NAMES[i] ?? n,
     group: GM_FAMILY_NAMES[Math.floor(i / 8)] ?? '其他',
+    groupEn: GM_FAMILY_NAMES_EN[Math.floor(i / 8)] ?? 'Other',
   })),
   downloadable: true,
   download: async (id, onProgress) => {

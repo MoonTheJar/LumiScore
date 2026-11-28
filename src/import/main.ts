@@ -9,7 +9,7 @@ import { applyI18n, onLocaleChange, t } from '../shell/i18n'
 import { goStep, mountShell } from '../shell/shell'
 import { openImportProcess } from '../shared/import-modal'
 import { createRenderProgress } from '../shared/render-progress'
-import { runImportPipeline, STAGE_NAMES } from '../shared/import-pipeline'
+import { runImportPipeline, stageNames } from '../shared/import-pipeline'
 import type { Fmt } from '../shared/import-pipeline'
 import { tryImportProjectZip, type ProjectImportResult } from '../shell/project-import'
 import { PUB_ROOT } from '../shared/pub-root'
@@ -19,7 +19,7 @@ const drop = document.getElementById('drop')!
 const fileInput = document.getElementById('file')! as HTMLInputElement
 const pickBtn = document.getElementById('pickBtn')!
 
-mountShell({ step: 1 })
+const shell = mountShell({ step: 1 })
 
 // 取消后后台流水线仍会跑完（转换/校验是异步的），其 setStatus 不该再覆盖
 // 「已取消导入」。这个闸门只拦后续消息，取消当口的提示用 writeStatus 直写。
@@ -39,6 +39,9 @@ function setStatus(msg: string, kind: '' | 'ok' | 'err' = ''): void {
 }
 
 // ── 外部转换器：webmscore（MuseScore 引擎）+ MXL 解压 ─────────
+// 显式子路径 import 'webmscore/src/index.js' 绕开 package.json 的 browser 字段
+// （否则会解析到 webmscore.cdn.mjs，其 wasm/data 被硬编码为 jsdelivr CDN）。
+// src 构建的 locateFile 用 MSCORE_SCRIPT_URL 定位，指向包内 public/webmscore/。
 interface WmsScore {
   saveXml(): Promise<string>
   saveMidi(midiExpandRepeats?: boolean): Promise<Uint8Array>
@@ -59,13 +62,15 @@ let warming: Promise<WmsModule> | null = null
  * 预热 webmscore（引擎体积大）。onStage 把过程拆成三段报出去：
  * 取模块 → 初始化 wasm → 自检完成。以前是静默预热，用户在导入中途
  * 才撞上「调用 MuseScore 引擎转换中…」的长等待，像一次性卡死。
+ * 动态导入用子路径 'webmscore/src/index.js'（非 CDN 构建）：其 locateFile 读取
+ * 全局 MSCORE_SCRIPT_URL，使 wasm/data 从包内 webmscore/ 目录加载，而非 jsdelivr。
  */
 function getWmscore(onStage?: StageFn): Promise<WmsModule> {
   if (!warming) {
     warming = (async () => {
       ;(window as unknown as { MSCORE_SCRIPT_URL?: string }).MSCORE_SCRIPT_URL = `${PUB_ROOT}webmscore/`
       onStage?.(0.1, t('p1.prog.dlEngine'))
-      const mod = (await import('webmscore')).default as unknown as WmsModule
+      const mod = (await import('webmscore/src/index.js')).default as unknown as WmsModule
       onStage?.(0.62, t('p1.prog.wasmInit'))
       await mod.ready
       onStage?.(0.95, t('p1.prog.selfTest'))
@@ -122,7 +127,7 @@ const externalConverter = {
   },
 }
 
-async function handleFile(f: File): Promise<void> {
+async function handleFile(f: File, displayName?: string): Promise<void> {
   // 工程 zip（含 project.json）：直接还原工程并跳回导出步骤，不走单文件导入流水线。
   // 仅对 zip 容器（PK 头）尝试；不是工程包则交回流水线（mxl/mscz/gpx 同为 zip）。
   const head = new Uint8Array(await f.slice(0, 2).arrayBuffer())
@@ -143,7 +148,7 @@ async function handleFile(f: File): Promise<void> {
   }
   statusSuppressed = false
   setStatus(t('p1.status.sniff'))
-  const modal = openImportProcess(STAGE_NAMES, () => {
+  const modal = openImportProcess(stageNames(), () => {
     statusSuppressed = true
     writeStatus(t('p1.status.cancelled'), '')
   })
@@ -154,7 +159,7 @@ async function handleFile(f: File): Promise<void> {
     }, 200)
   }
   try {
-    const result = await runImportPipeline(f, modal, externalConverter, goNext)
+    const result = await runImportPipeline(f, modal, externalConverter, goNext, displayName)
     if (result.outcome === 'fatal' || result.outcome === 'unsupported') {
       setStatus(t('p1.status.incomplete'), 'err')
     }
@@ -186,12 +191,17 @@ drop.addEventListener('keydown', (e) => {
     fileInput.click()
   }
 })
-// 「或试试网络乐谱」：网络开源乐谱功能尚未接入，先留空占位。
+// 「或试试网络乐谱」：打开下载资源窗口并定位到「乐谱」分类。
 // 注意别接到下方三张卡片上——那是内置示例乐谱，不是网络乐谱。
 pickBtn.addEventListener('click', () => {
-  // TODO: 接入网络开源乐谱检索/加载后再实现
+  shell.openCache('score')
 })
 // 三个示例卡片：数据包为 samples/<id>.md（内容是 MusicXML 文本，绕开 .mid/.xml 后缀限制）
+const SAMPLE_TITLE_KEYS: Record<string, string> = {
+  'bach-prelude-c.md': 'p1.sample.bachPreludeC.full',
+  'bach-minuet-g.md': 'p1.sample.bachMinuetG.full',
+  'chopin-prelude-e-minor.md': 'p1.sample.chopinPreludeEm.full',
+}
 document.querySelectorAll<HTMLButtonElement>('.p1-sample[data-sample]').forEach((btn) => {
   btn.addEventListener('click', () => void loadPackedSample(btn))
 })
@@ -203,7 +213,16 @@ async function loadPackedSample(btn: HTMLButtonElement): Promise<void> {
   try {
     const res = await fetch(`${PUB_ROOT}samples/${fileId}`)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const xmlText = await res.text()
+    let xmlText = await res.text()
+    const titleKey = SAMPLE_TITLE_KEYS[fileId]
+    if (titleKey) {
+      const fullTitle = t(titleKey).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;',
+      } as Record<string, string>)[c]!)
+      xmlText = xmlText
+        .replace(/<work-title>[\s\S]*?<\/work-title>/, `<work-title>${fullTitle}</work-title>`)
+        .replace(/<movement-title>[\s\S]*?<\/movement-title>/, `<movement-title>${fullTitle}</movement-title>`)
+    }
     const file = new File([xmlText], `${showName}.musicxml`, {
       type: 'application/vnd.recordare.musicxml+xml',
     })
@@ -220,6 +239,30 @@ fileInput.addEventListener('change', () => {
 
 applyI18n(document.body)
 onLocaleChange(() => applyI18n(document.body))
+
+// 从下载资源页「使用」乐谱后跳回本页：还原待导入文件并走同一导入流程
+// （与示例卡片 loadPackedSample 相同：构造 File → handleFile；其内部已完成 goStep(2)）。
+{
+  const raw = sessionStorage.getItem('midee.pendingImport')
+  if (raw) {
+    sessionStorage.removeItem('midee.pendingImport')
+    try {
+      const { name, fileName, mime, b64 } = JSON.parse(raw) as {
+        name: string
+        fileName?: string
+        mime: string
+        b64: string
+      }
+      const bin = atob(b64)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      const f = new File([bytes], fileName || name, { type: mime })
+      void handleFile(f, name)
+    } catch {
+      /* 无效的待导入数据：忽略 */
+    }
+  }
+}
 
 // 装配完成上报：模块顶层求值到此全部走完。中途抛错时这两行不会执行，
 // index.html 里的内联看门狗据此把「本页控件没装上」显式报出来（横幅 + 修复页签自检项），

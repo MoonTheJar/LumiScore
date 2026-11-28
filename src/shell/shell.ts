@@ -46,14 +46,20 @@ import {
 // 导入贴图资源模块（副作用：注册 'texture' 分类，保证非 3D 页也能看到贴图）
 import '../3dpreview/texture-resource'
 import { ensureTextureCatalog } from '../3dpreview/texture-resource'
+// 导入乐谱资源模块（注册 'score' 分类 + 使用/自定义导入，下载资源页展示网络乐谱）
+import { ensureScoreCatalog, importCustomScore, registerScoreLibrary, useScore } from '../shared/score-library'
 import { PUB_ROOT } from '../shared/pub-root'
+import { ATLAS_DEFAULT, THEME_ATLAS } from '../shared/theme-atlas'
 import { icons } from '../ui/icons'
+
+// 模块加载即注册乐谱分类（同 smplr-soundfont / texture-resource 的注册时机）
+registerScoreLibrary()
 
 // 反馈入口：B站动态
 const FEEDBACK_URL = 'https://b23.tv/uG8sv2m'
 // 开源仓库
 const GITHUB_URL = 'https://github.com/MoonTheJar/LumiScore'
-const APP_VERSION = 'v0.1.6'
+const APP_VERSION = 'v0.1.7'
 
 export type ShellStep = 1 | 2 | 3 | 4 | 5
 
@@ -108,9 +114,14 @@ export function goStep(s: ShellStep): void {
   goStepNow(s)
 }
 
+/** 直接切页、跳过离开守卫（调用方已自行确认过「可能丢失编辑内容」，如切谱弹窗） */
+export function goStepDirect(s: ShellStep): void {
+  stepNavigating = true
+  goStepNow(s)
+}
+
 /** 跳过离开守卫直接切页（清空数据等由外壳自身发起、不需要提示的场景） */
-function goStepNow(s: ShellStep): void {
-  const url = STEP_URLS[s]
+function goStepNow(s: ShellStep): void {  const url = STEP_URLS[s]
   if (window.parent && window.parent !== window) {
     try {
       // 只向同源父壳投递（'*' 会向任意嵌入页泄露步骤信息）；非壳父页会忽略此消息，
@@ -199,8 +210,8 @@ export interface ShellHandle {
   setTools: (tools: ShellTool[]) => void
   openAbout: () => void
   openHelp: () => void
-  /** 打开「下载资源」窗口 */
-  openCache: () => void
+  /** 打开「下载资源」窗口；可指定初始分类（如 'score'） */
+  openCache: (cat?: string) => void
 }
 
 // ── 图标 ─────────────────────────────────────────────────────
@@ -217,24 +228,25 @@ const SVG = {
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5.5A2.5 2.5 0 0 1 5.5 3H7M17 3h1.5A2.5 2.5 0 0 1 21 5.5V7M21 17v1.5a2.5 2.5 0 0 1-2.5 2.5H17M7 21H5.5A2.5 2.5 0 0 1 3 18.5V17"/><rect x="7.5" y="7.5" width="9" height="9" rx="1" stroke-dasharray="2.6 2.2"/></svg>',
 } as const
 
-// ── 颜色主题（强调色；浅/深色各一套） ─────────────────────────
+// ── 颜色主题（9 套主题，数据源 theme-atlas；浅/深色各一套） ──
 interface AccentTriple {
   light: [string, string, string]
   dark: [string, string, string]
 }
-const ACCENTS: Record<string, AccentTriple> = {
-  blue: { light: ['#2f6bff', '#eaf0ff', '#ffffff'], dark: ['#7aa2ff', '#1b2740', '#0b0d13'] },
-  purple: { light: ['#7c3aed', '#f0e9ff', '#ffffff'], dark: ['#a78bfa', '#2a1f45', '#140f20'] },
-  green: { light: ['#0f9d58', '#e6f6ef', '#ffffff'], dark: ['#34d399', '#0f2e22', '#06140f'] },
-  orange: { light: ['#ea580c', '#fdeee3', '#ffffff'], dark: ['#fb923c', '#3a2110', '#1a0f04'] },
-  rose: { light: ['#e11d48', '#fde8ed', '#ffffff'], dark: ['#fb7185', '#3a1520', '#1a0a0e'] },
-  cyan: { light: ['#0891b2', '#e1f4fa', '#ffffff'], dark: ['#22d3ee', '#0c2a33', '#04141a'] },
-}
+const ACCENTS: Record<string, AccentTriple> = Object.fromEntries(
+  THEME_ATLAS.map((t): [string, AccentTriple] => [
+    t.id,
+    {
+      light: [t.light.primary, t.light.soft, t.light.onPrimary],
+      dark: [t.dark.primary, t.dark.soft, t.dark.onPrimary],
+    },
+  ]),
+)
 export type AccentId = keyof typeof ACCENTS
 
 export function getAccent(): string {
   const v = readPref('midee.accent')
-  return v && v in ACCENTS ? v : 'blue'
+  return v && v in ACCENTS ? v : ATLAS_DEFAULT
 }
 export function setAccent(id: string): void {
   if (!(id in ACCENTS)) return
@@ -832,7 +844,8 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   // 步骤：顶栏左侧只显示四个文字按钮；点击弹出步骤简介菜单（可回退到已完成步骤）
   const stepsWrap = el('div', 'sh-steps-wrap')
   const steps = el('nav', 'sh-steps')
-  steps.setAttribute('aria-label', 'steps')
+  steps.dataset.i18nAria = 'topbar.steps'
+  steps.setAttribute('aria-label', t('topbar.steps'))
   const stepsDrop = el('div', 'sh-dropdown sh-steps__drop')
   stepsDrop.hidden = true
   stepsWrap.append(steps, stepsDrop)
@@ -1647,6 +1660,18 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   // ── 缓存设置（左右两栏：左大类 / 右下载+资源列表） ──────────────
   const cache = createModal('shell-cache', 'cache.title')
 
+  // 自定义谱子导入的隐藏文件输入（乐谱分类里点「自定义谱子」触发）
+  const scoreFileInput = el('input')
+  scoreFileInput.type = 'file'
+  scoreFileInput.accept = '.mxl,.xml,.musicxml,.mid,.midi,.kar,.mscz,.mscx,.gp,.gp5,.gp4,.gpx'
+  scoreFileInput.style.display = 'none'
+  document.body.append(scoreFileInput)
+  scoreFileInput.addEventListener('change', () => {
+    const f = scoreFileInput.files?.[0]
+    if (f) void importCustomScore(f)
+    scoreFileInput.value = ''
+  })
+
   // ── 下载完成/失败全局浮层提示（用户不在下载资源窗口时也能知道结果） ──
   // 复用模块级 showToast（aria-live 播报），不再各页/各处自造提示容器。
   // 对比上一次状态：queued/downloading → done/failed 的转变弹提示。
@@ -1658,8 +1683,8 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       const prev = dlPrev.get(s.id)
       const finished = (prev === 'queued' || prev === 'downloading') && (s.status === 'done' || s.status === 'failed' || s.status === 'error')
       if (finished && cache.wrap.hidden) {
-        if (s.status === 'done') showToast(t('cache.toast.done', { name: s.label ?? s.name }), 'ok')
-        else showToast(t('cache.toast.failed', { name: s.label ?? s.name }), 'err')
+        if (s.status === 'done') showToast(t('cache.toast.done', { name: resourceLabel(s) }), 'ok')
+        else showToast(t('cache.toast.failed', { name: resourceLabel(s) }), 'err')
       }
       dlPrev.set(s.id, s.status)
     }
@@ -1671,6 +1696,16 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     texture: 'cache.cat.texture',
     font: 'cache.cat.font',
     piano: 'cache.cat.piano',
+    score: 'cache.cat.score',
+  }
+  const resourceLabel = (s: ResState): string => {
+    if (getLocale() === 'zh-CN') return s.label ?? s.name
+    return s.name.replace(/[_-]+/g, ' ').trim()
+  }
+  const resourceGroup = (s: ResState): string => {
+    const fallback = t(CAT_KEYS[s.category] ?? 'cache.cat.other')
+    if (getLocale() === 'en') return s.groupEn ?? s.group ?? fallback
+    return s.group ?? fallback
   }
   let curCat: CatKey = 'soundfont'
   let unsubscribeRes: (() => void) | null = null
@@ -1849,6 +1884,15 @@ export function mountShell(opts: ShellOptions): ShellHandle {
             <span>${t('cache.pref.custom')}</span>
             <em>${t('cache.dl.soon')}</em>
           </div>
+        </div>` : cat === 'score' ? `
+        <div class="sh-cache__prefs">
+          <div class="sh-apref sh-apref--src">
+            <span>${t('cache.score.note')}</span>
+          </div>
+          <button class="sh-apref" type="button" data-score-custom style="background:none;border:none;padding:0;font:inherit">
+            <span>${t('cache.score.custom')}</span>
+            <em>${t('cache.dl.go')}</em>
+          </button>
         </div>` : ''
       if (!idle.length) {
         dlHtml = `${prefsHtml}<p class="sh-cache__none">${t('cache.dl.allDone')}</p>`
@@ -1856,7 +1900,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
         // 按 group 分组
         const groups = new Map<string, ResState[]>()
         for (const r of idle) {
-          const g = r.group ?? t('cache.cat.other')
+          const g = resourceGroup(r)
           if (!groups.has(g)) groups.set(g, [])
           groups.get(g)!.push(r)
         }
@@ -1869,7 +1913,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
             <div class="sh-cache__grp-body">
               ${rs.map((r) => `
                 <button class="sh-cache__dlitem" type="button" data-dl="${escapeHtml(r.id)}">
-                  <span class="sh-cache__dlitem-name">${escapeHtml(r.label ?? r.name)}</span>
+                  <span class="sh-cache__dlitem-name">${escapeHtml(resourceLabel(r))}</span>
                   <span class="sh-cache__dlitem-idle">${t('cache.dl.go')}</span>
                 </button>`).join('')}
             </div>
@@ -1887,11 +1931,12 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       ? items.map((s) => `
           <div class="sh-cache__row" data-res="${escapeHtml(s.id)}">
             <div class="sh-cache__info">
-              <div class="sh-cache__name">${escapeHtml(s.label ?? s.name)}</div>
-              <div class="sh-cache__desc">${escapeHtml(s.group ?? s.category)}</div>
+              <div class="sh-cache__name">${escapeHtml(resourceLabel(s))}</div>
+              <div class="sh-cache__desc">${escapeHtml(resourceGroup(s))}</div>
             </div>
             <span class="sh-cache__tag ${statusClass(s)}">${statusLabel(s)}</span>
             <span class="sh-cache__meta">${s.bytes ? formatBytes(s.bytes) : ''}</span>
+            ${cat === 'score' ? `<button class="sh-btn sh-btn--sm" type="button" data-use="${escapeHtml(s.id)}">${t('cache.use')}</button>` : ''}
             <button class="sh-btn sh-btn--sm" type="button" data-redl="${escapeHtml(s.id)}" title="${t('cache.redl')}">↻</button>
             <button class="sh-btn sh-btn--sm" type="button" data-del="${escapeHtml(s.id)}" title="${t('cache.del')}">✕</button>
           </div>`).join('')
@@ -1935,6 +1980,8 @@ export function mountShell(opts: ShellOptions): ShellHandle {
         refreshInUse(curCat as ResCategory)
         // 选中贴图时拉取 Poly Haven 清单（懒加载，已加载则跳过）
         if (curCat === 'texture') void ensureTextureCatalog().then(renderCachePanel)
+        // 选中乐谱时拉取 GitHub 目录（懒加载，已加载则跳过）
+        if (curCat === 'score') void ensureScoreCatalog().then(renderCachePanel)
         renderCachePanel()
       })
     })
@@ -1953,6 +2000,16 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     })
     cache.wrap.querySelectorAll<HTMLButtonElement>('[data-del]').forEach((b) => {
       b.addEventListener('click', () => void deleteResource(b.dataset.del!))
+    })
+    // 乐谱分类：「使用」直接走导入（其内部含切谱确认与 goStep）
+    cache.wrap.querySelectorAll<HTMLButtonElement>('[data-use]').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (b.dataset.use) void useScore(b.dataset.use)
+      })
+    })
+    // 自定义谱子：触发隐藏文件输入
+    cache.wrap.querySelectorAll<HTMLButtonElement>('[data-score-custom]').forEach((b) => {
+      b.addEventListener('click', () => scoreFileInput.click())
     })
     cache.wrap.querySelectorAll<HTMLButtonElement>('[data-legacy-clear]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -1976,8 +2033,11 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     }
   }
 
-  const openCache = (): void => {
+  const openCache = (cat?: string): void => {
     curCat = 'soundfont'
+    if (cat && cat in CAT_KEYS) curCat = cat as CatKey
+    // 直接打开到乐谱分类时也触发目录懒加载（与侧栏点击一致）
+    if (curCat === 'score') void ensureScoreCatalog().then(renderCachePanel)
     renderCachePanel()
     cache.wrap.hidden = false
     bringToFront(cache.wrap)

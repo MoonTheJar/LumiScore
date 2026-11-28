@@ -90,3 +90,8 @@ scripts/official-html*.html
 scripts/official-shell-auth.html
 scripts/prev9-index.html
 scripts/preview-idx.html
+
+# 版本迭代期间的手工备份目录（backup-YYYYMMDD-xxx）
+backup-*/
+shell-test-dist/
+public/webmscore/webmscore.lib.js.mem

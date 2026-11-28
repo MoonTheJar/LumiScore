@@ -180,6 +180,7 @@ export function createEdgeLayer(
     hnd.className = `sh-edge sh-edge--${edge}`
     hnd.dataset.edge = edge
     hnd.setAttribute('role', 'separator')
+    hnd.dataset.i18nAria = 'dock.resizeEdge'
     hnd.setAttribute('aria-label', t('dock.resizeEdge'))
     bindTip(hnd, () => t('dock.resizeEdge'))
     handles.set(edge, hnd)

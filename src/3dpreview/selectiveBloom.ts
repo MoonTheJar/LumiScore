@@ -13,6 +13,7 @@ import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
+import { FXAAShader } from "three/examples/jsm/shaders/FXAAShader.js";
 
 /** 发光层：只有该层上的物体参与 bloom pass */
 export const BLOOM_LAYER = 1;
@@ -42,6 +43,8 @@ type MaybeEmissive = THREE.Material & Partial<THREE.MeshStandardMaterial>;
 export interface SelectiveBloom {
 	/** 四条源的光效权重（0~1），由设置面板驱动 */
 	glow: Record<GlowSource | "sky", number>;
+	/** true=只让登记源发光；false=整幅画面走全局 Bloom */
+	selective: boolean;
 	/** 一帧：发光缓冲 → 还原材质 → 正常画面 + 加色合成 */
 	renderFrame: () => void;
 	setSize: (w: number, h: number) => void;
@@ -77,8 +80,10 @@ const BloomMixShader = {
 /** 一帧内被改写的材质 + 还原所需信息 */
 type GlowShot = {
 	mat: MaybeEmissive;
-	color: THREE.Color;
-	emissive: THREE.Color | undefined;
+	/** 被改写/还原的颜色对象（ShaderMaterial 无内置 color，改用 userData.glowColor） */
+	colorRef: THREE.Color | undefined;
+	color: THREE.Color; // 该颜色对象的原始值副本
+	emissive: THREE.Color | undefined; // 自发光原始值副本
 	emissiveIntensity: number;
 };
 
@@ -88,27 +93,35 @@ export function createSelectiveBloom(opts: {
 	camera: THREE.Camera;
 	width: number;
 	height: number;
+	/** 发光缓冲（bloomComposer）渲染目标分辨率倍率：0.5 = 半分辨率（mix pass 采样时自然上采样） */
+	renderScale?: number;
 	/** 某条源本帧要发光的材质 + 各自光效权重（小球/点亮可按路径不同） */
 	matsOf: (which: GlowSource) => Iterable<GlowMat>;
 }): SelectiveBloom {
 	const { renderer, scene, camera, matsOf } = opts;
+	const renderScale = opts.renderScale ?? 0.5;
 	const glow: Record<GlowSource | "sky", number> = {
 		ball: 0,
 		lit: 0,
 		ground: 0,
 		sky: 0,
 	};
+	let selective = true;
 
 	// 相机同时看普通层与发光层
 	camera.layers.enable(BLOOM_LAYER);
 
+	// 发光缓冲按 renderScale 降分辨率渲染（合成时自然上采样），主 composer 保持全尺寸
+	const bloomW = Math.max(1, Math.round(opts.width * renderScale));
+	const bloomH = Math.max(1, Math.round(opts.height * renderScale));
 	const bloomComposer = new EffectComposer(renderer);
 	bloomComposer.renderToScreen = false;
+	bloomComposer.setSize(bloomW, bloomH);
 	const bloomRenderPass = new RenderPass(scene, camera);
 	bloomRenderPass.clearAlpha = 1;
 	bloomComposer.addPass(bloomRenderPass);
 	const bloomPass = new UnrealBloomPass(
-		new THREE.Vector2(opts.width, opts.height),
+		new THREE.Vector2(bloomW, bloomH),
 		1,
 		0.5,
 		0.25,
@@ -118,55 +131,108 @@ export function createSelectiveBloom(opts: {
 	const composer = new EffectComposer(renderer);
 	composer.addPass(new RenderPass(scene, camera));
 	const mixPass = new ShaderPass(BloomMixShader, "tBase");
-	const tBloom = mixPass.uniforms["tBloom"] as THREE.IUniform;
+	const tBloom = mixPass.uniforms.tBloom as THREE.IUniform;
 	tBloom.value = bloomComposer.renderTarget2.texture;
 	composer.addPass(mixPass);
+	const fxaaPass = new ShaderPass(FXAAShader);
+	composer.addPass(fxaaPass);
+	const syncFxaa = (w: number, h: number): void => {
+		const dpr = renderer.getPixelRatio();
+		fxaaPass.uniforms.resolution!.value.set(1 / Math.max(1, w * dpr), 1 / Math.max(1, h * dpr));
+	};
+	composer.setSize(opts.width, opts.height);
+	syncFxaa(opts.width, opts.height);
+
+	// ── 池化对象：boostBloomColors 每帧只 copy / 复用，不 clone / 不 new ──
+	// 同一材质跨帧复用同一个 shot 与 Color 副本；颜色副本 copy 代替 clone。
+	const shotPool: GlowShot[] = [];
+	const colorPool: THREE.Color[] = [];
+	const emissivePool: THREE.Color[] = [];
+	const seenMats = new Set<THREE.Material>();
+
+	// 发光缓冲清屏色（复用，不每帧 new）：天空开着时往 bloomClearColor 里 copy 背景色
+	// 再放大；天空关着时直接用常量黑（置黑 = 光效 0 的源不发光）。
+	const blackColor = new THREE.Color(0x000000);
+	const bloomClearColor = new THREE.Color();
+
+	/** 取该材质要改写/还原的颜色对象：ShaderMaterial 无内置 color，用 userData.glowColor 顶替 */
+	function colorRefOf(mat: MaybeEmissive): THREE.Color | undefined {
+		const gcol = (mat.userData as { glowColor?: unknown } | undefined)?.glowColor;
+		if (gcol instanceof THREE.Color) return gcol;
+		return mat.color instanceof THREE.Color ? mat.color : undefined;
+	}
 
 	/** 把三类发光源的颜色按各自光效写进材质，返回还原所需的原始值 */
-	function boostBloomColors(): GlowShot[] {
-		const shots: GlowShot[] = [];
-		const seen = new Set<THREE.Material>();
+	function boostBloomColors(): { shots: GlowShot[]; active: number } {
+		seenMats.clear();
+		let n = 0;
+		let active = 0;
 		for (const which of ["ball", "lit", "ground"] as GlowSource[]) {
 			for (const g of matsOf(which)) {
 				const raw = g.mat;
-				if (seen.has(raw)) continue;
-				seen.add(raw);
+				if (seenMats.has(raw)) continue;
+				seenMats.add(raw);
 				const w = g.w; // 逐材质的光效权重（同一条源里也能不同）
-				const f = 1 + w * GLOW_GAIN;
+				const k = w * GLOW_GAIN;
 				const mat = raw as MaybeEmissive;
-				const shot: GlowShot = {
-					mat,
-					color: mat.color?.clone() ?? new THREE.Color(),
-					emissive: mat.emissive?.clone(),
-					emissiveIntensity: mat.emissiveIntensity ?? 1,
-				};
-				shots.push(shot);
+				let shot = shotPool[n];
+				if (!shot) {
+					shot = shotPool[n] = {
+						mat,
+						colorRef: undefined,
+						color: new THREE.Color(),
+						emissive: undefined,
+						emissiveIntensity: 1,
+					};
+				}
+				shot.mat = mat;
+				shot.colorRef = colorRefOf(mat);
+				shot.emissiveIntensity = mat.emissiveIntensity ?? 1;
+				// 复用颜色副本：copy 代替 clone
+				let colorCopy = colorPool[n];
+				if (!colorCopy) {
+					colorCopy = new THREE.Color();
+					colorPool[n] = colorCopy;
+				}
+				shot.color = colorCopy;
+				if (shot.colorRef) colorCopy.copy(shot.colorRef);
+				else colorCopy.setRGB(0, 0, 0);
+				if (mat.emissive) {
+					let emCopy = emissivePool[n];
+					if (!emCopy) {
+						emCopy = new THREE.Color();
+						emissivePool[n] = emCopy;
+					}
+					emCopy.copy(mat.emissive);
+					shot.emissive = emCopy;
+				} else {
+					shot.emissive = undefined;
+				}
+				n++;
 				if (w <= 0) {
 					// 光效 0：置黑，完全不进发光缓冲
-					mat.color?.setRGB(0, 0, 0);
+					shot.colorRef?.setRGB(0, 0, 0);
 					mat.emissive?.setRGB(0, 0, 0);
 					if (mat.emissiveIntensity !== undefined) mat.emissiveIntensity = 0;
 					continue;
 				}
-				// 颜色明度归一化：发光缓冲里的亮度只由光效 f 决定，与色相无关。
-				// 只缩放量、不改 RGB 比例 → 色相保留（光晕仍是各自颜色），但各色亮度一致。
-				// 修复左右手（路径色不同）同一光效下光晕强弱不一致：暖色过阈值、冷色被滤掉。
-				const normColor = 1 / Math.max(bloomLuma(shot.color), 1e-4);
-				mat.color?.copy(shot.color).multiplyScalar(f * normColor);
+				// 光效只做 HDR 倍率，不抹平底色亮度；亮度仍由各自的「亮度」滑杆决定。
+				active++;
+				if (shot.colorRef) shot.colorRef.copy(shot.color).multiplyScalar(k);
 				if (mat.emissive && shot.emissive) {
-					const normEm = 1 / Math.max(bloomLuma(shot.emissive), 1e-4);
-					mat.emissive.copy(shot.emissive).multiplyScalar(normEm);
-					mat.emissiveIntensity = shot.emissiveIntensity * f;
+					mat.emissive.copy(shot.emissive).multiplyScalar(k);
+					mat.emissiveIntensity = shot.emissiveIntensity;
 				}
 			}
 		}
-		return shots;
+		shotPool.length = n; // 收缩到本帧数量，restore 只走这 n 个
+		return { shots: shotPool, active };
 	}
 
 	/** 用提亮前抓下的原始值还原（必须拿 boostBloomColors 的返回值，不能二次采样） */
 	function restoreBloomColors(shots: GlowShot[]): void {
 		for (const s of shots) {
-			if (s.mat.color) s.mat.color.copy(s.color);
+			if (s.colorRef) s.colorRef.copy(s.color);
 			if (s.mat.emissive && s.emissive) s.mat.emissive.copy(s.emissive);
 			if (s.mat.emissiveIntensity !== undefined)
 				s.mat.emissiveIntensity = s.emissiveIntensity;
@@ -174,32 +240,67 @@ export function createSelectiveBloom(opts: {
 	}
 
 	function renderFrame(): void {
-		const shots = boostBloomColors();
-		const prevBg = scene.background;
 		const prevMask = camera.layers.mask;
+		if (bloomPass.strength <= 0) {
+			camera.layers.mask = 1;
+			renderer.render(scene, camera);
+			camera.layers.mask = prevMask;
+			return;
+		}
+		const prevBg = scene.background;
+		if (!selective) {
+			bloomRenderPass.clearColor = prevBg instanceof THREE.Color ? prevBg : blackColor;
+			camera.layers.mask = prevMask;
+			bloomComposer.render();
+			tBloom.value = bloomComposer.renderTarget2.texture;
+			camera.layers.mask = 1;
+			composer.render();
+			camera.layers.mask = prevMask;
+			return;
+		}
+		const { shots, active } = boostBloomColors();
+		if (active === 0 && glow.sky <= 0) {
+			restoreBloomColors(shots);
+			scene.background = prevBg;
+			camera.layers.mask = 1;
+			renderer.render(scene, camera);
+			camera.layers.mask = prevMask;
+			return;
+		}
 		// 天空：开了光效才把背景色当发光缓冲的底色，否则一律黑底
-		bloomRenderPass.clearColor =
-			glow.sky > 0 && prevBg instanceof THREE.Color
-				? prevBg.clone().multiplyScalar(1 + glow.sky * GLOW_GAIN)
-				: new THREE.Color(0x000000);
+		if (glow.sky > 0 && prevBg instanceof THREE.Color) {
+			bloomClearColor.copy(prevBg).multiplyScalar(glow.sky * GLOW_GAIN);
+			bloomRenderPass.clearColor = bloomClearColor;
+		} else {
+			bloomRenderPass.clearColor = blackColor;
+		}
 		scene.background = null; // 否则 three 会用背景色清屏，盖掉上面的 clearColor
 		camera.layers.mask = 1 << BLOOM_LAYER;
 		bloomComposer.render();
 
 		restoreBloomColors(shots);
 		scene.background = prevBg;
-		camera.layers.mask = prevMask;
-
+		camera.layers.mask = 1;
 		tBloom.value = bloomComposer.renderTarget2.texture;
 		composer.render();
+		camera.layers.mask = prevMask;
 	}
 
 	return {
 		glow,
+		get selective() { return selective; },
+		set selective(v: boolean) { selective = v; },
 		renderFrame,
 		setSize: (w, h) => {
-			bloomComposer.setSize(w, h);
+			const dpr = renderer.getPixelRatio();
+			bloomComposer.setPixelRatio(dpr);
+			composer.setPixelRatio(dpr);
+			bloomComposer.setSize(
+				Math.max(1, Math.round(w * renderScale)),
+				Math.max(1, Math.round(h * renderScale)),
+			);
 			composer.setSize(w, h);
+			syncFxaa(w, h);
 		},
 		setParams: (p) => {
 			if (p.strength !== undefined) bloomPass.strength = p.strength;
@@ -217,11 +318,12 @@ export function createSelectiveBloom(opts: {
 			for (const which of ["ball", "lit", "ground"] as GlowSource[]) {
 				for (const g of matsOf(which)) {
 					if (g.w <= 0) continue; // 光效 0 会被置黑，根本不进缓冲
-					const f = 1 + g.w * GLOW_GAIN;
+					const k = g.w * GLOW_GAIN;
 					const m = g.mat as MaybeEmissive;
-					// 与 boostBloomColors 同口径：颜色已按 luma 归一化，
-					// color 贡献恒为 f、emissive 贡献恒为 ei×f，与色相无关。
-					peak = Math.max(peak, f, (m.emissiveIntensity ?? 0) * f);
+					const base = colorRefOf(m);
+					if (base) peak = Math.max(peak, bloomLuma(base) * k);
+					if (m.emissive)
+						peak = Math.max(peak, bloomLuma(m.emissive) * k * (m.emissiveIntensity ?? 1));
 				}
 			}
 			// 天空：背景色被当光源加回时的亮度
@@ -229,7 +331,7 @@ export function createSelectiveBloom(opts: {
 				const c = scene.background;
 				peak = Math.max(
 					peak,
-					(0.299 * c.r + 0.587 * c.g + 0.114 * c.b) * (1 + glow.sky * GLOW_GAIN),
+					(0.299 * c.r + 0.587 * c.g + 0.114 * c.b) * glow.sky * GLOW_GAIN,
 				);
 			}
 			return peak;
@@ -237,6 +339,7 @@ export function createSelectiveBloom(opts: {
 		dispose: () => {
 			bloomPass.dispose();
 			mixPass.dispose();
+			fxaaPass.dispose();
 			bloomComposer.dispose();
 			composer.dispose();
 		},

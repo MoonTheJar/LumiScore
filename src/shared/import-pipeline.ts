@@ -18,6 +18,7 @@ import {
   verifyWithVerovio,
 } from './score-preprocess'
 import type { ImportLogs, ImportModalHandle } from './import-modal'
+import { t } from '../shell/i18n'
 
 export type Fmt =
   | 'mid' | 'kar' | 'xml' | 'mxl' | 'mscz' | 'mscx'
@@ -103,7 +104,13 @@ export interface PipelineResult {
   logs: ImportLogs
 }
 
-const STAGE_NAMES = ['识别文件类型', '转换为 MusicXML', '校验与自动矫正', '展开反复记号', '生成标准 MIDI']
+export const stageNames = (): string[] => [
+  t('imp.stage.detect'),
+  t('imp.stage.convert'),
+  t('imp.stage.validate'),
+  t('imp.stage.repeat'),
+  t('imp.stage.midi'),
+]
 
 /**
  * 运行导入流水线。
@@ -115,6 +122,7 @@ export async function runImportPipeline(
   modal: ImportModalHandle,
   conv: ExternalConverter,
   onApproved: () => void,
+  displayName?: string,
 ): Promise<PipelineResult> {
   const logs: ImportLogs = { fatal: [], auto: [], repeat: [], ok: [] }
   const push = (k: keyof ImportLogs, msg: string): void => {
@@ -129,16 +137,16 @@ export async function runImportPipeline(
   setStage(0, 'run')
   const buf = new Uint8Array(await file.arrayBuffer())
   const ext = file.name.split('.').pop() ?? ''
-  const fmt = detectFormat(buf.slice(0, 8192), ext)
+  const fmt = detectFormat(buf, ext)
   if (fmt === 'unknown') {
     setStage(0, 'error')
     modal.finish('unsupported', {
-      hint: `抱歉，不支持当前文件（${file.name}）。支持 MIDI、MusicXML、MXL、MuseScore 与 GuitarPro。`,
+      hint: t('imp.err.unsupported', { name: file.name }),
     })
     return finish('unsupported')
   }
   setStage(0, 'done', fmt.toUpperCase())
-  const name = file.name.replace(/\.[^.]+$/, '')
+  const name = displayName?.trim() || file.name.replace(/\.[^.]+$/, '')
 
   // ── 阶段 2：转 XML ──
   setStage(1, 'run')
@@ -147,21 +155,21 @@ export async function runImportPipeline(
   try {
     if (fmt === 'xml') {
       xml = new TextDecoder().decode(buf)
-      push('ok', '文件本身就是 MusicXML，直接进入校验')
+      push('ok', t('imp.log.xmlDirect'))
     } else if (fmt === 'mid' || fmt === 'kar') {
       midiOrig = buf
       xml = midiToXml(buf, name)
-      push('auto', 'MIDI → MusicXML：按音高/时间重建谱面（演奏细节不进谱面，原 MIDI 保留用于播放）')
+      push('auto', t('imp.log.midiToXml'))
     } else if (fmt === 'mxl') {
       xml = conv.extractMxl(buf) ?? (await conv.convert('mxl', buf))
-      push('ok', 'MXL 压缩包已解包为 MusicXML')
+      push('ok', t('imp.log.mxlUnpack'))
     } else {
       xml = await conv.convert(fmt, buf)
-      push('auto', `${ext.toUpperCase()} → MusicXML：由本地 MuseScore 引擎转换（转换结果以 XML 为计算真源）`)
+      push('auto', t('imp.log.convert', { ext: ext.toUpperCase() }))
     }
   } catch (err) {
     setStage(1, 'error')
-    push('fatal', `转换失败：${String(err).slice(0, 200)}`)
+    push('fatal', t('imp.err.convert', { err: String(err).slice(0, 200) }))
     modal.finish('fatal')
     return finish('fatal')
   }
@@ -176,7 +184,7 @@ export async function runImportPipeline(
     modal.finish('fatal')
     return finish('fatal')
   }
-  push('ok', 'MusicXML 结构完整（声部 / 小节 / 音符齐全）')
+  push('ok', t('imp.log.structOk'))
   const ac = autocorrectXml(xml)
   if (ac.fatal.length) {
     for (const e of ac.fatal) push('fatal', e)
@@ -193,7 +201,7 @@ export async function runImportPipeline(
   setStage(3, 'run')
   const ep = expandRepeatsXml(xml)
   for (const m of ep.repeat) push('repeat', m)
-  if (!ep.repeat.length) push('ok', '没有需要展开的反复 / 跳转记号')
+  if (!ep.repeat.length) push('ok', t('imp.log.noRepeat'))
   xml = ep.xml
   if (ep.repeat.length) {
     // expandRepeats 克隆小节会复制音符 id，第三页按 id 绑 MIDI 时间时，重复段的音符会
@@ -211,7 +219,7 @@ export async function runImportPipeline(
     const mod = await createVerovioModule()
     tk = new VrvToolkitClass(mod as never) as unknown as { loadData(x: string): boolean }
   } catch (err) {
-    push('fatal', `渲染引擎初始化失败：${String(err).slice(0, 120)}`)
+    push('fatal', t('imp.err.verovioInit', { err: String(err).slice(0, 120) }))
     modal.finish('fatal')
     return finish('fatal')
   }
@@ -221,7 +229,7 @@ export async function runImportPipeline(
     modal.finish('fatal')
     return finish('fatal')
   }
-  push('ok', '渲染引擎校验通过')
+  push('ok', t('imp.log.verovioOk'))
 
   // ── 阶段 5：标准 MIDI（计算真源，由 MuseScore 引擎导出） ──
   setStage(4, 'run')
@@ -232,11 +240,11 @@ export async function runImportPipeline(
     push(
       'ok',
       midiOrig
-        ? 'MuseScore 引擎已由校验后的 XML 导出标准 MIDI（用于计算）；原 MIDI 另存，可在设置里选为播放源'
-        : 'MuseScore 引擎已由校验后的 XML 导出标准 MIDI（播放与计算共用）',
+        ? t('imp.log.midiOrig')
+        : t('imp.log.midiShared'),
     )
   } catch (err) {
-    push('fatal', `标准 MIDI 生成失败：${String(err).slice(0, 160)}`)
+    push('fatal', t('imp.err.midi', { err: String(err).slice(0, 160) }))
     setStage(4, 'error')
     modal.finish('fatal')
     return finish('fatal')
@@ -274,7 +282,7 @@ export async function runImportPipeline(
       }
       push(
         'fatal',
-        `会话存储写入失败（谱面过大或浏览器禁用了 sessionStorage）：${String(err).slice(0, 120)}`,
+        t('imp.err.storage', { err: String(err).slice(0, 120) }),
       )
       setStage(4, 'error')
       modal.finish('fatal')
@@ -292,5 +300,3 @@ export async function runImportPipeline(
   modal.finish(hasChanges ? 'confirm' : 'perfect', { onContinue: commit })
   return finish(hasChanges ? 'confirm' : 'perfect')
 }
-
-export { STAGE_NAMES }

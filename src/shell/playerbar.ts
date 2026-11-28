@@ -164,6 +164,7 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   seek.min = '0'
   seek.max = '1000'
   seek.value = '0'
+  seek.dataset.i18nAria = 'player.seek'
   seek.setAttribute('aria-label', t('player.seek'))
   let seeking = false
   let curTime = 0
@@ -187,12 +188,14 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   vol.min = '0'
   vol.max = '150'
   vol.step = '1'
+  vol.dataset.i18nAria = 'player.volume'
   vol.setAttribute('aria-label', t('player.volume'))
 
   // ── 10 速度文字按钮 ────────────────────────────────────────
   const speedBtn = document.createElement('button')
   speedBtn.type = 'button'
   speedBtn.className = 'sh-pb__speed'
+  speedBtn.dataset.i18nAria = 'player.speed'
   speedBtn.setAttribute('aria-label', t('player.speed'))
   bindTip(speedBtn, () => t('player.speed'))
 
@@ -204,6 +207,7 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   const zoomRange = document.createElement('input')
   zoomRange.type = 'range'
   zoomRange.className = 'sh-pb__mini-range sh-pb__zoom'
+  zoomRange.dataset.i18nAria = 'player.zoom'
   zoomRange.setAttribute('aria-label', t('player.zoom'))
   if (opts.zoom) {
     zoomRange.min = String(opts.zoom.min)
@@ -596,6 +600,7 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   }
 
   onLocaleChange(() => {
+    win.root.setAttribute('aria-label', t('player.title'))
     paintPlay()
     paintVolume()
     paintZoom()

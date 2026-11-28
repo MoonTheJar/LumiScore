@@ -81,11 +81,11 @@ export function openImportProcess(
     const row = document.createElement('div')
     row.className = 'imp-stage'
     row.dataset.state = 'wait'
-    row.innerHTML = `<span class="imp-stage__dot">·</span><span class="imp-stage__label" data-i18n="${s}"></span><span class="imp-stage__note"></span>`
+    row.innerHTML = `<span class="imp-stage__dot">·</span><span class="imp-stage__label"></span><span class="imp-stage__note"></span>`
+    row.querySelector<HTMLElement>('.imp-stage__label')!.textContent = s
     stagesEl.appendChild(row)
     return row
   })
-  applyI18n(stagesEl)
 
   let currentLogs: ImportLogs = { fatal: [], auto: [], repeat: [], ok: [] }
 

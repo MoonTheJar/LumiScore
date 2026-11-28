@@ -77,13 +77,21 @@ export function createContrastProbe(getCanvas: () => HTMLCanvasElement | null): 
     at: -1e9,
   }
 
+  // 上次真正读回画布亮度的时间。drawImage + getImageData 会把 GPU 强制同步，
+  // 超宽屏下每帧读一次是卡顿主凶之一；节流到 ≥300ms 读一次，期间沿用上次结果。
+  let lastRead = -1e9
+
   function sample(): void {
     if (!mqUltra.matches) {
       reset()
+      lastRead = -1e9 // 媒介切走后重置计时，回来首帧立即测
       return
     }
-    // 元素每帧查一次太浪费，300ms 缓存一轮足够（折叠/换段都会过期重查）
     const now = performance.now()
+    // 距上次读回不足 300ms 直接沿用上次结果（首帧 lastRead=-1e9 必走测量）
+    if (now - lastRead < 300) return
+    lastRead = now
+    // 元素每帧查一次太浪费，300ms 缓存一轮足够（折叠/换段都会过期重查）
     if (now - cached.at > 300 || !cached.title || !cached.player) {
       cached = {
         title: document.querySelector<HTMLElement>('.sh-title'),

@@ -18,6 +18,7 @@ import {
 	listResources,
 	subscribe as subscribeRes,
 } from "../shared/resource-manager";
+import { ATLAS_IDS } from "../shared/theme-atlas";
 import { createFloatingWindow } from "../shell/floating";
 import { onLocaleChange, t } from "../shell/i18n";
 import { bringToFront } from "../shell/layer";
@@ -46,9 +47,6 @@ export type TrajShape = "parabola" | "line";
 export type LitMode = "off" | "stream" | "block";
 /** 渲染设备：auto = 逐级降级；gpu = 强制高性能显卡；cpu = 低功耗软渲染 */
 export type DeviceMode = "auto" | "gpu" | "cpu";
-/** 球光晕特效样式（three-glow-mesh）：关闭 / 柔和 / 光环 */
-export type BallGlowStyle = "off" | "soft" | "halo";
-/** 点亮颜色四选一 */
 
 /** 光照设置：顶光（亮度最低 0 = 无光源）+ 天空（环境贴图/环境光） */
 export interface LightSettings {
@@ -69,8 +67,8 @@ export interface GuideLineStyle {
 	followTrack?: boolean; // 仅轨迹线：颜色跟随各轨道配色
 }
 
-/** 预设点亮主题键（实际颜色表在 main.ts 的 LIT_THEMES） */
-export const THEME_KEYS = ["Dark", "Midnight", "Neon", "Sunset", "Ocean"] as const;
+/** 场景主题：auto=跟随站点主题，其余为九色板 id；实际色阶在 main.ts 由 themeRamp 生成 */
+export const THEME_KEYS = ["auto", ...ATLAS_IDS] as const;
 
 /** 巡检调度：自动修的东西也全部保留手动入口，所以「自动」只是开关，不是唯一路径 */
 export interface RepairSettings {
@@ -81,6 +79,23 @@ export interface RepairSettings {
 	onSetting: boolean; // 触发时机：改完场景设置（防抖）
 	onVisible: boolean; // 触发时机：从后台切回前台
 	onContext: boolean; // 触发时机：WebGL 上下文恢复后
+}
+
+/** 撞击特效（小球落到符头瞬间：短闪 + 圆晕 + 冲击波） */
+export interface FxSettings {
+	flashEnabled: boolean; // 撞击短闪总开关
+	flash: number; // 撞击短闪强度 0~1
+	ringEnabled: boolean; // 撞击圆晕总开关
+	ring: number; // 撞击圆晕强度 0~1
+	ringSpread: number; // 圆晕扩散倍数（终止半径 = 起始 × (1+spread)）
+	ringDur: number; // 圆晕时长（秒）
+	ringWidth: number; // 圆晕线宽（×谱线间距）
+	ringSoft: number; // 圆晕渐变指数 1~6
+	ringWave: number; // 冲击波 0~1（越扩散越糊）
+	sparkCount: number; // 每次撞击火花数量 0~60
+	sparkEnabled: boolean; // 撞击火花总开关
+	sparkSpeed: number; // 火花初速倍率
+	sparkSize: number; // 火花大小
 }
 
 /** 与 main.ts 共用的第 5 页外观状态（材质 / 环境 / 运动） */
@@ -99,24 +114,26 @@ export interface SurfSettings {
 	glowLit: number; // 点亮符头光效 0-1
 	brightGround: number; // 底面亮度 0-1
 	groundWidth: number; // 底面宽度（世界单位，以中轴线为基准向两侧各一半）
+	groundWidthAuto: boolean; // true = 自动设为谱表数 × 2
 	groundFade: number; // 底面两侧边缘渐变强度 0-1
 	glowGround: number; // 底面光效 0-1（>0 等于把整块地面当光源）
 	brightSky: number; // 天空/背景亮度 0-1（0=黑 1=白）
 	glowSky: number; // 天空光效 0-1（>0 等于把背景当光源加回来）
 	bloomStrength: number; // 发光缓冲整体放大倍率
+	selectiveBloom: boolean; // true=选择性 Bloom；false=全局 Bloom
 	scoreGlow: number; // 乐谱本身（未点亮谱面）自发光强度，0=不发光
 	lighting: LightSettings;
 	// ── 环境 · 通用 ──
 	device: DeviceMode;
 	rt: boolean; // 光线追踪（实验：实时阴影）
+	fpsLimit: number; // 实时渲染帧率上限，0=不限
+	showFps: boolean; // 通用页显示实时 FPS
 	rise: number; // 凸起高度（世界单位；面板显示 ×100）
 	theme: string; // 预设点亮主题
+	sceneTheme: string; // 预设场景色（auto = 跟随站点强调色）
+	fx: FxSettings; // 撞击特效（小球落到符头瞬间：短闪 + 圆晕 + 冲击波）
 	// ── 运动 · 小球 ──
 	ballSize: number; // 球半径 = 该倍数 × 一个谱线间距（main.ts 构建时实测）
-	/** 小球落到符头的撞击粒子迸发（默认关） */
-	hitFx: boolean;
-	ballGlowStyle: BallGlowStyle; // 球光晕特效（three-glow-mesh）
-	ballGlowRange: number; // 光晕范围（世界单位，外扩厚度）
 	flightMs: number; // 下落时间（到达=点亮）
 	bloomThreshold: number; // bloom 亮度阈值（高于此值才发光）
 	/** 阈值自动钉在发光缓冲峰值下方：手动阈值一旦高于峰值，整层被高通滤成纯黑，
@@ -173,8 +190,6 @@ export interface SurfSettings {
 	pathNums: Partial<Record<PathNumKey, (number | null)[]>>;
 	/** 逐路径字符串覆盖（null/缺省 = 吃全局默认值）：材质预设 / 光晕样式 */
 	pathStrs: Partial<Record<PathStrKey, (string | null)[]>>;
-	/** 逐路径布尔覆盖（null/缺省 = 吃全局默认值）：撞击粒子 */
-	pathBools: Partial<Record<PathBoolKey, (boolean | null)[]>>;
 	/** 修复页签的巡检调度（与外观无关，但同样要落盘） */
 	repair: RepairSettings;
 }
@@ -184,6 +199,8 @@ export interface SettingsPanelHandle {
 	refresh(): void;
 	/** main.ts 派生出新的生效值后调用（自动阈值 / 钳位后的光晕半径），只回填显示 */
 	syncDerived(): void;
+	/** 实时渲染帧率（≤4Hz 更新），不触发整页重绘 */
+	syncPerf(fps: number): void;
 }
 
 /**
@@ -196,16 +213,13 @@ export type PathNumKey =
 	| "brightBall"
 	| "glowBall"
 	| "ballLightIntensity"
-	| "ballGlowRange"
 	| "brightLit"
 	| "glowLit"
 	| "ballRough"
 	| "ballMetal"
 	| "trailPct";
-/** 逐路径字符串项：球材质预设（回落 surf.mat.ball.preset）、球光晕样式（回落 surf.ballGlowStyle） */
-export type PathStrKey = "ballPreset" | "ballGlowStyle";
-/** 逐路径布尔项：撞击粒子（回落 surf.hitFx） */
-export type PathBoolKey = "hitFx";
+/** 逐路径字符串项：球材质预设（回落 surf.mat.ball.preset） */
+export type PathStrKey = "ballPreset";
 
 // ── 小控件工厂 ────────────────────────────────────────────────
 function row(label: string, control: HTMLElement): HTMLElement {
@@ -399,12 +413,34 @@ function riskNote(text: string): HTMLElement {
 /** 正等轴测正方体：折叠气泡与顶栏图标共用同一枚，两处看着就是同一个东西 */
 const CUBE_ICON = `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" draggable="false"><path d="M12 2 21 7 12 12 3 7Z" fill="currentColor" opacity="1"/><path d="M3 7 12 12 12 22 3 17Z" fill="currentColor" opacity="0.48"/><path d="M21 7 12 12 12 22 21 17Z" fill="currentColor" opacity="0.72"/></svg>`;
 
+/** 注释收纳样式：body 无 sp-notes-on 时隐藏所有 .sp-note（覆盖 index.html 里的 .sp-note）。
+ *  开关按钮沿用图钉的圆形小按钮视觉，开启态高亮 --sh-accent。 */
+function ensureSpNotesStyle(): void {
+	if (document.getElementById("sp-notes-style")) return;
+	const st = document.createElement("style");
+	st.id = "sp-notes-style";
+	st.textContent = [
+		"body:not(.sp-notes-on) .sp-note { display: none; }",
+		".sp-head { position: relative; }",
+		".sp-reset-btn { flex: none; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--sh-text); font: inherit; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }",
+		".sp-reset-btn:hover { background: var(--sh-surface-2); color: var(--sh-accent); }",
+		".sp-reset-btn:active { background: color-mix(in srgb, var(--sh-accent) 18%, transparent); }",
+		".sp-reset-tip { position: absolute; top: calc(100% + 6px); left: 8px; z-index: 20; max-width: min(280px, 70vw); padding: 6px 9px; border: 1px solid var(--sh-border); border-radius: 8px; background: var(--sh-surface); color: var(--sh-text); box-shadow: var(--sh-shadow-2); font-size: 11.5px; line-height: 1.45; pointer-events: none; }",
+		".sp-notes-toggle { flex: none; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--sh-text); font: inherit; font-size: 15px; font-weight: 650; line-height: 1; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }",
+		".sp-notes-toggle:hover { background: var(--sh-surface-2); color: var(--sh-accent); }",
+		".sp-notes-toggle[aria-pressed='true'] { color: var(--sh-accent); background: color-mix(in srgb, var(--sh-accent) 14%, transparent); }",
+	].join("\n");
+	document.head.append(st);
+}
+
 export function createSettingsPanel(
 	settings: SurfSettings,
 	onChange: (patch: Partial<SurfSettings>) => void,
 	onOpenCache?: () => void,
 	isPlaying?: () => boolean,
 	shell?: ShellHandle,
+	onResetAll?: () => void,
+	onResetPage?: (page: string, envTab: string, motionTab: string) => void,
 ): SettingsPanelHandle {
 	const host = document.createElement("div");
 	host.className = "sp-host sp-host--wide";
@@ -440,12 +476,87 @@ export function createSettingsPanel(
 		host,
 	})
 
+	ensureSpNotesStyle();
+
 	// ── 标题行 ──
 	const head = document.createElement("div");
 	head.className = "sp-head";
 	const title = document.createElement("strong");
 	title.textContent = t("sp.title");
-	head.append(win.grip, title, win.pinBtn, win.closeBtn);
+	const resetBtn = document.createElement("button");
+	resetBtn.type = "button";
+	resetBtn.className = "sp-reset-btn";
+	resetBtn.dataset.i18nAria = "sp.resetAll";
+	resetBtn.dataset.i18nTitle = "sp.resetTip";
+	resetBtn.setAttribute("aria-label", t("sp.resetAll"));
+	resetBtn.title = t("sp.resetTip");
+	resetBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 10a8 8 0 1 1 2.3 7.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M4 4v6h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+	const resetTip = document.createElement("span");
+	resetTip.className = "sp-reset-tip";
+	resetTip.dataset.i18n = "sp.resetTip";
+	resetTip.textContent = t("sp.resetTip");
+	resetTip.hidden = true;
+	let resetTimer = 0;
+	let resetLongPressed = false;
+	let resetTipTimer = 0;
+	const showResetTip = (): void => {
+		resetTip.hidden = false;
+		window.clearTimeout(resetTipTimer);
+		resetTipTimer = window.setTimeout(() => { resetTip.hidden = true; }, 1400);
+	};
+	resetBtn.addEventListener("pointerdown", (e) => {
+		if (e.button !== 0) return;
+		resetLongPressed = false;
+		window.clearTimeout(resetTimer);
+		resetTimer = window.setTimeout(() => {
+			resetLongPressed = true;
+			resetTip.hidden = true;
+			onResetAll?.();
+		}, 700);
+	});
+	const cancelResetPress = (): void => window.clearTimeout(resetTimer);
+	resetBtn.addEventListener("pointerup", cancelResetPress);
+	resetBtn.addEventListener("pointercancel", cancelResetPress);
+	resetBtn.addEventListener("pointerleave", cancelResetPress);
+	resetBtn.addEventListener("click", () => {
+		if (resetLongPressed) {
+			resetLongPressed = false;
+			return;
+		}
+		showResetTip();
+	});
+	resetBtn.addEventListener("dblclick", () => {
+		window.clearTimeout(resetTipTimer);
+		resetTip.hidden = true;
+		onResetPage?.(activePage, envTab, motionTab);
+	});
+	// 注释收纳开关（?）：持久化 midee.spNotes，'1' 显示 / '0' 隐藏（默认）
+	const SP_NOTES_KEY = "midee.spNotes";
+	const notesToggle = document.createElement("button");
+	notesToggle.type = "button";
+	notesToggle.className = "sp-notes-toggle";
+	notesToggle.textContent = "?";
+	let spNotesOn = false;
+	try {
+		spNotesOn = localStorage.getItem(SP_NOTES_KEY) === "1";
+	} catch {
+		/* noop */
+	}
+	const applySpNotes = (on: boolean): void => {
+		spNotesOn = on;
+		document.body.classList.toggle("sp-notes-on", on);
+		notesToggle.setAttribute("aria-pressed", String(on));
+		notesToggle.title = on ? t("sp.notesHide") : t("sp.notesShow");
+		notesToggle.setAttribute("aria-label", notesToggle.title);
+		try {
+			localStorage.setItem(SP_NOTES_KEY, on ? "1" : "0");
+		} catch {
+			/* noop */
+		}
+	};
+	notesToggle.addEventListener("click", () => applySpNotes(!spNotesOn));
+	applySpNotes(spNotesOn);
+	head.append(win.grip, title, resetBtn, resetTip, notesToggle, win.pinBtn, win.closeBtn);
 
 	// ── 左右分栏骨架 ──
 	const split = document.createElement("div");
@@ -454,10 +565,13 @@ export function createSettingsPanel(
 	// 左列：分类树
 	const nav = document.createElement("div");
 	nav.className = "sp-nav";
+	// 顶级大类增至 7 项后，左栏高度可能超出默认的 .sp-split 高度，允许独立纵向滚动兜底
+	nav.style.overflowY = "auto";
 	const NAV_ITEMS: { id: string; labelKey: string }[] = [
 		{ id: "score", labelKey: "sp.nav.score" },
 		{ id: "ball", labelKey: "sp.nav.ball" },
 		{ id: "lit", labelKey: "sp.nav.lit" },
+		{ id: "fx", labelKey: "sp.nav.fx" },
 		{ id: "path", labelKey: "sp.nav.path" },
 		{ id: "env", labelKey: "sp.nav.env" },
 		{ id: "general", labelKey: "sp.nav.general" },
@@ -794,7 +908,6 @@ export function createSettingsPanel(
 		brightBall: (s) => s.brightBall,
 		glowBall: (s) => s.glowBall,
 		ballLightIntensity: (s) => s.ballLightIntensity,
-		ballGlowRange: (s) => s.ballGlowRange,
 		brightLit: (s) => s.brightLit,
 		glowLit: (s) => s.glowLit,
 		ballRough: (s) => s.matTune.ball.rough,
@@ -850,10 +963,9 @@ export function createSettingsPanel(
 			ctl,
 		);
 	}
-	// ── 逐路径字符串（材质预设 / 光晕样式）：原本全局，本轮改造成分轨可调 ──
+	// ── 逐路径字符串（材质预设）：原本全局，本轮改造成分轨可调 ──
 	const STR_GLOBAL: Record<PathStrKey, (s: SurfSettings) => string> = {
 		ballPreset: (s) => s.mat.ball.preset,
-		ballGlowStyle: (s) => s.ballGlowStyle,
 	};
 	function globalStr(key: PathStrKey): string {
 		return STR_GLOBAL[key](settings);
@@ -881,34 +993,6 @@ export function createSettingsPanel(
 		const ctl = selectOf(items, vals[0] ?? globalStr(key), (v) =>
 			writeStrs(key, v, false),
 		);
-		ctl.addEventListener("change", () => renderPage());
-		return row(multi ? `${label} · ${t("sp.multi")}` : label, ctl);
-	}
-	// ── 逐路径布尔（撞击粒子）：原本全局，本轮改造成分轨可调 ──
-	const BOOL_GLOBAL: Record<PathBoolKey, (s: SurfSettings) => boolean> = {
-		hitFx: (s) => s.hitFx,
-	};
-	function globalBool(key: PathBoolKey): boolean {
-		return BOOL_GLOBAL[key](settings);
-	}
-	function scopeBools(key: PathBoolKey): boolean[] {
-		const g = globalBool(key);
-		const arr = settings.pathBools[key];
-		return [...new Set(pathScope().map((i) => arr?.[i] ?? g))];
-	}
-	function writeBools(key: PathBoolKey, v: boolean, rerender = true): void {
-		const arr = [...(settings.pathBools[key] ?? [])];
-		for (const i of pathScope()) arr[i] = v;
-		onChange({ pathBools: { ...settings.pathBools, [key]: arr } });
-		if (rerender) renderPage();
-	}
-	/** 逐路径复选框：多值时半选（indeterminate），点击即把作用域内所有路径统一 */
-	function pathCheckbox(label: string, key: PathBoolKey): HTMLElement {
-		const vals = scopeBools(key);
-		const multi = vals.length > 1;
-		const checked = multi ? false : (vals[0] ?? globalBool(key));
-		const ctl = checkbox(checked, (c) => writeBools(key, c, false));
-		if (multi) ctl.indeterminate = true;
 		ctl.addEventListener("change", () => renderPage());
 		return row(multi ? `${label} · ${t("sp.multi")}` : label, ctl);
 	}
@@ -954,6 +1038,7 @@ export function createSettingsPanel(
 	// 记下控件句柄，派生后单独回填，不整页重绘（重绘会打断正在拖的滑轨）
 	let bloomThrCtl: SlideCtl | null = null;
 	let bloomRadCtl: SlideCtl | null = null;
+	let fpsValueEl: HTMLSpanElement | null = null;
 	let envTab: "sky" | "ground" | "ambient" = "sky";
 	// 光源开关是用 keyIntensity 表达的（关 = 写 0），所以「关」这个动作本身会把
 	// 用户设定的强度抹掉，重开时只能凭一个写死的数还原。这里记住最后一次有效强度。
@@ -967,12 +1052,14 @@ export function createSettingsPanel(
 		closePop();
 		bloomThrCtl = null;
 		bloomRadCtl = null;
+		fpsValueEl = null;
 		for (const k of Object.keys(navBtns))
 			navBtns[k]!.classList.toggle("sp-nav__btn--on", k === activePage);
 		content.textContent = "";
 		if (activePage === "score") renderScorePage(content);
 		else if (activePage === "ball") renderMotionPage(content, "ball");
 		else if (activePage === "lit") renderMotionPage(content, "lit");
+		else if (activePage === "fx") renderFxPage(content);
 		else if (activePage === "path") renderMotionPage(content, "traj");
 		else if (activePage === "env") renderEnvPage(content);
 		else renderGeneral(content);
@@ -1506,6 +1593,11 @@ export function createSettingsPanel(
 			const patchGround = (over: Partial<ObjMatConfig>): void =>
 				onChange({ mat: { ...settings.mat, ground: { ...groundCfg, ...over } } });
 			const rerender = (): void => renderPage();
+			const widthCtl = slider(2, Math.max(200, settings.groundWidth), 1, settings.groundWidth, (v) =>
+				onChange({ groundWidth: v, groundWidthAuto: false }),
+			);
+			widthCtl.range.addEventListener("pointerup", () => renderPage());
+			widthCtl.num.addEventListener("change", () => renderPage());
 			root.append(
 				subhead(t("sp.groundMat")),
 				row(
@@ -1535,18 +1627,15 @@ export function createSettingsPanel(
 						onChange({ glowGround: v }),
 					),
 				),
-				row(
-					t("sp.groundWidth"),
-					slider(2, 200, 1, settings.groundWidth, (v) =>
-						onChange({ groundWidth: v }),
-					),
-				),
+				row(t("sp.groundWidth"), widthCtl),
+				...(settings.groundWidthAuto ? [note(t("sp.groundWidthAutoNote"))] : []),
 				row(
 					t("sp.groundFade"),
 					slider(0, 1, 0.01, settings.groundFade, (v) =>
 						onChange({ groundFade: v }),
 					),
 				),
+				note(t("sp.groundNote")),
 			);
 		} else {
 			// 环境光
@@ -1576,11 +1665,42 @@ export function createSettingsPanel(
 						onChange({ lighting: { ...settings.lighting, env: v } }),
 					),
 				),
+				note(t("sp.ambientNote")),
 			);
 		}
 	}
 
 	function renderGeneral(root: HTMLElement): void {
+		root.append(
+			row(
+				t("sp.themePreset"),
+				selectOf(
+					[
+						{ v: "auto", l: t("sp.theme.auto") },
+						...ATLAS_IDS.map((id) => ({ v: id, l: t(`sp.theme.${id}`) })),
+					],
+					settings.theme,
+					(v) => {
+						onChange({ theme: v });
+						renderPage();
+					},
+				),
+			),
+			row(
+				t("sp.sceneThemePreset"),
+				selectOf(
+					[
+						{ v: "auto", l: t("sp.theme.auto") },
+						...ATLAS_IDS.map((id) => ({ v: id, l: t(`sp.theme.${id}`) })),
+					],
+					settings.sceneTheme,
+					(v) => {
+						onChange({ sceneTheme: v });
+						renderPage();
+					},
+				),
+			),
+		);
 		root.append(
 			row(
 				t("sp.viewRadius"),
@@ -1621,6 +1741,36 @@ export function createSettingsPanel(
 		);
 		root.append(note(t("sp.deviceNote")));
 
+		root.append(
+			row(
+				t("sp.fpsLimit"),
+				selectOf(
+					[
+						{ v: "0", l: t("sp.fpsUnlimited") },
+						{ v: "30", l: "30 FPS" },
+						{ v: "60", l: "60 FPS" },
+						{ v: "90", l: "90 FPS" },
+						{ v: "120", l: "120 FPS" },
+					],
+					String(settings.fpsLimit),
+					(v) => onChange({ fpsLimit: Number(v) }),
+				),
+			),
+			row(
+				t("sp.showFps"),
+				checkbox(settings.showFps, (c) => {
+					onChange({ showFps: c });
+					renderPage();
+				}),
+			),
+		);
+		if (settings.showFps) {
+			fpsValueEl = document.createElement("span");
+			fpsValueEl.className = "sp-fps";
+			fpsValueEl.textContent = "-- FPS";
+			root.append(row(t("sp.fps"), fpsValueEl));
+		}
+
 		// 光线追踪（实验）：实时阴影
 		root.append(
 			row(
@@ -1649,20 +1799,6 @@ export function createSettingsPanel(
 			}),
 		);
 
-		// 预设主题（自顶栏迁入）
-		root.append(
-			row(
-				t("sp.themePreset"),
-				selectOf(
-					THEME_KEYS.map((k) => ({ v: k, l: k })),
-					settings.theme,
-					(v) => {
-						onChange({ theme: v });
-						renderPage();
-					},
-				),
-			),
-		);
 	}
 
 	/** 可拖动 + 可输入 + 确认按钮（重建类设置用：改完点确认才应用，避免高频全量重建） */
@@ -1721,6 +1857,7 @@ export function createSettingsPanel(
 				t("sp.material"),
 				buildMatDropdown("score", scoreCfg, rerender),
 			),
+			note(t("sp.texSourceNote")),
 			row(
 				t("sp.rough"),
 				slider(0, 1, 0.01, settings.matTune.score.rough, (v) =>
@@ -1797,8 +1934,9 @@ export function createSettingsPanel(
 			// 手动拖阈值 = 用户明确接管：自动模式当场关掉，否则下一次 applySurf
 			// 又把它改回去，滑杆看起来像「拖了没反应」
 			onChange({ bloomThreshold: v, bloomAutoThreshold: false });
-			renderPage();
 		});
+		thr.range.addEventListener("pointerup", () => renderPage());
+		thr.num.addEventListener("change", () => renderPage());
 		bloomThrCtl = thr;
 		if (settings.bloomAutoThreshold) {
 			// 禁用但正常显示数值位置：自动值由 syncBloomThreshold 算出后
@@ -1842,21 +1980,11 @@ export function createSettingsPanel(
 		root.append(
 			subhead(t("sp.size")),
 			pathSlider(t("sp.ballSize"), "ballSize", 0.1, 2, 0.01),
-			pathCheckbox(t("sp.hitFx"), "hitFx"),
 		);
 		root.append(
 			subhead(t("sp.trailGlow")),
 			pathSlider(t("sp.trailLen"), "trailPct", 0, 200, 5),
-			pathSelect(t("sp.glowStyle"), "ballGlowStyle", [
-				{ v: "off", l: t("sp.glowStyle.off") },
-				{ v: "soft", l: t("sp.glowStyle.soft") },
-				{ v: "halo", l: t("sp.glowStyle.halo") },
-			]),
 		);
-		// 作用域内任意路径光晕样式 ≠ off 才显示范围滑杆
-		if (scopeStrs("ballGlowStyle").some((s) => s !== "off")) {
-			root.append(pathSlider(t("sp.glowRange"), "ballGlowRange", 0, 2, 0.05));
-		}
 		root.append(
 			subhead(t("sp.emission")),
 			pathSlider(t("sp.ballBright"), "brightBall", 0, 1, 0.01),
@@ -1915,6 +2043,7 @@ export function createSettingsPanel(
 				}),
 			);
 		}
+		root.append(note(t("sp.trailNote")));
 	}
 
 	function renderLit(root: HTMLElement): void {
@@ -1929,6 +2058,7 @@ export function createSettingsPanel(
 					renderPage();
 				}),
 			),
+			...(settings.litFollowBall ? [] : [note(t("sp.followBallHint"))]),
 			subhead(t("sp.litSubToggles")),
 			// ── 元素点亮三档：连音线 / 圆滑线 / 指法 / 和弦标记 / 歌词 ──
 			// 只控制点亮发光，不控制元素是否显示（显示与否在乐谱页管理）。跟随小球与否都显示。
@@ -1969,6 +2099,79 @@ export function createSettingsPanel(
 			pathSlider(t("sp.litBright"), "brightLit", 0, 1, 0.01),
 			pathSlider(t("sp.litGlow"), "glowLit", 0, 1, 0.01),
 		);
+	}
+
+	function renderFxPage(root: HTMLElement): void {
+		const patchFx = (over: Partial<FxSettings>): void =>
+			onChange({ fx: { ...settings.fx, ...over } });
+		const setSlideEnabled = (ctl: SlideCtl, enabled: boolean): void => {
+			ctl.range.disabled = !enabled;
+			ctl.num.disabled = !enabled;
+		};
+		const flashCtl = slider(0, 1, 0.05, settings.fx.flash, (v) => patchFx({ flash: v }));
+		setSlideEnabled(flashCtl, settings.fx.flashEnabled);
+		root.append(
+			subhead(t("sp.fxFlashGroup")),
+			row(
+				t("sp.fx.flash"),
+				checkbox(settings.fx.flashEnabled, (c) => {
+					patchFx({ flashEnabled: c });
+					renderPage();
+				}),
+			),
+			row(t("sp.fx.strength"), flashCtl),
+		);
+
+		const ringCtl = slider(0, 1, 0.05, settings.fx.ring, (v) => patchFx({ ring: v }));
+		const ringSpreadCtl = slider(0, 8, 0.1, settings.fx.ringSpread, (v) => patchFx({ ringSpread: v }));
+		const ringDurCtl = slider(0.1, 3, 0.05, settings.fx.ringDur, (v) => patchFx({ ringDur: v }));
+		const ringWidthCtl = slider(0.05, 1.5, 0.05, settings.fx.ringWidth, (v) => patchFx({ ringWidth: v }));
+		const ringSoftCtl = slider(1, 6, 0.1, settings.fx.ringSoft, (v) => patchFx({ ringSoft: v }));
+		const ringWaveCtl = slider(0, 1, 0.05, settings.fx.ringWave, (v) => patchFx({ ringWave: v }));
+		for (const ctl of [ringCtl, ringSpreadCtl, ringDurCtl, ringWidthCtl, ringSoftCtl, ringWaveCtl])
+			setSlideEnabled(ctl, settings.fx.ringEnabled);
+		root.append(
+			subhead(t("sp.fxRingGroup")),
+			row(
+				t("sp.fx.ring"),
+				checkbox(settings.fx.ringEnabled, (c) => {
+					patchFx({ ringEnabled: c });
+					renderPage();
+				}),
+			),
+			row(t("sp.fx.strength"), ringCtl),
+			row(t("sp.fx.ringSpread"), ringSpreadCtl),
+			row(t("sp.fx.ringDur"), ringDurCtl),
+			row(t("sp.fx.ringWidth"), ringWidthCtl),
+			row(t("sp.fx.ringSoft"), ringSoftCtl),
+			row(t("sp.fx.ringWave"), ringWaveCtl),
+		);
+
+		const sparkCountCtl = slider(0, 60, 1, settings.fx.sparkCount, (v) => patchFx({ sparkCount: v }));
+		const sparkSpeedCtl = slider(0, 3, 0.05, settings.fx.sparkSpeed, (v) => patchFx({ sparkSpeed: v }));
+		const sparkSizeCtl = slider(0.02, 0.2, 0.005, settings.fx.sparkSize, (v) => patchFx({ sparkSize: v }));
+		for (const ctl of [sparkCountCtl, sparkSpeedCtl, sparkSizeCtl])
+			setSlideEnabled(ctl, settings.fx.sparkEnabled);
+		root.append(
+			subhead(t("sp.fxSparkGroup")),
+			row(
+				t("sp.fxSparkGroup"),
+				checkbox(settings.fx.sparkEnabled, (c) => {
+					patchFx({ sparkEnabled: c });
+					renderPage();
+				}),
+			),
+			row(t("sp.fx.sparkCount"), sparkCountCtl),
+			row(t("sp.fx.sparkSpeed"), sparkSpeedCtl),
+			row(t("sp.fx.sparkSize"), sparkSizeCtl),
+		);
+		root.append(
+			row(
+				t("sp.selectiveBloom"),
+				checkbox(settings.selectiveBloom, (c) => onChange({ selectiveBloom: c })),
+			),
+		);
+		root.append(note(t("sp.fx.note")));
 	}
 
 	function renderTrack(root: HTMLElement): void {
@@ -2086,6 +2289,7 @@ export function createSettingsPanel(
 				t("sp.opacity"),
 				slider(0, 1, 0.05, g.opacity, (v) => patchLine({ opacity: v })),
 			),
+			note(t("sp.guideNote")),
 		);
 	}
 
@@ -2102,6 +2306,11 @@ export function createSettingsPanel(
 			const b = navBtns[it.id];
 			if (b) b.textContent = t(it.labelKey);
 		}
+		notesToggle.title = spNotesOn ? t("sp.notesHide") : t("sp.notesShow");
+		notesToggle.setAttribute("aria-label", notesToggle.title);
+		resetBtn.title = t("sp.resetTip");
+		resetBtn.setAttribute("aria-label", t("sp.resetAll"));
+		resetTip.textContent = t("sp.resetTip");
 		renderPage();
 	});
 
@@ -2116,6 +2325,9 @@ export function createSettingsPanel(
 		syncDerived() {
 			if (bloomThrCtl) bloomThrCtl.sync(settings.bloomThreshold);
 			if (bloomRadCtl) bloomRadCtl.sync(settings.bloomRadius);
+		},
+		syncPerf(fps) {
+			if (fpsValueEl) fpsValueEl.textContent = `${fps.toFixed(1)} FPS`;
 		},
 	};
 }

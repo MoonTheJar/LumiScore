@@ -72,12 +72,17 @@ export async function ensureTextureCatalog(): Promise<void> {
   texCatalogLoading = (async () => {
     try {
       const list = await fetchTextureList()
-      setCatalog('texture', list.map((a) => ({
-        id: a.id,
-        name: a.name,
-        label: texNameZh(a.name),
-        group: catLeafZh(a.category || a.categories?.[0] || ''),
-      })))
+      setCatalog('texture', list.map((a) => {
+        const group = a.category || a.categories?.[0] || ''
+        const leaf = group.split('/').pop() ?? group
+        return {
+          id: a.id,
+          name: a.name,
+          label: texNameZh(a.name),
+          group: catLeafZh(group),
+          groupEn: leaf.replace(/[_-]+/g, ' ').trim() || 'Other',
+        }
+      }))
       texCatalogLoaded = true
     } catch {
       /* 清单拉取失败不影响已下载贴图的展示；下次再试 */

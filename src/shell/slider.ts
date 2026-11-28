@@ -74,13 +74,19 @@ export function bindSliderPair(
 ): (v: number) => void {
 	const fmt = opts.fmt ?? ((v) => String(v));
 	const updateFill = setupSlider(slide, { noHide: opts.noHide });
+	const clampValue = (v: number): number => {
+		if (opts.min !== undefined) v = Math.max(opts.min, v);
+		if (opts.max !== undefined) v = Math.min(opts.max, v);
+		return v;
+	};
 	const sync = (v: number): void => {
+		v = clampValue(v);
 		slide.value = String(v);
 		num.value = fmt(v);
 		updateFill();
 	};
 	slide.addEventListener("input", () => {
-		const v = Number(slide.value) || 0;
+		const v = clampValue(Number(slide.value) || 0);
 		set(v);
 		num.value = fmt(v);
 		updateFill();
@@ -88,23 +94,26 @@ export function bindSliderPair(
 	if (opts.commitOnChange) {
 		num.addEventListener("change", () => {
 			let v = Number(num.value);
-			if (opts.min !== undefined && opts.max !== undefined) {
-				v = Math.min(opts.max, Math.max(opts.min, v));
-			}
 			if (!Number.isFinite(v)) {
 				sync(Number(slide.value));
 				return;
 			}
+			v = clampValue(v);
 			set(v);
 			sync(v);
 		});
 	} else {
 		num.addEventListener("input", () => {
-			const v = Number(num.value);
-			if (Number.isNaN(v)) return;
+			const raw = Number(num.value);
+			if (!Number.isFinite(raw)) return;
+			const v = clampValue(raw);
 			set(v);
 			slide.value = String(v);
 			updateFill();
+		});
+		num.addEventListener("change", () => {
+			const raw = Number(num.value);
+			sync(Number.isFinite(raw) ? raw : Number(slide.value));
 		});
 	}
 	num.addEventListener("keydown", (e) => {

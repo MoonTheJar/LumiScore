@@ -148,14 +148,20 @@ export function createSelect(opts: {
     document.body.append(dd);
     const r = btn.getBoundingClientRect();
     const w = dd.offsetWidth || 252;
-    const h = dd.offsetHeight || 120;
+    const full = dd.offsetHeight || 120;
     dd.style.position = 'fixed';
     dd.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - w - 8))}px`;
-    // 下面放不下就往上弹；两个方向都得夹回窗口内——锚点被滚出窗口时，
-    // 光算 r.top - h 仍可能把整块甩到下沿之外
+    // 优先向下展开：下方空间不够时**压缩列表高度**（内部滚动），而不是把整块弹到
+    // 按钮上方——悬浮窗里的下拉弹上去会被窗口上沿裁掉一截，看着像"被挤到窗下面"。
     const below = window.innerHeight - r.bottom - 12;
-    const top = below >= h || r.top < below ? r.bottom + 4 : r.top - h - 4;
-    dd.style.top = `${Math.max(8, Math.min(top, window.innerHeight - h - 8))}px`;
+    const above = r.top - 12;
+    if (below >= 96 || below >= above) {
+      dd.style.maxHeight = `${Math.max(64, Math.min(full, below))}px`;
+      dd.style.top = `${r.bottom + 4}px`;
+    } else {
+      dd.style.maxHeight = `${Math.max(64, Math.min(full, above))}px`;
+      dd.style.top = `${Math.max(8, r.top - dd.offsetHeight - 4)}px`;
+    }
     openDd = { el: dd, btn };
     btn.classList.add('is-open');
     btn.setAttribute('aria-expanded', 'true');
@@ -164,7 +170,8 @@ export function createSelect(opts: {
     ;(items.find((it) => it.dataset.v === cur) ?? items[0])?.focus();
   }
 
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation()
     if (openDd?.btn === btn) {
       closeOpen();
       return;

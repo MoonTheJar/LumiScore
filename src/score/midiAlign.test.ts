@@ -66,6 +66,29 @@ describe("alignHeadsToEvents", () => {
 		}
 	});
 
+	it("前导静音与变速同时存在时仍绑定真实 MIDI 时间戳", () => {
+		const { hs, evs } = grid(2);
+		for (const e of evs) e.time += 11;
+		const m = alignHeadsToEvents(hs, evs);
+		expect(m.size).toBe(hs.length);
+		expect(m.get("n0-0")).toBeCloseTo(11, 6);
+		expect(m.get("n1-2")).toBeCloseTo(11 + (4 + 1) * 2, 6);
+	});
+
+	it("多谱表按匹配度选择 MIDI 轨，保留各轨真实时间戳", () => {
+		const hs = [
+			head({ noteId: "melody", onset: 0, midi: 79, staff: 1 }),
+			head({ noteId: "bass", onset: 0, midi: 43, staff: 2 }),
+		];
+		const evs = [
+			{ ...ev(5, 79), channel: 0 },
+			{ ...ev(0, 43), channel: 1 },
+		];
+		const m = alignHeadsToEvents(hs, evs);
+		expect(m.get("melody")).toBe(5);
+		expect(m.get("bass")).toBe(0);
+	});
+
 	it("多个声部交错也能按时间对齐（不是按数组下标）", () => {
 		const hs = [
 			head({ noteId: "a", onset: 0, midi: 60, measure: 1 }),

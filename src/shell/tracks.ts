@@ -16,6 +16,7 @@ import type { MideePlayer, MidiTrack, SoundTarget } from '../3dpreview/player'
 import { INSTRUMENT_NAMES, GM_CHINESE_NAMES, GM_FAMILY_NAMES, type InstrumentId } from '../3dpreview/instruments'
 import { GM_PROGRAM_NAMES } from '../3dpreview/smplr-soundfont'
 import { listDownloaded, subscribe as subscribeRes } from '../shared/resource-manager'
+import { bringToFront } from './layer'
 
 export interface TrackPanelOptions {
   getPlayer(): MideePlayer | null
@@ -332,7 +333,8 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
         b.type = 'button'
         b.className = 'sh-tracks__dd-item' + (v === cur ? ' is-cur' : '')
         b.textContent = label
-        b.addEventListener('click', () => {
+        b.addEventListener('click', (e) => {
+          e.stopPropagation()
           if (v === '__more') {
             opts.onOpenCache?.()
           } else {
@@ -369,7 +371,9 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
       // 固定的「下载更多音色」入口（不再是浏览器原生 select 弹层，跨浏览器样式一致）
       dd.append(mkGrp(t('tracks.sound.moreGroup')), mkItem('__more', t('tracks.sound.more')))
 
+      dd.addEventListener('click', (e) => e.stopPropagation())
       document.body.append(dd)
+      bringToFront(dd)
       const r = btn.getBoundingClientRect()
       dd.style.position = 'fixed'
       dd.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 268))}px`

@@ -14,59 +14,192 @@ export const CORR_SLOPE = 0.5;
 const CORR_MIN_ANCHORS = 2;
 
 /**
- * 符头 ↔ 演奏事件单调对齐：同音高、且拍位×速度标量落在同一个时间窗内才算同一个音。
- *
- * `h.onset` 是四分音符拍数、`e.time` 是秒，两者只差一个全曲速度标量：先按 1 试，
- * 命中率不到一半再按同位时间差的中位数标定速度重跑一次（不假设拍号/速度）。
- * 两侧都允许多余项：符头多（tie 延续/装饰音没进 MIDI）就跳符头，事件多（MIDI 里
- * tie 拆成两个音）就跳事件，谁在前由时间决定，因此错一处不会带歪整条链。
+ * 符头 ↔ 演奏事件单调对齐：同音高，且拍位经过全曲速度/前导偏移换算后落入同一时间窗。
+ * 两侧允许多余项；MIDI 事件时间原样写入结果，不做二次时间矫正。
  */
+function alignGroup(
+	hs: readonly XmlHead[],
+	evs: readonly PlayEvent[],
+): Map<string, number> {
+	if (!hs.length || !evs.length) return new Map();
+	const headsByPitch = new Map<number, XmlHead[]>();
+	const eventsByPitch = new Map<number, PlayEvent[]>();
+	for (const h of hs) {
+		if (h.midi === null) continue;
+		const list = headsByPitch.get(h.midi) ?? [];
+		list.push(h);
+		headsByPitch.set(h.midi, list);
+	}
+	for (const e of evs) {
+		const list = eventsByPitch.get(e.midi) ?? [];
+		list.push(e);
+		eventsByPitch.set(e.midi, list);
+	}
+	for (const list of headsByPitch.values()) list.sort((a, b) => a.onset - b.onset);
+	for (const list of eventsByPitch.values()) list.sort((a, b) => a.time - b.time);
+	const tolByPitch = new Map<number, number>();
+	for (const [midi, events] of eventsByPitch) {
+		let minGap = Infinity;
+		for (let k = 1; k < events.length; k++) minGap = Math.min(minGap, events[k]!.time - events[k - 1]!.time);
+		tolByPitch.set(midi, Number.isFinite(minGap) ? minGap : Infinity);
+	}
+
+	const orderedHeads = hs.slice().sort((a, b) => a.onset - b.onset || (a.midi ?? 0) - (b.midi ?? 0));
+	const orderedEvents = evs.slice().sort((a, b) => a.time - b.time || a.midi - b.midi);
+	const seedPairs: { onset: number; time: number; id?: string }[] = [];
+	let i = 0,
+		j = 0;
+	while (i < orderedHeads.length && j < orderedEvents.length) {
+		const h = orderedHeads[i]!;
+		const e = orderedEvents[j]!;
+		if (h.midi === e.midi) {
+			seedPairs.push({ onset: h.onset, time: e.time, id: h.noteId ?? undefined });
+			i++;
+			j++;
+			continue;
+		}
+		let nextHeadPitch = -1;
+		let nextEventPitch = -1;
+		for (let k = j + 1; k < Math.min(orderedEvents.length, j + 17); k++) {
+			if (orderedEvents[k]!.midi === h.midi) { nextHeadPitch = k - j; break; }
+		}
+		for (let k = i + 1; k < Math.min(orderedHeads.length, i + 17); k++) {
+			if (orderedHeads[k]!.midi === e.midi) { nextEventPitch = k - i; break; }
+		}
+		if (nextHeadPitch >= 0 && (nextEventPitch < 0 || nextHeadPitch <= nextEventPitch)) j++;
+		else if (nextEventPitch >= 0) i++;
+		else if (i / orderedHeads.length < j / orderedEvents.length) i++;
+		else j++;
+	}
+	const addSeeds = (equalOnly: boolean): void => {
+		for (const [midi, heads] of headsByPitch) {
+			const events = eventsByPitch.get(midi);
+			if (!events?.length || (equalOnly && heads.length !== events.length)) continue;
+			const count = Math.min(heads.length, events.length);
+			const samples = Math.min(64, count);
+			for (let k = 0; k < samples; k++) {
+				const f = samples > 1 ? k / (samples - 1) : 0;
+				const hi = Math.round(f * (heads.length - 1));
+				const ei = Math.round(f * (events.length - 1));
+				seedPairs.push({ onset: heads[hi]!.onset, time: events[ei]!.time });
+			}
+		}
+	};
+	if (seedPairs.length < 8) addSeeds(true);
+	if (seedPairs.length < 8) addSeeds(false);
+	const estimateAffine = (pairs: { onset: number; time: number }[]): { scale: number; offset: number } => {
+		const sorted = pairs.slice().sort((a, b) => a.onset - b.onset || a.time - b.time);
+		const slopes: number[] = [];
+		const step = Math.max(1, Math.floor(sorted.length / 64));
+		for (let i = 0; i + step < sorted.length; i += step) {
+			const a = sorted[i]!;
+			const b = sorted[i + step]!;
+			const span = b.onset - a.onset;
+			if (span > 1e-6) slopes.push((b.time - a.time) / span);
+		}
+		const positive = slopes.filter((s) => Number.isFinite(s) && s > 1e-6).sort((a, b) => a - b);
+		const scale = positive.length ? positive[Math.floor(positive.length / 2)]! : 1;
+		return { scale, offset: median(sorted.map((p) => p.time - p.onset * scale)) };
+	};
+	const match = (scale: number, offset: number): Map<string, number> => {
+		const out = new Map<string, number>();
+		const used = new Set<PlayEvent>();
+		for (const h of hs) {
+			if (!h.noteId || h.midi === null) continue;
+			const events = eventsByPitch.get(h.midi);
+			if (!events?.length) continue;
+			const predicted = h.onset * scale + offset;
+			let lo = 0,
+				hi = events.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (events[mid]!.time < predicted) lo = mid + 1;
+				else hi = mid;
+			}
+			let best: PlayEvent | null = null;
+			let bestDist = Infinity;
+			for (let k = Math.max(0, lo - 3); k < Math.min(events.length, lo + 3); k++) {
+				const e = events[k]!;
+				if (used.has(e)) continue;
+				const d = Math.abs(e.time - predicted);
+				if (d < bestDist) {
+					best = e;
+					bestDist = d;
+				}
+			}
+			if (!best) continue;
+			const tol = Math.max(0.02, (tolByPitch.get(h.midi) ?? 0) * scale * 0.25);
+			if (bestDist > tol) continue;
+			out.set(h.noteId, best.time);
+			used.add(best);
+		}
+		return out;
+	};
+	const initial = estimateAffine(seedPairs.slice(0, 256));
+	let best = match(1, 0);
+	let bestFit = { scale: 1, offset: 0 };
+	const fitted = match(initial.scale, initial.offset);
+	if (fitted.size > best.size) {
+		best = fitted;
+		bestFit = initial;
+	}
+	const orderedMap = new Map<string, number>();
+	for (const p of seedPairs) if (p.id) orderedMap.set(p.id, p.time);
+	if (orderedMap.size > best.size) {
+		best = orderedMap;
+		bestFit = initial;
+	}
+	if (best.size >= 2) {
+		const onsetById = new Map(hs.map((h) => [h.noteId, h.onset]));
+		const pairs = [...best].map(([id, time]) => ({ onset: onsetById.get(id) ?? 0, time }));
+		const refined = estimateAffine(pairs);
+		const next = match(refined.scale, refined.offset);
+		if (next.size > best.size) {
+			best = next;
+			bestFit = refined;
+		} else if (next.size === best.size) {
+			const residuals = pairs.map((p) => p.time - (p.onset * bestFit.scale + bestFit.offset));
+			const nextResiduals = [...next].map(([id, time]) => {
+				const onset = onsetById.get(id) ?? 0;
+				return time - (onset * refined.scale + refined.offset);
+			});
+			if (median(nextResiduals.map((v) => Math.abs(v))) <= median(residuals.map((v) => Math.abs(v)))) {
+				best = next;
+				bestFit = refined;
+			}
+		}
+	}
+	return best;
+}
+
+/** 多谱表/多 MIDI 轨先按谱表选匹配度最高的轨，再在轨内绑真实事件时间。 */
 export function alignHeadsToEvents(
 	hs: readonly XmlHead[],
 	evs: readonly PlayEvent[],
 ): Map<string, number> {
+	const headGroups = new Map<string, XmlHead[]>();
+	const eventGroups = new Map<number, PlayEvent[]>();
+	for (const h of hs) {
+		const key = `${h.part}/${h.staff}`;
+		const list = headGroups.get(key) ?? [];
+		list.push(h);
+		headGroups.set(key, list);
+	}
+	for (const e of evs) {
+		const list = eventGroups.get(e.channel) ?? [];
+		list.push(e);
+		eventGroups.set(e.channel, list);
+	}
+	if (headGroups.size <= 1 && eventGroups.size <= 1) return alignGroup(hs, evs);
 	const out = new Map<string, number>();
-	if (!hs.length || !evs.length) return out;
-	const byTime = evs.slice().sort((a, b) => a.time - b.time || a.midi - b.midi);
-	const heads = hs
-		.slice()
-		.sort((a, b) => a.onset - b.onset || (a.midi ?? 0) - (b.midi ?? 0));
-	// 容差 = 最小非零事件间隔的一半：错开一拍不算同一个音，网格浮点误差算
-	const gaps: number[] = [];
-	for (let k = 1; k < byTime.length; k++) {
-		const d = byTime[k]!.time - byTime[k - 1]!.time;
-		if (d > 1e-6) gaps.push(d);
-	}
-	gaps.sort((a, b) => a - b);
-	const tol = gaps.length ? Math.max(0.02, gaps[0]! * 0.5) : 0.05;
-	const run = (scale: number): number => {
-		out.clear();
-		let i = 0,
-			j = 0;
-		while (i < heads.length && j < byTime.length) {
-			const h = heads[i]!,
-				e = byTime[j]!;
-			const ht = h.onset * scale;
-			if (h.midi === e.midi && Math.abs(ht - e.time) <= tol) {
-				if (h.noteId) out.set(h.noteId, e.time);
-				i++;
-				j++;
-				continue;
-			}
-			if (ht <= e.time + tol) i++;
-			else j++;
+	for (const heads of headGroups.values()) {
+		let best = new Map<string, number>();
+		for (const events of eventGroups.values()) {
+			const matched = alignGroup(heads, events);
+			if (matched.size > best.size) best = matched;
 		}
-		return out.size;
-	};
-	if (run(1) * 2 >= heads.length) return out;
-	const n = Math.min(heads.length, byTime.length);
-	const rs: number[] = [];
-	for (let k = 0; k < n; k++) {
-		const o = heads[k]!.onset;
-		if (o > 1e-6) rs.push(byTime[k]!.time / o);
+		for (const [id, time] of best) out.set(id, time);
 	}
-	rs.sort((a, b) => a - b);
-	if (rs.length) run(rs[Math.floor(rs.length / 2)]!);
 	return out;
 }
 
