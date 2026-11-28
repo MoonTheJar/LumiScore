@@ -5,7 +5,7 @@
 //   instrument-samples/piano(8 个 A/C 基音 mp3 ≈1.2MB，钢琴音色本地兜底采样)
 // 不含：samples/*.mid（后缀不允许，仅主站用）、soundfont(.sf3)、
 //       主站 favicon png、manifest、sitemap 等。
-import { cpSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -50,6 +50,16 @@ for (const rel of copies) {
   if (statSync(a).isDirectory()) copyTree(a, b)
   else { mkdirSync(dirname(b), { recursive: true }); cpSync(a, b) }
   console.log('copied', rel)
+}
+
+// emscripten 运行时还会按固定名请求 webmscore.lib.js.mem（内容与 mem.wasm 完全相同）。
+// 包里缺同名文件会 404，老内核报 "could not load memory initializer"。仓库不重复存这 4MB，
+// 构建时从 mem.wasm 复制一份即可。
+const memSrc = resolve(dst, 'webmscore/webmscore.lib.mem.wasm')
+const memAlias = resolve(dst, 'webmscore/webmscore.lib.js.mem')
+if (existsSync(memSrc)) {
+  cpSync(memSrc, memAlias)
+  console.log('copied webmscore/webmscore.lib.js.mem (alias of mem.wasm)')
 }
 
 // 示例曲：仅 .md（MusicXML 数据包）

@@ -95,3 +95,5 @@ scripts/preview-idx.html
 backup-*/
 shell-test-dist/
 public/webmscore/webmscore.lib.js.mem
+lumiscore-legacy/
+shell-test-orig/
