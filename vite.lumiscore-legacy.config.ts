@@ -66,7 +66,16 @@ const flowMirror = (root: string): Plugin => ({
         const toDir = join(out, 'pages', step)
         mkdirSync(toDir, { recursive: true })
         if (existsSync(from)) {
-          const html = readFileSync(from, 'utf8').replaceAll('../../../', '../../')
+          // 最终 HTML 位于 pages/<step>/，但页面已注入 <base href="../../">（= 包根），
+          // 所有引用都必须按「相对包根」书写，否则会解析到包外 404。
+          // 与主管线 vite.lumiscore.config.ts 保持同一套重写规则。
+          const html = readFileSync(from, 'utf8')
+            .replaceAll('../../../assets/', 'assets/')
+            .replaceAll('../../assets/', 'assets/')
+            .replaceAll('../../icons/', 'icons/')
+            .replaceAll('../../fonts/', 'fonts/')
+            .replaceAll('../../shell-theme.css', 'shell-theme.css')
+            .replaceAll('../../runtime-notice.js', 'runtime-notice.js')
           writeFileSync(join(toDir, 'index.html'), html)
           rmSync(from, { force: true })
         }
