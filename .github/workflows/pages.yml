@@ -42,6 +42,12 @@ jobs:
       - name: Build site
         run: npm run build:pages
 
+      - name: Build legacy site (降级包)
+        run: npm run build:lumiscore-legacy
+
+      - name: Verify legacy package paths
+        run: node scripts/verify-legacy-package.mjs
+
       - name: Disable Jekyll processing
         run: touch lumiscore/.nojekyll
 

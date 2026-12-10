@@ -9,7 +9,7 @@
 // 平台约束沿用主管线：根 index.html、相对路径、后缀白名单、sourcemap 关闭。
 import { defineConfig, type Plugin } from 'vite'
 import legacy from '@vitejs/plugin-legacy'
-import { rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 const STEPS = ['import', '2dpreview', 'link2d', '3dconfig', '3dpreview', 'bench'] as const
@@ -69,13 +69,17 @@ const flowMirror = (root: string): Plugin => ({
           // 最终 HTML 位于 pages/<step>/，但页面已注入 <base href="../../">（= 包根），
           // 所有引用都必须按「相对包根」书写，否则会解析到包外 404。
           // 与主管线 vite.lumiscore.config.ts 保持同一套重写规则。
+          //
+          // legacy 专属：System.import 的 data-src 必须带 `./` 前缀，
+          // 否则 SystemJS 当成 bare specifier 直接报 #8（连请求都不发）。
+          // 主管线发的是 type="module"，浏览器按 URL 解析 import，无此前缀要求。
           const html = readFileSync(from, 'utf8')
-            .replaceAll('../../../assets/', 'assets/')
-            .replaceAll('../../assets/', 'assets/')
-            .replaceAll('../../icons/', 'icons/')
-            .replaceAll('../../fonts/', 'fonts/')
-            .replaceAll('../../shell-theme.css', 'shell-theme.css')
-            .replaceAll('../../runtime-notice.js', 'runtime-notice.js')
+            .replaceAll('../../../assets/', './assets/')
+            .replaceAll('../../assets/', './assets/')
+            .replaceAll('../../icons/', './icons/')
+            .replaceAll('../../fonts/', './fonts/')
+            .replaceAll('../../shell-theme.css', './shell-theme.css')
+            .replaceAll('../../runtime-notice.js', './runtime-notice.js')
           writeFileSync(join(toDir, 'index.html'), html)
           rmSync(from, { force: true })
         }
@@ -93,6 +97,53 @@ const flowMirror = (root: string): Plugin => ({
   },
 })
 
+// legacy 管线用的是 SystemJS（renderModernChunks: false），不是原生 ESM。
+// 差异点：ESM 的 import 路径由浏览器按【chunk 文件自身所在目录】解析，
+// 而 SystemJS 的 System.register 依赖列表里写的是构建期算出的相对路径
+// （如 `../../i18n-legacy-xxx.js`）——它相对 chunk 所在目录 assets/pages/<step>/
+// 解析，但那些共享 chunk 实际躺在包根 assets/ 下，于是 SystemJS 报 #8（模块找不到）。
+//
+// 主管线不受影响是因为它发的是 type="module"，浏览器按文件位置解析 import，
+// `../../xxx` 恰好解析到 assets/xxx，是对的。
+//
+// 修法：把 chunk 依赖声明里的 `../../` 前缀剥掉，让 SystemJS 相对【包根】解析
+// （SystemJS 的 baseURL 由页面 <base href="../../"> 决定，即包根）。
+const fixSystemJsDeps = (): Plugin => ({
+  name: 'lumiscore-fix-systemjs-deps',
+  apply: 'build',
+  closeBundle() {
+    const out = join(process.cwd(), OUT)
+    const assets = join(out, 'assets')
+    if (!existsSync(assets)) return
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, entry.name)
+        if (entry.isDirectory()) walk(p)
+        else if (entry.name.endsWith('.js')) {
+          const src = readFileSync(p, 'utf8')
+          // SystemJS 的依赖名必须是「带 ./ 或 ../ 前缀的相对路径」或完整 URL；
+          // 裸名（foo.js）会被当成 bare specifier，SystemJS 直接报 #8 且不发请求。
+          //
+          // chunk 内依赖由 Vite 按【chunk 文件自身所在目录】算出（如
+          // assets/pages/<step>/ 里写 `../../i18n-legacy-x.js`），SystemJS 解析时
+          // 以【当前模块 URL】为基准，两者恰好一致 —— 主管线发的是原生 ESM，
+          // 浏览器按文件位置解析 import，行为一致，故两条管线都无需改写。
+          // 这里只做一件事：把裸名补成 ./ 开头（相对当前模块 URL 解析）。
+          const fixed = src.replace(
+            /(System\.register\(\[[^\]]*?\])/g,
+            (block: string) =>
+              block.replace(/`([A-Za-z0-9_@.\/-]+\.js)`/g, (_m, dep: string) =>
+                dep.startsWith('.') ? `\`${dep}\`` : `\`./${dep}\``,
+              ),
+          )
+          if (fixed !== src) writeFileSync(p, fixed)
+        }
+      }
+    }
+    walk(assets)
+  },
+})
+
 export default defineConfig({
   base: './',
   publicDir: 'deploy/public',
@@ -106,6 +157,7 @@ export default defineConfig({
       targets: ['chrome >= 49', 'ios >= 10', 'ie >= 11'],
       additionalLegacyPolyfills: ['regenerator-runtime/runtime'],
     }),
+    fixSystemJsDeps(),
   ],
   resolve: {
     alias: { events: 'events' },
