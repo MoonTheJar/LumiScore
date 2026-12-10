@@ -3,12 +3,13 @@
 //   MIDI 解析（@tonejs/midi，保留轨名/乐器标记）→ 每轨独立音色（采样/合成器补丁）
 //   → 每轨 Gain（音量/静音）→ 音符按 (事件秒 / speed) 直接投递到 AudioContext 时间轴
 //   （唯一事件源 + 单处变速；进度/时间一律读 playbackEngine 单一播放头）
-//   音色自动对应：导入轨标记（轨名/乐器名）→ midee 音色；未识别自动回退钢琴
+//   音色自动对应：导入轨标记（轨名/乐器名）→ 对应音色；未识别自动回退钢琴
 // ═══════════════════════════════════════════════════════════════════════
 import { Gain, Limiter, getContext, getDestination, start as toneStart } from 'tone'
-import { playbackEngine } from '../playback/PlaybackEngine'
+import { playbackEngine } from '../engine/playback/PlaybackEngine'
 import { setSoundfontInUseProvider } from './smplr-soundfont'
 import { createInstrument, gmProgramToInstrumentId, matchInstrumentName, resolveSoundfontName, type CreateInstrumentOptions, type InstrumentId, type InstrumentRuntime, type SoundSourceKind } from './instruments'
+import { patchTrackPref, readTrackPrefs, type TrackPref, type TrackSoundPref } from '../shared/track-prefs'
 
 export type PlayerState = 'idle' | 'loading' | 'ready' | 'playing'
 
@@ -18,6 +19,16 @@ export type SoundTarget =
   | { kind: 'online'; sfName: string }
   | { kind: 'pianoSample' }
   | { kind: 'synth' }
+
+function targetToPref(t: SoundTarget): TrackSoundPref {
+  return t.kind === 'online' ? { kind: 'online', sfName: t.sfName } : { kind: t.kind }
+}
+function prefToTarget(p: TrackSoundPref): SoundTarget {
+  if (p.kind === 'online' && p.sfName) return { kind: 'online', sfName: p.sfName }
+  if (p.kind === 'pianoSample') return { kind: 'pianoSample' }
+  if (p.kind === 'synth') return { kind: 'synth' }
+  return { kind: 'auto' }
+}
 
 /** 每轨音色状态（供面板显示当前生效音源与下载进度） */
 export interface TrackSoundState {
@@ -58,21 +69,21 @@ export interface PlayerCallbacks {
   onState(s: PlayerState): void
 }
 
-// ── MIDI 解析（照抄 midee src/core/midi/parser.ts） ───────────────
+// ── MIDI 解析 ───────────────────────────────────────────────────────
 /**
  * 播放源选择：默认标准 MIDI（XML 生成）；用户在设置里显式选择后才用原始 MIDI。
  * 第五页球段与点亮使用当前播放源的真实事件时间戳。
  */
 export function playbackMidiB64(): string | null {
-  const std = sessionStorage.getItem('midee.midi')
-  if (!std) return sessionStorage.getItem('midee.midiOrig')
+  const std = sessionStorage.getItem('lumiscore.midi')
+  if (!std) return sessionStorage.getItem('lumiscore.midiOrig')
   let useOrig = false
   try {
-    useOrig = localStorage.getItem('midee.playOriginal') === '1'
+    useOrig = localStorage.getItem('lumiscore.playOriginal') === '1'
   } catch {
     /* noop */
   }
-  return useOrig ? sessionStorage.getItem('midee.midiOrig') ?? std : std
+  return useOrig ? sessionStorage.getItem('lumiscore.midiOrig') ?? std : std
 }
 
 let midiModuleLoad: Promise<typeof import('@tonejs/midi')> | null = null
@@ -185,7 +196,7 @@ async function mapLimit<T, R>(
   return results
 }
 
-// ── 播放器（照抄 midee SynthEngine：Part 单入口 + latest-wins 守卫） ─
+// ── 播放器（Part 单入口 + latest-wins 守卫） ─────────────────────────
 interface TrackRuntime {
   inst: InstrumentRuntime
   gain: Gain
@@ -193,7 +204,7 @@ interface TrackRuntime {
   muted: boolean
 }
 
-export class MideePlayer {
+export class ScorePlayer {
   private midi: ParsedMidi | null = null
   private trackMap = new Map<string, TrackRuntime>()
   private master: Gain | null = null
@@ -221,6 +232,8 @@ export class MideePlayer {
   private soundListeners = new Set<(trackIds: string[]) => void>()
   /** load/dispose 代数：热切换异步完成后校验，防止把旧结果接进新谱 */
   private loadGen = 0
+  /** 音轨偏好键用的曲名（与工程包 / 第三页路径同口径的 sessionStorage 曲名） */
+  private prefsName = 'score'
 
   constructor(cb: PlayerCallbacks) {
     this.callbacks = cb
@@ -251,10 +264,15 @@ export class MideePlayer {
   async load(bytes: Uint8Array, name?: string, onProgress?: (frac: number, label?: string) => void): Promise<void> {
     this.stop()
     this.loadGen++
+    const gen = this.loadGen
     this.soundState.clear()
     this.setState('loading')
+    this.prefsName = name ?? sessionStorage.getItem('lumiscore.name') ?? 'score'
+    const trackPrefs = readTrackPrefs(this.prefsName)
     try {
-      this.midi = await parseMidiBytes(bytes, name)
+      const parsed = await parseMidiBytes(bytes, name)
+      if (gen !== this.loadGen) return
+      this.midi = parsed
       this.disposeTracks()
       if (!this.master) {
         // 主链：各轨 Gain → master → Limiter → 输出。
@@ -263,7 +281,6 @@ export class MideePlayer {
         this.limiter.toDestination()
         this.master = new Gain(this.masterVol).connect(this.limiter)
       }
-      const gen = this.loadGen
       // 音量策略：每轨固定 100%（1.0），不做按轨数衰减（那会让总谱整体过小）。
       // 多轨叠加的峰值交给主链 limiter 做「上限固定的动态调节」：
       // 超过 -1dB 的瞬时按比例压缩，既不削波爆音，也不会把正常音量压得很小。
@@ -284,8 +301,15 @@ export class MideePlayer {
       }
       report()
       const built = await mapLimit(trackList, 4, async (tr) => {
-        this.soundState.set(tr.id, { source: 'loading', progress: null, target: { kind: 'auto' } })
-        const inst = await this.buildInstrument(tr, { kind: 'auto' })
+        // 音轨偏好（跨页/刷新/导入还原）：有保存的音色选择就按它建，否则自动兜底链
+        const pref = trackPrefs[`t${tr.channel}`]
+        const target: SoundTarget = pref?.sound ? prefToTarget(pref.sound) : { kind: 'auto' }
+        this.soundState.set(tr.id, { source: 'loading', progress: null, target })
+        const inst = await this.buildInstrument(tr, target)
+        if (gen !== this.loadGen) {
+          inst.dispose()
+          throw new DOMException('Stale player load', 'AbortError')
+        }
         const gain = new Gain(perTrackGain).connect(this.master!)
         safeConnectOutput(inst, gain)
         doneCount++
@@ -294,10 +318,11 @@ export class MideePlayer {
       })
       const rts = await Promise.all(
         built.map(async (r, i) => {
+          if (gen !== this.loadGen) return null
           if (r.status === 'fulfilled') return r.value
           console.warn('[播放] 音轨音色初始化失败，使用基础音色：', r.reason)
           const tr = this.midi!.tracks[i]!
-          const inst = await createInstrument('piano', null, tr.notes.map((n) => n.pitch))
+          const inst = await createInstrument('piano', null)
           const gain = new Gain(perTrackGain).connect(this.master!)
           safeConnectOutput(inst, gain)
           return { tr, inst, gain }
@@ -305,13 +330,24 @@ export class MideePlayer {
       )
       if (gen !== this.loadGen) {
         // 期间被新 load/dispose 打断：释放刚建好的音色，避免残留占用
-        for (const { inst, gain } of rts) {
-          try { inst.dispose(); gain.dispose() } catch { /* noop */ }
+        for (const runtime of rts) {
+          if (!runtime) continue
+          try { runtime.inst.dispose(); runtime.gain.dispose() } catch { /* noop */ }
         }
         return
       }
-      for (const { tr, inst, gain } of rts) {
+      const liveTracks = rts.filter((runtime): runtime is NonNullable<typeof runtime> => runtime !== null)
+      for (const { tr, inst, gain } of liveTracks) {
         this.trackMap.set(tr.id, { inst, gain, volume: 1.0, muted: false })
+      }
+      // 应用保存的每轨音量/静音（直接写值，加载期不需要平滑过渡）
+      for (const { tr } of liveTracks) {
+        const pref: TrackPref | undefined = trackPrefs[`t${tr.channel}`]
+        const rt = this.trackMap.get(tr.id)
+        if (!pref || !rt) continue
+        if (pref.volume !== undefined) rt.volume = Math.max(0, Math.min(1.5, pref.volume))
+        if (pref.muted !== undefined) rt.muted = pref.muted
+        rt.gain.gain.value = rt.muted ? 0 : rt.volume
       }
       this.offset = 0
       this.ended = false
@@ -319,14 +355,16 @@ export class MideePlayer {
       playbackEngine.stop() // MusicTime = 0，非播放态（播放头随新谱归零）
       this.setState('ready')
     } catch (e) {
-      this.setState('idle')
+      if (gen === this.loadGen) this.setState('idle')
       throw e
     }
   }
 
   /** 按目标构建一轨音色（三级兜底链），过程进度/落点写 soundState 并广播 */
   private async buildInstrument(tr: MidiTrack, target: SoundTarget): Promise<InstrumentRuntime> {
+    const gen = this.loadGen
     const setState = (patch: Partial<TrackSoundState>): void => {
+      if (gen !== this.loadGen) return
       const cur = this.soundState.get(tr.id)
       if (!cur) return
       Object.assign(cur, patch)
@@ -341,7 +379,12 @@ export class MideePlayer {
     else if (target.kind === 'synth') opts.force = 'synth'
     else if (target.kind === 'online') opts.force = 'online'
     const sfName = target.kind === 'online' ? target.sfName : target.kind === 'auto' ? tr.sfName : null
-    return createInstrument(tr.instrumentId, sfName, tr.notes.map((n) => n.pitch), opts)
+    const inst = await createInstrument(tr.instrumentId, sfName, opts)
+    if (gen !== this.loadGen) {
+      inst.dispose()
+      throw new DOMException('Stale instrument load', 'AbortError')
+    }
+    return inst
   }
 
   /** 读取每轨音色状态（当前生效音源 / 下载进度 / 用户选择） */
@@ -371,6 +414,7 @@ export class MideePlayer {
     for (const id of trackIds) {
       const tr = this.midi.tracks.find((t) => t.id === id)
       if (!tr) continue
+      patchTrackPref(this.prefsName, tr.channel, { sound: targetToPref(target) })
       void (async () => {
         try {
           const inst = await this.buildInstrument(tr, target)
@@ -400,6 +444,8 @@ export class MideePlayer {
     if (!tr) return
     tr.volume = Math.max(0, Math.min(1.5, v))
     if (!tr.muted) tr.gain.gain.rampTo(tr.volume, 0.05)
+    const midi = this.midi?.tracks.find((t) => t.id === trackId)
+    if (midi) patchTrackPref(this.prefsName, midi.channel, { volume: tr.volume })
   }
 
   /** 读取每轨当前音量（0-1.5；不存在返回默认 1.0），供音量滑杆回显 */
@@ -413,6 +459,13 @@ export class MideePlayer {
     if (!tr) return
     tr.muted = muted
     tr.gain.gain.rampTo(muted ? 0 : tr.volume, 0.05)
+    const midi = this.midi?.tracks.find((t) => t.id === trackId)
+    if (midi) patchTrackPref(this.prefsName, midi.channel, { muted })
+  }
+
+  /** 读取每轨静音状态（面板回显以播放器真实状态为准，换谱后不再脱节） */
+  getTrackMute(trackId: string): boolean {
+    return this.trackMap.get(trackId)?.muted ?? false
   }
 
   async play(fromTime?: number): Promise<void> {
@@ -458,7 +511,7 @@ export class MideePlayer {
     const spd = playbackEngine.speed
     const ctxNow = getContext().currentTime
     const musicNow = playbackEngine.now()
-    const horizon = musicNow + MideePlayer.SCHEDULE_AHEAD * spd // 音乐秒
+    const horizon = musicNow + ScorePlayer.SCHEDULE_AHEAD * spd // 音乐秒
     for (let ti = 0; ti < this.midi.tracks.length; ti++) {
       const track = this.midi.tracks[ti]!
       const inst = this.trackMap.get(track.id)?.inst
@@ -515,6 +568,7 @@ export class MideePlayer {
 
   seek(t: number): void {
     const wasPlaying = this.state === 'playing'
+    if (wasPlaying) this.pause()
     this.playGeneration++
     // 允许负目标（lead-in 留白）：第五页从 -axisLead 起播——留白段播放头静默推进，
     // 0 时刻音乐才开始响（球正好从起点线落到首个符头）。下限放宽到 -1000s。
@@ -533,6 +587,12 @@ export class MideePlayer {
     const wasPlaying = this.state === 'playing'
     playbackEngine.setSpeed(ns) // 旧速下取样当前 MusicTime，新速从同一点继续（不跳变）
     if (wasPlaying && this.midi) {
+      this.playGeneration++
+      this.stopSchedTimer()
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId)
+        this.rafId = null
+      }
       // 以新速重算余下音符的音频时间并重投递（offset 已在引擎内锚定）
       const pos = playbackEngine.now()
       this.offset = pos
@@ -592,7 +652,7 @@ export class MideePlayer {
   }
 }
 
-// 音名转换（同 midee midiNoteName）
+// 音名转换（midiNoteName）
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 export function midiToNoteName(pitch: number): string {
   const octave = Math.floor(pitch / 12) - 1

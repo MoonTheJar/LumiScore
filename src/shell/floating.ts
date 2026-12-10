@@ -9,9 +9,10 @@ import { bindTip } from './tooltip'
 import { bringToFront } from './layer'
 import { attachBlankDrag, canvasRect, clampIntoCanvas, createEdgeLayer, type Edge, type EdgeLayer, type Size } from './dock'
 import { PUB_ROOT } from '../shared/pub-root'
+import { getEffectiveLayout } from './layout-mode'
 
 export interface FloatingOptions {
-  /** 持久化前缀，例如 'midee.float.player'（位置 .pos、钉选 .pin、高度 .h） */
+  /** 持久化前缀，例如 'lumiscore.float.player'（位置 .pos、钉选 .pin、高度 .h） */
   storageKey: string
   /** 窗体内容（调用方自己排布，把手/图钉/关闭按钮也要放进去） */
   host: HTMLElement
@@ -200,14 +201,31 @@ export function createFloatingWindow(opts: FloatingOptions): FloatingHandle {
   requestAnimationFrame(() => applyPos(loadPos() ?? defaultPos()))
 
   /** 窗口自身尺寸变化（折行/挂载 footer）时，把当前位置夹回视口内 */
+  const railDocked = (): boolean => getEffectiveLayout() === 'rail' &&
+    !!(root.firstElementChild?.classList.contains('sh-pb') || root.firstElementChild?.classList.contains('sp-host'))
   const clampCurrent = (): void => {
     // 折叠隐藏时 root 尺寸归 0、rect 落在 (0,0)，此时夹取会把 reopen 气泡甩到左上角；
     // 气泡应留在窗口原先的位置，故隐藏态直接跳过
-    if (root.hidden) return
+    if (root.hidden || railDocked()) return
+    const area = canvasRect()
     const r = root.getBoundingClientRect()
+    const maxW = Math.max(80, area.w - 16)
+    const maxH = Math.max(80, area.h - 16)
+    if (r.width > maxW) root.style.width = `${Math.round(maxW)}px`
+    if (r.height > maxH) root.style.height = `${Math.round(maxH)}px`
     applyPos({ x: r.left, y: r.top })
   }
   new ResizeObserver(clampCurrent).observe(root)
+  window.addEventListener('lumi:layout-mode', () => {
+    if (railDocked()) {
+      root.style.left = ''
+      root.style.top = ''
+      root.style.bottom = ''
+      return
+    }
+    applyPos(loadPos() ?? defaultPos())
+    clampCurrent()
+  })
 
   // ── 图钉状态 ────────────────────────────────────────────────
   let pinned = false

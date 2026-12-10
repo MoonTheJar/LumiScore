@@ -1,13 +1,12 @@
-// ── 在线 GM 音色（midi-js-soundfonts 音源，多源竞速 + 多重兜底） ───────
-// 这是【可视化工具】：音色只影响听感，绝不能拖死播放。加载策略：
-//   A. 整包：smplr Soundfont 拉 <乐器>-mp3.js（内含全部音符 base64，一次请求）
-//   B. 逐音：只下载本轨实际用到的 <乐器>-mp3/<音名>.mp3，用 Tone.Sampler 拼装
-//   A/B 竞速，先成功的胜（败者立即释放）；整体超时或失败 → 本地合成器。
-// 音源顺序：官方 gleitz → 作者镜像 goldst → jsDelivr CDN（含国内可达的 fastly）。
-import { getContext, Sampler } from 'tone'
+// ── 在线 GM 音色（midi-js-soundfonts · FluidR3_GM，CC-BY 3.0） ───────
+// 这是【可视化工具】：音色只影响听感，绝不能拖死播放。
+// 下载一律走资源管理器（requestResource）：登记 / 进度 / 持久化 / 清理同一口径，
+// 运行时不再另开直连镜像的下载路径。已下载整包从 IndexedDB 激活到内存，
+// smplr 只消费缓存文本；整体超时或失败 → 上层兜底链（钢琴采样 / 合成器）。
+import { getContext } from 'tone'
 import { Soundfont, getSoundfontNames } from 'smplr'
-import { registerCache } from '../shared/cache-registry'
-import { getStored, registerCategory } from '../shared/resource-manager'
+import { getStored, registerCategory, requestResource } from '../shared/resource-manager'
+import { SOUND_BASES, wholeUrl } from '../shared/soundfont-urls'
 import { getAutoPoll, getDownloadMirror } from '../shared/audio-prefs'
 import { t } from '../shell/i18n'
 
@@ -20,13 +19,6 @@ export interface InstrumentRuntime {
   output: { connect(dest: unknown): void }
 }
 
-export const SOUND_BASES = [
-  'https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/', // 官方
-  'https://goldst.dev/midi-js-soundfonts/FluidR3_GM/', // 作者镜像
-  'https://fastly.jsdelivr.net/gh/gleitz/midi-js-soundfonts@master/FluidR3_GM/', // fastly（国内友好）
-  'https://cdn.jsdelivr.net/gh/gleitz/midi-js-soundfonts@master/FluidR3_GM/', // jsDelivr
-]
-
 /** 镜像源显示名（供下载资源页下拉展示） */
 export const soundBaseLabels = (): string[] => [
   t('cache.mirror.official'),
@@ -37,11 +29,6 @@ export const soundBaseLabels = (): string[] => [
 
 /** 兜底镜像（SOUND_BASES 至少有一个元素，这里取首个；类型安全起见给字面量兜底） */
 const FALLBACK_BASE = SOUND_BASES[0] ?? 'https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/'
-
-/** 整包 .js 直链（资源管理器下载 / 缓存 key 都以乐器名为 id） */
-function wholeUrl(sfName: string): string {
-  return `${SOUND_BASES[0]}${sfName}-mp3.js`
-}
 
 /**
  * 「使用中」判定：由播放器注入——只有轨道显式选用该音色（下拉指定）时才算使用中。
@@ -63,7 +50,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   ]).finally(() => clearTimeout(timer))
 }
 
-// ── 镜像轮询：文本（整包 .js）与二进制（逐音 .mp3）分别缓存 ──────────
+// ── 镜像轮询：整包 .js 文本下载（资源管理器 download 驱动共用） ──────
 function rewriteToBase(urlPath: string, base: string): string {
   for (const known of SOUND_BASES) {
     if (urlPath.startsWith(known)) return base + urlPath.slice(known.length)
@@ -105,26 +92,10 @@ async function fetchTextMirrors(urlPath: string, onProgress?: (p: number) => voi
   }
   throw lastErr ?? new Error('所有音色镜像不可用')
 }
-async function fetchBufMirrors(urlPath: string): Promise<ArrayBuffer> {
-  let lastErr: unknown = null
-  const bases = getAutoPoll()
-    ? SOUND_BASES
-    : [SOUND_BASES[getDownloadMirror()] ?? FALLBACK_BASE]
-  for (const base of bases) {
-    try {
-      const res = await fetch(rewriteToBase(urlPath, base))
-      if (res.ok) return await res.arrayBuffer()
-      lastErr = new Error(`HTTP ${res.status}`)
-    } catch (e) { lastErr = e }
-  }
-  throw lastErr ?? new Error('所有音色镜像不可用')
-}
-// Response body 只能消费一次：缓存解析后的文本/缓冲，同音色多轨并发共享
+// Response body 只能消费一次：缓存解析后的文本，同音色多轨并发共享
 const textCache = new Map<string, Promise<string>>()
-const bufCache = new Map<string, Promise<ArrayBuffer>>()
-/** 下载字节数（统计用：文本按 UTF-16 估算，二进制取真实 byteLength） */
+/** 下载字节数（统计用：文本按 UTF-16 估算） */
 const textBytes = new Map<string, number>()
-const bufBytes = new Map<string, number>()
 function cachedText(urlPath: string): Promise<string> {
   let p = textCache.get(urlPath)
   if (!p) {
@@ -134,18 +105,6 @@ function cachedText(urlPath: string): Promise<string> {
     })
     textCache.set(urlPath, p)
     p.catch(() => { textCache.delete(urlPath); textBytes.delete(urlPath) })
-  }
-  return p
-}
-function cachedBuf(urlPath: string): Promise<ArrayBuffer> {
-  let p = bufCache.get(urlPath)
-  if (!p) {
-    p = fetchBufMirrors(urlPath).then((buf) => {
-      bufBytes.set(urlPath, buf.byteLength)
-      return buf
-    })
-    bufCache.set(urlPath, p)
-    p.catch(() => { bufCache.delete(urlPath); bufBytes.delete(urlPath) })
   }
   return p
 }
@@ -322,161 +281,29 @@ function loadWhole(sfName: string): Promise<InstrumentRuntime> {
   }))
 }
 
-// ── 在线方案 B：只下载本轨用到的音，Tone.Sampler 拼装 ─────────────
-const FLATS = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
-const SHARPS = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
-function fileNameOfMidi(m: number): string {
-  return `${FLATS[m % 12]!}${Math.floor(m / 12) - 1}.mp3`
-}
-function noteNameOfMidi(m: number): string {
-  return `${SHARPS[m % 12]!}${Math.floor(m / 12) - 1}`
-}
-
-// 解码缓存：同一音色包内的音符文件常被多条轨重复请求（大总谱很常见，
-// 比如 3 个弦乐轨都用到 C4）。以前每个音轨都把同一份 mp3 重新解码一遍，
-// 20 轨就是几百次 decodeAudioData，主线程直接卡死 → 播放断续。
-// 用「文件 URL → 解码后的 AudioBuffer」缓存，跨轨共享同一份解码结果。
-const decodedCache = new Map<string, Promise<AudioBuffer>>()
-
-// 全局并发闸门：同时最多 6 个下载/解码在跑，其余排队。
-// 不限制时 20 轨 × 每轨几十个音符会瞬间打出上千个请求。
-const MAX_INFLIGHT = 6
-let inflight = 0
-const pending: Array<() => void> = []
-function withGate<T>(task: () => Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const run = (): void => {
-      inflight++
-      task()
-        .then(resolve, reject)
-        .finally(() => {
-          inflight--
-          pending.shift()?.()
-        })
-    }
-    if (inflight < MAX_INFLIGHT) run()
-    else pending.push(run)
-  })
-}
-
-function decodeNoteFile(ctx: AudioContext, url: string): Promise<AudioBuffer> {
-  const cached = decodedCache.get(url)
-  if (cached) return cached
-  const p = withGate(async () => {
-    const buf = await cachedBuf(url)
-    return await ctx.decodeAudioData(buf.slice(0))
-  }).catch((e) => {
-    // 解码失败不留在缓存里，下次还能重试
-    decodedCache.delete(url)
-    throw e
-  })
-  decodedCache.set(url, p)
-  return p
-}
-
-function loadPerNote(
-  sfName: string,
-  pitches: Iterable<number>,
-  onProgress?: (loaded: number, total: number) => void,
-): Promise<InstrumentRuntime> {
-  const uniq = [...new Set(pitches)].filter((m) => m >= 0 && m <= 127)
-  if (!uniq.length) return Promise.reject(new Error('该轨无可下载音符'))
-  return (async () => {
-    const ctx = getContext().rawContext as AudioContext
-    const urls: Record<string, AudioBuffer> = {}
-    let done = 0
-    const results = await Promise.allSettled(
-      uniq.map(async (m) => {
-        const file = fileNameOfMidi(m)
-        const buf = await decodeNoteFile(ctx, `${SOUND_BASES[0]}${sfName}-mp3/${file}`)
-        done++
-        // 进度节流：每批统一上报时才会触发 UI 更新（见 cachedBuf 的流式回调）
-        onProgress?.(done, uniq.length)
-        return [noteNameOfMidi(m), buf] as const
-      }),
-    )
-    for (const r of results) if (r.status === 'fulfilled') urls[r.value[0]] = r.value[1]
-    if (!Object.keys(urls).length) throw new Error(`逐音采样全部失败：${sfName}`)
-    const sampler = new Sampler({ urls, release: 1, attack: 0, volume: -3 })
-    return {
-      triggerAttackRelease: (note, duration, time, velocity) =>
-        sampler.triggerAttackRelease(note, duration, time, velocity),
-      releaseAll: () => sampler.releaseAll(),
-      dispose: () => sampler.dispose(),
-      output: sampler,
-    }
-  })()
-}
-
 /**
- * 加载在线音色：整包/逐音竞速（先成功先用），15 秒整体超时。
- * onProgress 只覆盖逐音方案（n/total 已下载音符）；整包无细粒度进度，
- * 成功时上报 (1,1)。任何失败都向上抛，由调用方走兜底链。
+ * 加载在线音色：整包一律经资源管理器（已下载读 IndexedDB，未下载进统一
+ * 下载队列并登记），15 秒整体超时。任何失败都向上抛，由调用方走兜底链；
+ * 超时后资源管理器的下载仍会继续，完成即登记为已下载，下次加载直接命中。
  */
 export async function createSoundfontRuntime(
   sfName: string,
-  pitches: Iterable<number> = [],
   onProgress?: (loaded: number, total: number) => void,
 ): Promise<InstrumentRuntime> {
-  // 优先用资源管理器里已下载的整包（全站共享，无需重复请求）
-  const stored = await getStored(sfName)
-  if (stored) {
-    const url = wholeUrl(sfName)
-    textCache.set(url, Promise.resolve(stored as string))
-    textBytes.set(url, (stored as string).length * 2)
+  let stored = await getStored(sfName)
+  if (!stored) {
+    const st = await withTimeout(requestResource(sfName), 15000, '音色下载')
+    if (st.status !== 'done') throw new Error(`音色下载失败：${sfName}（${st.error ?? st.status}）`)
+    stored = await getStored(sfName)
+    if (!stored) throw new Error(`音色下载后仍不可读：${sfName}`)
   }
-  const candidates: Promise<InstrumentRuntime>[] = [
-    withTimeout(loadWhole(sfName), 15000, '整包'),
-    withTimeout(loadPerNote(sfName, pitches, onProgress), 15000, '逐音'),
-  ]
-  // 竞速：先成功的胜，其余立即释放
-  const rt = await new Promise<InstrumentRuntime>((resolve, reject) => {
-    let pending = candidates.length
-    let settled = false
-    const failures: unknown[] = []
-    candidates.forEach((p, i) => {
-      p.then(
-        (r) => {
-          if (settled) { try { r.dispose() } catch { /* noop */ } return }
-          settled = true
-          onProgress?.(1, 1) // 完成上报（整包无细粒度进度，统一拉满）
-          candidates.forEach((q, j) => {
-            if (j === i) return
-            q.then((loser) => { try { loser.dispose() } catch { /* noop */ } }).catch(() => undefined)
-          })
-          resolve(r)
-        },
-        (err) => {
-          failures.push(err)
-          pending--
-          if (!settled && pending === 0) reject(new Error(failures.map(String).join(' | ')))
-        },
-      )
-    })
-  })
+  const url = wholeUrl(sfName)
+  textCache.set(url, Promise.resolve(stored as string))
+  textBytes.set(url, (stored as string).length * 2)
+  const rt = await withTimeout(loadWhole(sfName), 15000, '整包')
+  onProgress?.(1, 1)
   return rt
 }
-
-// 登记到「设置 → 缓存设置」：统计已下载的音色包 / 逐音采样，支持卸载
-registerCache({
-  id: 'soundfont',
-  labelKey: 'cache.soundfont',
-  descKey: 'cache.soundfont.desc',
-  stats: () => {
-    let bytes = 0
-    for (const n of textBytes.values()) bytes += n
-    for (const n of bufBytes.values()) bytes += n
-    return { count: textCache.size + bufCache.size, bytes }
-  },
-  clear: () => {
-    const n = textCache.size + bufCache.size
-    textCache.clear()
-    bufCache.clear()
-    textBytes.clear()
-    bufBytes.clear()
-    return n
-  },
-})
 
 // ── 资源管理器：GM 128 乐器可手动下载，全站共用 ───────────────────
 registerCategory('soundfont', {

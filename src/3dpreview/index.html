@@ -3,10 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <script>
+    // 一次性旧偏好迁移：midee.* → lumiscore.*（新键优先，随后删除旧键）。
+    try{(function(){for(const st of [localStorage,sessionStorage]){for(let i=st.length-1;i>=0;i--){const k=st.key(i);if(k&&k.startsWith('midee.')){const nk='lumiscore.'+k.slice(6);if(st.getItem(nk)===null){const v=st.getItem(k);if(v!==null)st.setItem(nk,v)}st.removeItem(k)}}}})()}catch(e){}
+  </script>
   <title>星跃谱 LumiScore · 3D 乐谱</title>
   <meta name="color-scheme" content="light dark" />
   <link rel="icon" type="image/svg+xml" href="../../icons/lumiscore-favicon.svg" />
   <link rel="stylesheet" href="../../shell-theme.css" />
+  <script src="../../runtime-notice.js"></script>
   <!-- 首屏这几件事必须内联（外链脚本和模块都要等整张依赖图下载求值完才执行）：
        ① 主题/动效偏好：原来要等 JS 才写 data-theme，暗色用户必然先白闪一下再转暗；
        ② data-boot='1'：让 public/shell-theme.css 里的令牌副本先顶着首帧，
@@ -21,19 +26,26 @@
       var root = document.documentElement
       root.dataset.boot = '1'
       try {
-        var tm = localStorage.getItem('midee.theme') || 'system'
+        var tm = localStorage.getItem('lumiscore.theme') || 'system'
         root.dataset.theme =
           tm === 'dark' || (tm === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
             ? 'dark'
             : 'light'
-        root.dataset.motion = localStorage.getItem('midee.motion') === 'reduced' ? 'reduced' : 'full'
+        var accent = localStorage.getItem('lumiscore.accent')
+        var accentMap = { blue: 'dailan', purple: 'jinzi', green: 'zhuqing', orange: 'hupo', rose: 'yanzhi', cyan: 'canglang' }
+        if (accent && !/^(zhusha|hupo|qiuxiang|zhuqing|canglang|dailan|jinzi|yanzhi|xuanmo)$/.test(accent)) {
+          accent = accentMap[accent] || 'dailan'
+          localStorage.setItem('lumiscore.accent', accent)
+        }
+        root.dataset.accent = accent || 'dailan'
+        root.dataset.motion = localStorage.getItem('lumiscore.motion') === 'reduced' ? 'reduced' : 'full'
       } catch (e) {
         /* 隐私模式读不到 localStorage：按默认亮色 */
       }
       // 看门狗跑在模块图之前，没法 import i18n：就地按持久化语言挑一份极简词表
       var zh = false
       try {
-        var savedLocale = localStorage.getItem('midee.locale')
+        var savedLocale = localStorage.getItem('lumiscore.locale')
         zh = savedLocale
           ? savedLocale.indexOf('zh') === 0
           : (navigator.language || '').indexOf('zh') === 0
@@ -56,53 +68,26 @@
         return !!(e && e.message && (!e.target || e.target === window))
       }
       function show(reason) {
-        if (box || root.dataset.topbar === 'expanded') return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail'
-        box.setAttribute('role', 'alert')
-        box.textContent = L.head + (reason ? L.sep + reason : '') + L.tail
-        var btn = document.createElement('button')
-        btn.type = 'button'
-        btn.textContent = L.retry
-        btn.addEventListener('click', function () {
-          location.reload()
+        if (box || root.dataset.topbar === 'expanded' || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.head + (reason ? L.sep + reason : '') + L.tail,
+          actions: [{ label: L.retry, primary: true, onClick: function () { location.reload() } }],
         })
-        box.appendChild(btn)
-        document.body.appendChild(box)
       }
       // 装配中断专用：不看 topbar，把错误原文摊开，给「重新加载」和「暂不处理」两个出口
       function showAsm() {
-        if (asm.ready || asm.hushed || box) return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail lumi-bootfail--asm'
-        box.setAttribute('role', 'alert')
-        var p = document.createElement('div')
-        p.textContent = L.asm
-        box.appendChild(p)
-        if (asm.err) {
-          var d = document.createElement('div')
-          d.className = 'lumi-bootfail__err'
-          d.textContent = asm.err
-          box.appendChild(d)
-        }
-        var r = document.createElement('button')
-        r.type = 'button'
-        r.textContent = L.retry
-        r.addEventListener('click', function () {
-          location.reload()
+        if (asm.ready || asm.hushed || box || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.asm,
+          detail: asm.err,
+          tone: 'warning',
+          actions: [
+            { label: L.retry, primary: true, onClick: function () { location.reload() } },
+            { label: L.ignore, onClick: function () { asm.hushed = true; box = null } },
+          ],
         })
-        var x = document.createElement('button')
-        x.type = 'button'
-        x.className = 'lumi-bootfail__x'
-        x.textContent = L.ignore
-        x.addEventListener('click', function () {
-          // 记下「暂不处理」：15s 那条兜底定时器不能再把横幅弹回来
-          asm.hushed = true
-          box.remove()
-          box = null
-        })
-        box.append(r, x)
-        document.body.appendChild(box)
       }
       // 报错先宽限 1.5s：无关资源 404 不该抢先把人吓一跳，外壳正常挂上就一笔勾销；
       // 装配未完成时的脚本错误就是真凶，不等。
@@ -218,7 +203,7 @@
     }
     .aspect-bulb:hover { color: var(--sh-text); }
     .aspect-bulb:focus-visible { outline: 2px solid var(--sh-accent); outline-offset: 1px; }
-    .aspect-bulb.is-on { color: #f5c518; }
+    .aspect-bulb.is-on { color: var(--sh-warning); }
 
     /* ── 相机对中辅助层：拖「居中偏移」滑轨时显示，纯视觉不拦截事件 ──
        与画面比例层同一内缩可视区；只画一条居中十字作参考 */
@@ -377,9 +362,9 @@
     .fix-item__btn { flex: 0 0 auto; }
     .fix-item--ok .fix-item__mark { color: var(--sh-faint); }
     .fix-item--auto .fix-item__mark { color: var(--sh-accent); }
-    .fix-item--fixable .fix-item__mark { color: #e0a13a; }
-    .fix-item--manual { border-left: 2px solid #e05b5b; }
-    .fix-item--manual .fix-item__mark { color: #e05b5b; }
+    .fix-item--fixable .fix-item__mark { color: var(--sh-warning); }
+    .fix-item--manual { border-left: 2px solid var(--sh-danger); }
+    .fix-item--manual .fix-item__mark { color: var(--sh-danger); }
     /* 模式行：标签 + 自绘下拉（原生 select 的弹层样式跨浏览器不一致） */
     .cam-row--pick { grid-template-columns: 96px 1fr; }
     .cam-note { font-size: 11px; line-height: 1.5; color: var(--sh-faint); }
@@ -546,7 +531,7 @@
       cursor: pointer;
     }
     .sp-nav__btn:hover { background: var(--sh-surface); }
-    .sp-nav__btn--on { background: var(--sh-accent-soft); color: var(--sh-accent); font-weight: 650; }
+    .sp-nav__btn--on { background: var(--sh-accent-soft); color: var(--sh-accent-on-soft); font-weight: 650; }
     /* 设置页正文：窗口裁到的部分靠滚轮/触屏滑动够到（外层 .sh-float 也已同口径限高） */
     .sp-content {
       /* 正文吃掉左栏之外的全部宽度；min-width:0 才允许窗口往窄里收 */
@@ -570,7 +555,7 @@
       font-size: 12px;
       cursor: pointer;
     }
-    .sp-objtab--on { border-color: var(--sh-accent); background: var(--sh-accent-soft); color: var(--sh-accent); }
+    .sp-objtab--on { border-color: var(--sh-accent); background: var(--sh-accent-soft); color: var(--sh-accent-on-soft); }
 
     /* ── 材质行：圆角方形色块 + 圆角矩形材质下拉 ── */
     .sp-matrow {
@@ -701,7 +686,7 @@
     }
     .sp-cp__sv:focus-visible,
     .sp-cp__hue:focus-visible {
-      box-shadow: 0 0 0 2px color-mix(in srgb, var(--sh-accent, #4c8dff) 60%, transparent);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--sh-accent) 60%, transparent);
     }
     .sp-cp__side { display: flex; width: 96px; flex-direction: column; gap: 6px; }
     .sp-cp__preview {
@@ -746,10 +731,10 @@
     .sp-cp__ok { padding: 3px 16px; font-size: 12px; }
     /* 性能风险提示（光线追踪实验开关） */
     .sp-rtrisk {
-      color: color-mix(in srgb, var(--sh-danger, #e5484d) 80%, var(--sh-text));
-      border: 1px solid color-mix(in srgb, var(--sh-danger, #e5484d) 45%, transparent);
+      color: color-mix(in srgb, var(--sh-danger) 80%, var(--sh-text));
+      border: 1px solid color-mix(in srgb, var(--sh-danger) 45%, transparent);
       border-radius: 6px;
-      background: color-mix(in srgb, var(--sh-danger, #e5484d) 8%, transparent);
+      background: color-mix(in srgb, var(--sh-danger) 8%, transparent);
     }
 
     /* ── 材质下拉浮层（挂 body、fixed 定位，避免被右列滚动区裁剪） ── */
@@ -807,7 +792,7 @@
       white-space: nowrap;
     }
     .sp-dditem:hover { background: var(--sh-surface-2); }
-    .sp-dditem--on { background: var(--sh-accent-soft); color: var(--sh-accent); font-weight: 650; }
+    .sp-dditem--on { background: var(--sh-accent-soft); color: var(--sh-accent-on-soft); font-weight: 650; }
     /* 网络贴图分类：原生 <details> 多级折叠 */
     .sp-ddgrp > summary {
       display: flex;
@@ -914,17 +899,29 @@
     }
     .sp-pathbtn {
       flex: 0 0 auto; padding: 4px 12px; border-radius: 999px;
-      border: 1px solid var(--sh-border, #ccc); background: transparent;
-      color: var(--sh-faint, #888); font-size: 12px; cursor: pointer;
+      border: 1px solid var(--sh-border); background: transparent;
+      color: var(--sh-faint); font-size: 12px; cursor: pointer;
       white-space: nowrap;
     }
     .sp-pathbtn--on {
-      background: var(--sh-accent, #4a9eff); color: #fff; border-color: transparent;
+      background: var(--sh-accent); color: var(--sh-accent-text); border-color: transparent;
+    }
+    .sp-host--wide {
+      max-height: calc(100svh - var(--sh-dock-top, var(--sh-topbar-h, 0px)) - var(--sh-dock-bottom, 0px) - 16px);
+    }
+    .sp-split {
+      max-height: calc(100svh - var(--sh-dock-top, var(--sh-topbar-h, 0px)) - var(--sh-dock-bottom, 0px) - 76px);
     }
     @media (max-width: 640px) {
       .sp-host--wide { width: 92vw; }
       .sp-nav { width: 72px; }
       .sp-split { height: 32vh; }
+    }
+    @media (max-height: 520px) {
+      .sp-head { padding-block: 4px; }
+      .sp-nav { width: 64px; padding-block: 3px; }
+      .sp-nav__btn { padding-block: 4px; }
+      .sp-content { padding-block: 6px; }
     }
   </style>
 </head>
@@ -936,6 +933,7 @@
   <div id="camPanel">
     <div class="cam-tabs">
       <button type="button" class="cam-tab is-on" data-tab="cam" data-i18n="cam.tab.cam">相机</button>
+      <button type="button" class="cam-tab" data-tab="render" data-i18n="cam.tab.render">渲染</button>
       <button type="button" class="cam-tab" data-tab="time" data-i18n="cam.tab.time">时间</button>
       <button type="button" class="cam-tab" data-tab="fix" data-i18n="cam.tab.fix">修复</button>
     </div>
@@ -1028,10 +1026,20 @@
       </div>
     </div>
 
+    <!-- ── 渲染：正常 3D / 三渲二、投影与轮廓 ── -->
+    <div class="cam-pane" data-pane="render" hidden>
+      <div class="cam-row cam-row--pick"><span data-i18n="render.mode">渲染模式</span><div id="renderModePick"></div></div>
+      <div class="cam-row cam-row--pick"><span data-i18n="render.projection">投影方式</span><div id="projectionPick"></div></div>
+      <div class="cam-row cam-row--slide"><span data-i18n="render.outlineWidth">轮廓线宽</span><input id="outlineWidth" type="range" min="0.2" max="8" step="0.1" /><input id="outlineWidthNum" type="number" min="0.2" max="8" step="0.1" /></div>
+      <div class="cam-row cam-row--pick"><span data-i18n="render.outlineColor">轮廓颜色</span><input id="outlineColor" type="color" value="#171a1e" /></div>
+      <div class="cam-row cam-row--slide" id="toonLevelsRow"><span data-i18n="render.toonLevels">平涂色阶</span><input id="toonLevels" type="range" min="1" max="5" step="1" /><input id="toonLevelsNum" type="number" min="1" max="5" step="1" /></div>
+      <div class="cam-note" id="renderModeNote" data-i18n="render.normalNote">正常 3D 保留材质、光照与可调辉光；透视和正交均可使用。</div>
+    </div>
+
     <!-- ── 时间 ── -->
     <div class="cam-pane" data-pane="time" hidden>
       <!-- 起点/终点留白（与第三页顶栏「工具 ▾ → 首尾留白」同一份数据、同一对词条，
-           进来先读第三页的值，改动写回 midee.links） -->
+           进来先读第三页的值，改动写回 lumiscore.links） -->
       <div class="cam-row cam-row--slide" data-i18n-title="cam.offStart.hint" title="播放头在「−起点留白」处起步，小球从起点线飞到第一个音正好用这么久；与第三页同源，改哪边都同步。">
         <span data-i18n="l3.offStart">起点留白（秒）</span>
         <input id="axisLeadSlide" type="range" min="0.1" max="5" step="0.1" value="0.7" />

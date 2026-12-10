@@ -16,12 +16,21 @@ function hashToStep(): StepName {
   return (STEPS as readonly string[]).includes(s ?? '') ? (s as StepName) : 'import'
 }
 
-function render(): void {
-  const step = hashToStep()
-  if (step === current) return
-  current = step
+// 历史只由外壳自己的 hash 变化记录：换页时外壳改 hash（一条历史），
+// 内层用 replace 换文档（不压历史条目）。若内层用 src 换页（压一条联合历史），
+// 外壳再改 hash 又压一条，一步就会留下两条历史 —— 浏览器后退键第一下只退内容、
+// 地址栏不动（内容与 URL 对不上），得按第二下才真的退回上一步。
+function render(step?: StepName): void {
+  const s = step ?? hashToStep()
+  if (s === current) return
+  current = s
   boot?.classList.remove('is-hidden')
-  frame.src = `pages/${step}/index.html`
+  const url = new URL(`pages/${s}/index.html`, document.baseURI).href
+  try {
+    frame.contentWindow?.location.replace(url)
+  } catch {
+    frame.src = url
+  }
 }
 
 /** 内层页面是否真的把外壳挂上了（同源才读得到；读不到就退回老行为） */
@@ -75,7 +84,9 @@ frame.addEventListener('load', () => {
   }, 300)
 })
 
-window.addEventListener('hashchange', render)
+// hashchange 只在用户改地址栏/前进后退时触发（外壳自己切步走 location.hash，
+// 内层切步由消息驱动），这时按新 hash 重挂内层。
+window.addEventListener('hashchange', () => render())
 
 // 页内导航消息：{ lumiscore: 'nav', step: 1..5 }
 window.addEventListener('message', (e) => {
@@ -86,7 +97,22 @@ window.addEventListener('message', (e) => {
   const s = STEPS[d.step - 1]
   if (!s) return
   const want = `#/${s}`
-  if (location.hash !== want) location.hash = want
+  if (location.hash !== want) {
+    // 改 hash = 压一条历史（浏览器后退键一次退回上一步）
+    location.hash = want // hashchange → render()
+  } else {
+    // 已经是目标步骤：内层明确要求过去，就重挂一次 iframe 让它真的换过去。
+    current = '' // 让 render() 不被同一步骤名短路
+    render(s)
+  }
+  // 回执：内层收到就撤掉自己的硬跳转兜底。没有这道确认，内层会在换 iframe src
+  // 之前抢先导航，联合历史里多出一条 iframe 记录 —— 浏览器后退键第一下只退
+  // iframe、地址栏还停在原步骤，页面内容与 URL 对不上，得按第二下才真退回。
+  try {
+    frame.contentWindow?.postMessage({ lumiscore: 'nav-ack', step: d.step }, window.location.origin)
+  } catch {
+    /* iframe 已卸载或跨域：忽略，内层会走自己的兜底 */
+  }
 })
 
 // 静默补一个起始 hash（不产生多余历史记录）

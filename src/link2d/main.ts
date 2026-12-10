@@ -1,5 +1,5 @@
 // ── 第 3 步：连线检查与手动精修 ──────────────────────────────────
-// 自动连线算法照搬 3dtest-copy r44：3 范围策略(voice/voiceStable/staff) ×
+// 自动连线算法：3 范围策略(voice/voiceStable/staff) ×
 // 2 后继时机(onset/release)，见 shared/auto-links.ts。
 //
 // 产品规则：
@@ -13,18 +13,37 @@
 // 黑底白谱（两 2D 页共享 sessionStorage，仅深色模式生效）
 paintDark2d()
 
+import '../shared/preference-profiles'
 import createVerovioModule from 'verovio/wasm'
 import { VerovioToolkit as VrvToolkitClass } from 'verovio/esm'
 import { Midi } from '@tonejs/midi'
-import { confirmDialog, goStep, mountShell, paintDark2d } from '../shell/shell'
+import { confirmDialog, getAccent, goStep, isDarkTheme, mountShell, paintDark2d } from '../shell/shell'
+import { ATLAS_BY_ID, ATLAS_DEFAULT, themeRamp } from '../shared/theme-atlas'
+import { getDevicePolicy } from '../shared/device-capabilities'
 import { openProjectExportDialog } from '../shell/project-export'
 import { applyI18n, onLocaleChange, t } from '../shell/i18n'
+import { getEffectiveLayout } from '../shell/layout-mode'
 import { createSelect, isSelectUI } from '../shell/select'
 import { createPlayerBar, type PlayerBarHandle } from '../shell/playerbar'
 import { createTrackPanel, type TrackPanelHandle } from '../shell/tracks'
 import { createScrollRail } from '../shell/scrollrail'
-import { mergeTieEvents, parseMidiEvents } from '../score/midiEvents'
-import { MideePlayer, playbackMidiB64 } from '../3dpreview/player'
+import { parseMidiEvents } from '../score/midiEvents'
+import { alignHeadsToEvents } from '../score/midiAlign'
+import { ScorePlayer, playbackMidiB64 } from '../3dpreview/player'
+import { createColorPicker } from '../3dpreview/colorPicker'
+import { hexString, parseHex } from '../shared/color-hsv'
+import { createUiSurface, hideUiSurface, showUiSurface } from '../shell/ui-mode'
+import { bringToFront } from '../shell/layer'
+import {
+  LINK_AI_FORMAT,
+  LINK_AI_VERSION,
+  linkAiMarkdown,
+  parseLinkAiText,
+  scoreFingerprint,
+  validateLinkAiPatch,
+  type LinkAiData,
+  type LinkAiPath,
+} from '../shared/link-ai'
 import {
   parseXmlHeads,
   computeAutoGraph,
@@ -48,8 +67,8 @@ import { ensureNoteTypes } from '../shared/score-preprocess'
 import { createRenderProgress } from '../shared/render-progress'
 
 const SCALE = 45
-// ── 排版（第二页写入 midee.layout，本页必须同参渲染，否则宽高对不上） ──
-const LAYOUT_KEY = 'midee.layout'
+// ── 排版（第二页写入 lumiscore.layout，本页必须同参渲染，否则宽高对不上） ──
+const LAYOUT_KEY = 'lumiscore.layout'
 const SPACING_LINEAR_DEF = 0.25; const SPACING_LINEAR_MIN = 0.00; const SPACING_LINEAR_MAX = 1.00
 const SPACING_SYSTEM_DEF = 4;    const SPACING_SYSTEM_MIN = 0;     const SPACING_SYSTEM_MAX = 48
 const SPACING_STAFF_DEF = 12;    const SPACING_STAFF_MIN = 0;     const SPACING_STAFF_MAX = 48
@@ -87,15 +106,35 @@ function loadLayout(): { spacingLinear: number; spacingSystem: number; spacingSt
   }
 }
 const SVG_NS = 'http://www.w3.org/2000/svg'
-const LINKS_KEY = 'midee.links'
+const LINKS_KEY = 'lumiscore.links'
 const TERM_MARGIN = 90 // 起终点竖线距首尾符头的默认留白（SVG 用户单位）
 const TERM_GAP_MIN = 12 // 竖线可拖到的最近/最远距离：第五页「远离乐谱距离」滑轨同区间
 const TERM_GAP_MAX = 600
-const PALETTE = [
-  '#2266ff', '#e11d48', '#16a34a', '#ea580c', '#7c3aed',
-  '#0891b2', '#ca8a04', '#be185d', '#15803d', '#4f46e5',
-  '#9333ea', '#0d9488',
-]
+/** 第三页默认路径色 = 当前主题的同色相色阶（与第五页 themeRamp 同一公式）。
+ *  旧的十二色彩虹板已废弃；用户手动选过的颜色仍原样保留。 */
+function themePathPalette(count: number, idOverride?: string, modeOverride?: 'light' | 'dark'): string[] {
+  const accent = idOverride ?? getAccent()
+  const id = ATLAS_BY_ID[accent] ? accent : ATLAS_DEFAULT
+  const mode = modeOverride ?? (isDarkTheme() ? 'dark' : 'light')
+  // 不足 6 条也取测试台调好的 6 段，保证前几条与视觉验收一致；超过 6 条按公式扩展
+  return themeRamp(id, mode, Math.max(6, count)).map(
+    (n) => `#${n.toString(16).padStart(6, '0')}`,
+  )
+}
+const normHex = (hex: string): string => hex.trim().replace(/^#/, '').toLowerCase()
+/** 当前主题色阶里的颜色 = 用户没有手动改过色；切主题时只替换这些路径。 */
+function isThemeDefaultPathColor(hex: string, ramp: string[]): boolean {
+  const key = normHex(hex)
+  return ramp.some((c) => normHex(c) === key) || isLegacyPathColor(hex)
+}
+/** 旧彩虹板的特征值：仅用于识别「从未手动改色」的路径并迁移到当前主题色阶。 */
+const LEGACY_PALETTE_SET = new Set([
+  '2266ff', 'e11d48', '16a34a', 'ea580c', '7c3aed', '0891b2',
+  'ca8a04', 'be185d', '15803d', '4f46e5', '9333ea', '0d9488',
+])
+function isLegacyPathColor(hex: string): boolean {
+  return LEGACY_PALETTE_SET.has(normHex(hex))
+}
 
 interface ToolkitLike {
   setOptions(o: Record<string, unknown>): void
@@ -116,6 +155,8 @@ let bar: PlayerBarHandle | null = null
 
 // ── 数据模型 ──────────────────────────────────────────────────
 type Pair = [string, string]
+type AnchorWhich = 'start' | 'end'
+type AnchorMode = 'focus' | 'parallel'
 interface PathData {
   id: string
   color: string
@@ -127,11 +168,28 @@ interface PathData {
   auto: Pair[]
   /** 人工新增边（跨轨允许；重算策略时保留） */
   manual: Pair[]
-  /** 起点/终点线上锚点的 y 列表（自动策略恰好 1 个；手动可多个起点/终点） */
+  /** 起点/终点线上锚点的 y 列表（自动策略恰好 1 个；手动可多个起点/终点）。
+   *  v5 原字段保留：第五页继续直接读取 ayStart/ayEnd，不升版本。 */
   ayStart: number[]
   ayEnd: number[]
-  /** false=锚点由自动策略放置（单锚点=同轨头/尾端点的广义费马点，随铺刷新）；true=用户手动打点 */
+  /** 与 ayStart/ayEnd 平行的稳定锚点 id；旧存档首次加载时补齐。 */
+  anchorIdsStart?: string[]
+  anchorIdsEnd?: string[]
+  /** noteId → 锚点 id：显式记录哪个头/尾接哪个锚点。缺失表示该头/尾漏接。 */
+  startLinks?: Record<string, string>
+  endLinks?: Record<string, string>
+  /** 用户明确暂不处理的半连接音（noteId）；仅作可选抑制，不影响 unlit 的确认语义。 */
+  missingDismissed?: string[]
+  /** 旧存档的 nearestAnchor 显式连接是否已在完整谱面铺开后迁移完成。 */
+  linksMigrated?: boolean
+  /** 旧版统一锚点策略；缺省 focus。新存档以 start/end 两个字段为准。 */
+  anchorMode?: AnchorMode
+  anchorModeStart?: AnchorMode
+  anchorModeEnd?: AnchorMode
+  /** 兼容旧存档的全局手动标记；新逻辑分别看 anchorsManualStart/End。 */
   anchorsManual: boolean
+  anchorsManualStart?: boolean
+  anchorsManualEnd?: boolean
 }
 interface LinksStore {
   v: 5
@@ -146,7 +204,27 @@ interface LinksStore {
   selected: string
   /** 用户从自动结果里删掉的边（重算后继续抑制） */
   removed: Pair[]
+  /** 屏幕像素；SVG 用户单位 = px / svgScale。缺省 2 / .8 / .8。 */
+  strokeWidth?: number
+  edgeOpacity?: number
+  nodeOpacity?: number
+  /** 已确认在第五页不点亮的漏音 noteId；仅第三页下一步确认后写入。 */
+  unlit?: string[]
 }
+
+const DEFAULT_STROKE_WIDTH = 2
+const DEFAULT_EDGE_OPACITY = 0.8
+const DEFAULT_NODE_OPACITY = 0.8
+let anchorSeq = 0
+const anchorIdsInUse = new Set<string>()
+function allocateAnchorId(preferred?: string): string {
+  let id = preferred && !anchorIdsInUse.has(preferred) ? preferred : ''
+  while (!id || anchorIdsInUse.has(id)) id = `a${++anchorSeq}`
+  anchorIdsInUse.add(id)
+  return id
+}
+/** 旧存档原本没有 startLinks/endLinks：在对应端点量到坐标后，按旧 nearestAnchor 推断一次。 */
+const legacyLinkInference = new Set<string>()
 
 interface Endpoint {
   id: string
@@ -176,9 +254,27 @@ let notesHi = 0
 let musicDur = 0
 let store: LinksStore
 let pathSeq = 0
+/** 只有用户在漏音确认框点“继续”后才记录；修复后从集合与 store.unlit 同步移除。 */
+let confirmedUnlit = new Set<string>()
 
 function emptyStore(policy: AutoPolicy): LinksStore {
-  return { v: 5, policy, offStart: 0.7, offEnd: 0.7, termStartGap: TERM_MARGIN, termEndGap: TERM_MARGIN, paths: [], selected: '', removed: [] }
+  return {
+    v: 5, policy, offStart: 0.7, offEnd: 0.7,
+    termStartGap: TERM_MARGIN, termEndGap: TERM_MARGIN,
+    paths: [], selected: '', removed: [],
+    strokeWidth: DEFAULT_STROKE_WIDTH,
+    edgeOpacity: DEFAULT_EDGE_OPACITY,
+    nodeOpacity: DEFAULT_NODE_OPACITY,
+    unlit: [],
+  }
+}
+const clampOpacity = (v: unknown, fallback: number): number => {
+  const n = Number(v)
+  return Number.isFinite(n) ? clamp(n, 0.2, 1) : fallback
+}
+const clampStrokeWidth = (v: unknown): number => {
+  const n = Number(v)
+  return Number.isFinite(n) ? clamp(n, 1, 6) : DEFAULT_STROKE_WIDTH
 }
 /** 起/终点线留白的合法区间：太近会压到符头，太远第五页球轨飞出画面 */
 const clampGap = (v: unknown): number => {
@@ -191,24 +287,40 @@ const clampOff = (v: unknown): number => {
   return Number.isFinite(n) ? clamp(n, 0, 5) : 0.7
 }
 function loadStore(): LinksStore {
-  const name = sessionStorage.getItem('midee.name') ?? 'untitled'
+  const name = sessionStorage.getItem('lumiscore.name') ?? 'untitled'
   const policy = loadAutoPolicy(name)
   try {
     const raw = sessionStorage.getItem(LINKS_KEY)
     if (raw) {
       const o = JSON.parse(raw) as Partial<LinksStore>
       if (o && o.v === 5 && Array.isArray(o.paths) && o.paths.every((p) => typeof p.trackKey === 'string' && Array.isArray(p.ayStart) && Array.isArray(p.ayEnd) && Array.isArray(p.auto) && Array.isArray(p.manual) && typeof p.anchorsManual === 'boolean')) {
-        return {
+        const paths = o.paths
+        anchorIdsInUse.clear()
+        for (const p of paths) normalizePathAnchors(p)
+        const normalized: LinksStore = {
           v: 5,
           policy: o.policy ?? policy,
           offStart: clampOff(o.offStart),
           offEnd: clampOff(o.offEnd),
           termStartGap: clampGap(o.termStartGap),
           termEndGap: clampGap(o.termEndGap),
-          paths: o.paths,
+          paths,
           selected: o.selected ?? '',
           removed: Array.isArray(o.removed) ? o.removed : [],
+          strokeWidth: clampStrokeWidth(o.strokeWidth),
+          edgeOpacity: clampOpacity(o.edgeOpacity, DEFAULT_EDGE_OPACITY),
+          nodeOpacity: clampOpacity(o.nodeOpacity, DEFAULT_NODE_OPACITY),
+          unlit: Array.isArray(o.unlit) ? o.unlit.filter((id): id is string => typeof id === 'string') : [],
         }
+        // 旧版增删边不会把 anchorsManual 置 true。迁移时识别这些手动结果，
+        // 防止之后铺开/重算自动锚点时覆盖用户已有连接。
+        for (const p of paths) {
+          // 无法在加载早期仅凭 removed 判断归属（heads 尚未解析）；保守冻结，
+          // 也不让策略重算覆盖任何旧锚点。用户可对指定路径“恢复自动连线”。
+          if (p.manual.length || normalized.removed.length) markEdgesManual(p)
+        }
+        confirmedUnlit = new Set(normalized.unlit)
+        return normalized
       }
     }
   } catch { /* 新建 */ }
@@ -265,6 +377,196 @@ function allPairs(): { path: PathData; pair: Pair; manual: boolean }[] {
   return out
 }
 
+// ── 锚点身份 / 显式连接（v5 可选扩展，不升版本） ─────────────────
+const anchorKey = (pathId: string, which: AnchorWhich, id: string): string => `${pathId}|${which}|${id}`
+function anchorIdsOf(p: PathData, which: AnchorWhich): string[] {
+  return which === 'start' ? (p.anchorIdsStart ??= []) : (p.anchorIdsEnd ??= [])
+}
+function anchorYsOf(p: PathData, which: AnchorWhich): number[] {
+  return which === 'start' ? p.ayStart : p.ayEnd
+}
+function linksOf(p: PathData, which: AnchorWhich): Record<string, string> {
+  return which === 'start' ? (p.startLinks ??= {}) : (p.endLinks ??= {})
+}
+function hasOwn(obj: Record<string, string>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+function validAnchorId(p: PathData, which: AnchorWhich, id: unknown): id is string {
+  return typeof id === 'string' && anchorIdsOf(p, which).includes(id)
+}
+function linkedAnchorId(p: PathData, which: AnchorWhich, noteId: string): string | null {
+  const links = linksOf(p, which)
+  if (!hasOwn(links, noteId)) return null
+  const id = links[noteId]
+  return validAnchorId(p, which, id) ? id : null
+}
+function anchorYById(p: PathData, which: AnchorWhich, id: string): number | null {
+  const ids = anchorIdsOf(p, which)
+  const i = ids.indexOf(id)
+  if (i < 0) return null
+  return anchorYsOf(p, which)[i] ?? null
+}
+function anchorModeOf(p: PathData, which: AnchorWhich): AnchorMode {
+  const mode = which === 'start' ? p.anchorModeStart : p.anchorModeEnd
+  return mode === 'parallel' ? 'parallel' : 'focus'
+}
+function anchorsManualOf(p: PathData, which: AnchorWhich): boolean {
+  return which === 'start' ? p.anchorsManualStart === true : p.anchorsManualEnd === true
+}
+function markAnchorsManual(p: PathData, which: AnchorWhich): void {
+  p.anchorsManual = true
+  if (which === 'start') p.anchorsManualStart = true
+  else p.anchorsManualEnd = true
+}
+/** note-note 边的改动会改变头/尾集合；旧语义是同时冻结两侧自动锚点，
+ *  避免重算时把用户已经摆好的起飞/到达点覆盖。用户仍可在策略里显式恢复某一侧。 */
+function markEdgesManual(p: PathData): void {
+  markAnchorsManual(p, 'start')
+  markAnchorsManual(p, 'end')
+}
+function addAnchor(p: PathData, which: AnchorWhich, y: number): string {
+  const ids = anchorIdsOf(p, which)
+  const ys = anchorYsOf(p, which)
+  const id = allocateAnchorId()
+  ids.push(id)
+  ys.push(y)
+  markAnchorsManual(p, which)
+  return id
+}
+function removeAnchor(p: PathData, which: AnchorWhich, id: string): void {
+  const ids = anchorIdsOf(p, which)
+  const ys = anchorYsOf(p, which)
+  const i = ids.indexOf(id)
+  if (i < 0) return
+  ids.splice(i, 1)
+  ys.splice(i, 1)
+  const links = linksOf(p, which)
+  for (const noteId of Object.keys(links)) {
+    if (links[noteId] === id) delete links[noteId]
+  }
+  markAnchorsManual(p, which)
+}
+function connectNoteToAnchor(p: PathData, which: AnchorWhich, noteId: string, anchorId: string): boolean {
+  if (!validAnchorId(p, which, anchorId)) return false
+  linksOf(p, which)[noteId] = anchorId
+  markAnchorsManual(p, which)
+  // unlit 的清理由下一次 renderAll → pruneConfirmedUnlit 统一判定：
+  // 必须不再出现在任何头/尾漏音集合中；变成 orphan 不会被误判为已修复。
+  return true
+}
+function disconnectNoteAnchor(p: PathData, which: AnchorWhich, noteId: string): void {
+  const links = linksOf(p, which)
+  if (hasOwn(links, noteId)) delete links[noteId]
+}
+function clearAnchors(p: PathData): void {
+  p.ayStart = []; p.ayEnd = []
+  p.anchorIdsStart = []; p.anchorIdsEnd = []
+  p.startLinks = {}; p.endLinks = {}
+  markAnchorsManual(p, 'start')
+  markAnchorsManual(p, 'end')
+}
+/** 规整旧/坏存档：数组等长、ID 唯一、连接不指向已删除锚点。
+ *  startLinks/endLinks 缺失时先留空并登记，等端点坐标量到后按 nearestAnchor 推断。 */
+function normalizePathAnchors(p: PathData): void {
+  p.ayStart = Array.isArray(p.ayStart) ? p.ayStart.map((y) => (Number.isFinite(y) ? Number(y) : 0)) : []
+  p.ayEnd = Array.isArray(p.ayEnd) ? p.ayEnd.map((y) => (Number.isFinite(y) ? Number(y) : 0)) : []
+  const normalizeSide = (which: AnchorWhich): void => {
+    const ys = anchorYsOf(p, which)
+    const oldIds = which === 'start' ? p.anchorIdsStart : p.anchorIdsEnd
+    const oldLinks = which === 'start' ? p.startLinks : p.endLinks
+    const idMap = new Map<string, string>()
+    const ids: string[] = []
+    for (let i = 0; i < ys.length; i++) {
+      const oldId = oldIds?.[i]
+      const id = allocateAnchorId(oldId)
+      if (oldId && oldId !== id) idMap.set(oldId, id)
+      ids.push(id)
+    }
+    if (which === 'start') p.anchorIdsStart = ids
+    else p.anchorIdsEnd = ids
+    const links = which === 'start' ? (p.startLinks ??= {}) : (p.endLinks ??= {})
+    for (const noteId of Object.keys(links)) {
+      const stored = links[noteId]
+      if (!stored) { delete links[noteId]; continue }
+      const id = idMap.get(stored) ?? stored
+      if (!validAnchorId(p, which, id)) delete links[noteId]
+      else links[noteId] = id
+    }
+    // 旧档（没有连接表）或明确未完成迁移：登记后只补当前仍缺失的连接，
+    // 已有显式连接不会被覆盖。新路径带 linksMigrated=true，用户主动留出的
+    // 漏音不会在下次载入时被“迁移”重新接上。
+    if (p.linksMigrated === false || !oldLinks) {
+      legacyLinkInference.add(`${p.id}|${which}`)
+      p.linksMigrated = false
+    }
+    const manualKey = which === 'start' ? 'anchorsManualStart' : 'anchorsManualEnd'
+    if (typeof p[manualKey] !== 'boolean') {
+      // 新字段不存在时沿用旧版全局标记；已有单侧标记时不能用全局值覆盖另一侧。
+      p[manualKey] = p.anchorsManual === true
+    }
+    const modeKey = which === 'start' ? 'anchorModeStart' : 'anchorModeEnd'
+    const fallbackMode = p.anchorMode === 'parallel' ? 'parallel' : 'focus'
+    p[modeKey] = p[modeKey] === 'parallel' ? 'parallel' : fallbackMode
+  }
+  normalizeSide('start')
+  normalizeSide('end')
+  p.anchorMode = p.anchorModeStart ?? 'focus'
+  p.anchorsManual = p.anchorsManual === true || p.anchorsManualStart === true || p.anchorsManualEnd === true
+  p.startLinks ??= {}
+  p.endLinks ??= {}
+  p.missingDismissed = Array.isArray(p.missingDismissed)
+    ? p.missingDismissed.filter((id): id is string => typeof id === 'string')
+    : []
+}
+/** 旧存档的首次迁移：最终头/尾集合已确定，按旧版“最近锚点”行为补全显式连接。 */
+function inferLegacyLinks(): void {
+  // 未铺完时边表会缺少尚未量到坐标的端点，头尾集合不完整；等最后一节再迁移。
+  if (!revealDone || !legacyLinkInference.size) return
+  invalidateEdgeCache()
+  for (const p of store.paths) {
+    const { heads, tails } = pathHeadsTails(p)
+    const inferSide = (which: AnchorWhich, noteIds: string[]): void => {
+      const key = `${p.id}|${which}`
+      if (!legacyLinkInference.has(key)) return
+      legacyLinkInference.delete(key)
+      const ys = anchorYsOf(p, which)
+      if (!ys.length) return
+      for (const noteId of noteIds) {
+        const e = epById.get(noteId)
+        if (!e || linkedAnchorId(p, which, noteId)) continue
+        const y = nearestAnchor(ys, e.y)
+        const i = ys.indexOf(y)
+        const id = anchorIdsOf(p, which)[i]
+        if (id) linksOf(p, which)[noteId] = id
+      }
+    }
+    inferSide('start', heads)
+    inferSide('end', tails)
+  }
+  // 流式铺开期间头/尾集合会随新挂载音符变化；直到最后一节到位才落迁移完成标记。
+  if (revealDone) {
+    for (const p of store.paths) p.linksMigrated = true
+    legacyLinkInference.clear()
+  }
+}
+function hasManualWork(): boolean {
+  return store.removed.length > 0 || store.paths.some((p) => p.anchorsManual || p.manual.length > 0)
+}
+/** 自动策略/重算/恢复可能替换结果：有手动工作时先确认，并把确认框抬到所有工具浮层之上。 */
+async function confirmAutoRebuild(kind: 'auto' | 'anchor' = 'auto', manual = hasManualWork()): Promise<boolean> {
+  if (!manual) return true
+  document.documentElement.classList.add('l3-confirming')
+  try {
+    return await confirmDialog({
+      title: t(kind === 'anchor' ? 'l3.anchorModeConfirmTitle' : 'l3.rebuildConfirmTitle'),
+      message: t(kind === 'anchor' ? 'l3.anchorModeConfirm' : 'l3.rebuildConfirm'),
+      confirmText: t(kind === 'anchor' ? 'l3.anchorModeConfirmOk' : 'l3.rebuildConfirmOk'),
+    })
+  } finally {
+    document.documentElement.classList.remove('l3-confirming')
+  }
+}
+
 // ── Verovio 流式渲染：骨架先挂，小节逐帧向后铺开（同 2D 页） ───────
 let tk: ToolkitLike | null = null
 let vbW = 0
@@ -277,10 +579,11 @@ let measureAnchor: ChildNode | null = null
 let pumpQueued = false
 let totalMeasures = 0
 const renderProg = createRenderProgress()
-const INITIAL_MEASURES = 6
-const MEASURES_PER_FRAME = 2
-const REVEAL_CHUNK = 4
-const REVEAL_GUARD = 24
+const renderPolicy = getDevicePolicy()
+const INITIAL_MEASURES = renderPolicy.tier <= 2 ? 2 : 6
+const MEASURES_PER_FRAME = renderPolicy.scoreBatch
+const REVEAL_CHUNK = Math.max(1, renderPolicy.scoreBatch * 2)
+const REVEAL_GUARD = Math.max(4, renderPolicy.scoreBatch * 6)
 
 async function prepareToolkit(xml: string): Promise<boolean> {
   try {
@@ -305,7 +608,7 @@ async function prepareToolkit(xml: string): Promise<boolean> {
 /** 流式挂载谱面（要求 heads/时间/轨道/路径已就绪）。
  *  挂载前先完成：第二页文字编辑原样应用 → 全部 <text> 冻结为 <path> 矢量轮廓
  *  （Liberation=Times 文本 / Bravura=SMuFL 字形 / Noto=中文），并把这份纯 path
- *  的完整 SVG 存入 midee.pathSvg——第五页直接消费，进第五页前只处理 path 元素。
+ *  的完整 SVG 存入 lumiscore.pathSvg——第五页直接消费，进第五页前只处理 path 元素。
  *  返回是否挂载成功：失败时 svg 仍为 null，调用方必须停下。原来 boot 不查返回值，
  *  往下 `svg!.addEventListener` 直接抛 TypeError（boot 用 void 调起，异常只成为
  *  unhandledrejection → 误触首屏看门狗的「异步任务失败」），进度弹窗也永不收尾。 */
@@ -327,10 +630,12 @@ async function mountSvgProgressive(): Promise<boolean> {
     }
     // ── text → path（字体就绪后；失败则保留 text，第五页旧管线兜底） ──
     let fonts: Awaited<ReturnType<typeof ensurePathFonts>> = null
-    try {
-      fonts = await ensurePathFonts()
-    } catch {
-      fonts = null
+    if (renderPolicy.tier >= 2) {
+      try {
+        fonts = await ensurePathFonts()
+      } catch {
+        fonts = null
+      }
     }
     if (fonts) {
       try {
@@ -341,7 +646,7 @@ async function mountSvgProgressive(): Promise<boolean> {
         console.warn('[连线页] text→path 转换失败（已忽略，保留 text）', err)
       }
     }
-    // midee.pathSvg（第五页的提速缓存）不在这里同步序列化了——几 MB 字符串
+    // lumiscore.pathSvg（第五页的提速缓存）不在这里同步序列化了——几 MB 字符串
     // 挡在小节挂载之前是首屏计算的大头。铺开完成后由模块级的 stashPathSvg()
     // 从活动树补写（见其注释）；第五页读不到时会自己渲染+转换，结果一致。
     const measures = Array.from(srcSvg.querySelectorAll<SVGGElement>('g.measure'))
@@ -405,7 +710,7 @@ async function mountSvgProgressive(): Promise<boolean> {
 /** 最后一节已挂载的小节：给 mountedFrontierX 当 O(1) 前沿用（原来是全量 querySelectorAll + getBBox） */
 let lastMountedMeasure: SVGGElement | null = null
 
-/** 把当前谱面写进 midee.pathSvg（第五页的提速缓存，读不到会自渲染回退）。
+/** 把当前谱面写进 lumiscore.pathSvg（第五页的提速缓存，读不到会自渲染回退）。
  *  从【活动树】克隆：铺开完成后小节都已插回原位，摘掉四层连线覆盖层就是纯谱面。
  *  原来是在 mountSvgProgressive 里对拆散前的 srcSvg 同步序列化——几 MB 字符串
  *  挡在小节挂载之前，是首屏计算的大头，现在挪到铺完之后空闲时再做。 */
@@ -413,8 +718,8 @@ function stashPathSvg(): void {
   try {
     if (!svg) return
     const clone = svg.cloneNode(true) as SVGSVGElement
-    clone.querySelectorAll('.lk-layer, .lk-terms, .lk-balls').forEach((n) => n.remove())
-    sessionStorage.setItem('midee.pathSvg', new XMLSerializer().serializeToString(clone))
+    clone.querySelectorAll('.lk-layer, .lk-terms, .lk-balls').forEach((n) => { n.remove() })
+    sessionStorage.setItem('lumiscore.pathSvg', new XMLSerializer().serializeToString(clone))
   } catch {
     /* 超限等异常：第五页回退自行渲染+转换 */
   }
@@ -435,7 +740,7 @@ function revealMeasures(max: number): number {
     revealDone = true
     onRevealProgress()
     renderProg.done()
-    // 谱面完整了：空闲时把 midee.pathSvg 缓存补上（见 mountSvgProgressive 的说明）
+    // 谱面完整了：空闲时把 lumiscore.pathSvg 缓存补上（见 mountSvgProgressive 的说明）
     const w = window as unknown as {
       requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number
     }
@@ -493,7 +798,7 @@ function ensureRevealToUserX(targetX: number): void {
 }
 
 // ── 时间/轨道（不依赖 DOM，流式铺开前就算好） ───────────────────
-// 关键：XML 是 midiToXml(midee.midiOrig) 生成的，voice 编号在生成时就与原始轨道
+// 关键：XML 是 midiToXml(lumiscore.midiOrig) 生成的，voice 编号在生成时就与原始轨道
 // 一一确定对应（见 shared/midi-xml.ts 的 trackAlloc），这里【原封不动复刻同一分配
 // 规则】反推出 staff|voice → 轨道，绝不靠时间/音高事后匹配（左右手同音高重叠会
 // 错配，导致串轨与端点看似错位）。
@@ -509,37 +814,33 @@ const svToTrack = new Map<string, string>()
 function buildTimeAndTracks(xml: string): void {
   heads = parseXmlHeads(xml)
   headTime.clear()
-  // 单事件源：优先用共享 MIDI 事件表（与第五页完全同一份解析 + tie 合并）；
-  // 数量对齐才采纳，否则保留 Verovio timemap（渲染引擎给出的时间映射）兜底并告警。
-  const midiEvs = parseMidiEvents(sessionStorage.getItem('midee.midi'))
+  // 单事件源：与第五页共用 midiAlign 的逐头对齐结果。装饰音、tie、多余 MIDI
+  // 事件或转换差异只会留下个别未命中符头，不能因此整曲退回第二时间源。
+  const midiEvs = parseMidiEvents(sessionStorage.getItem('lumiscore.midi'))
+  const sounding = heads.filter(
+    (h) => !h.rest && !h.tieCont && !h.grace && h.midi !== null && !!h.noteId,
+  )
   if (midiEvs.length) {
-    const hs = heads
-      .map((h, i) => ({ h, i }))
-      .filter((x) => !x.h.rest && !x.h.tieCont && !x.h.grace && x.h.midi !== null)
-    const evs = mergeTieEvents(midiEvs)
-    hs.sort((a, b) => a.h.onset - b.h.onset || (a.h.midi ?? 0) - (b.h.midi ?? 0))
-    if (hs.length === evs.length) {
-      hs.forEach((x, k) => headTime.set(x.h.noteId, evs[k]!.time))
-    } else {
-      console.warn(
-        `[连线页] 符头数(${hs.length}) ≠ MIDI 事件数(${evs.length})，退回 Verovio 时间映射`,
-      )
-    }
+    for (const [id, time] of alignHeadsToEvents(sounding, midiEvs)) headTime.set(id, time)
   }
-  if (!headTime.size) {
+  const missingHeads = sounding.filter((h) => !headTime.has(h.noteId))
+  // 仅给 MIDI 未命中的单个符头兜底；全部命中时不必生成第二时间源。
+  if (missingHeads.length || !midiEvs.length) {
     for (const row of tk!.renderToTimemap()) {
       if (row.on && row.tstamp !== undefined) {
         for (const id of row.on) if (!headTime.has(id)) headTime.set(id, row.tstamp / 1000)
       }
     }
   }
+  if (midiEvs.length && missingHeads.length)
+    console.warn(`[连线页] ${missingHeads.length} 个符头未命中 MIDI，仅这些符头使用时间映射兜底`)
   const times = heads.filter((h) => !h.rest && !h.tieCont && headTime.has(h.noteId)).map((h) => headTime.get(h.noteId)!)
   musicDur = times.length ? Math.max(...times) : 0
 
   origTracks = []
   origTrackIdx = []
   svToTrack.clear()
-  const origB64 = sessionStorage.getItem('midee.midiOrig')
+  const origB64 = sessionStorage.getItem('lumiscore.midiOrig')
   if (origB64) {
     try {
       const bin = atob(origB64)
@@ -734,12 +1035,16 @@ function runAuto(policy: AutoPolicy): void {
 function makePath(key: string, colorIdx: number): PathData {
   return {
     id: `p${++pathSeq}`,
-    color: PALETTE[colorIdx % PALETTE.length]!,
+    color: themePathPalette(colorIdx + 1)[colorIdx]!,
     trackKey: key,
     auto: graphBuckets.get(key) ?? [],
     manual: [],
     ayStart: [], ayEnd: [],
-    anchorsManual: false,
+    anchorIdsStart: [], anchorIdsEnd: [], startLinks: {}, endLinks: {},
+    missingDismissed: [], anchorMode: 'focus',
+    anchorModeStart: 'focus', anchorModeEnd: 'focus',
+    anchorsManual: false, anchorsManualStart: false, anchorsManualEnd: false,
+    linksMigrated: true,
   }
 }
 
@@ -747,10 +1052,10 @@ function buildDefaultPathsFromAuto(): void {
   store.paths = []
   if (origTrackIdx.length) {
     // 有多少个（非空）原始轨道就建多少条路径，顺序/名字沿用原始轨
-    origTrackIdx.forEach((ti, colorIdx) => store.paths.push(makePath(`t${ti}`, colorIdx)))
+    origTrackIdx.forEach((ti, colorIdx) => { store.paths.push(makePath(`t${ti}`, colorIdx)) })
   } else {
     // XML 直导：按算法实际产出的归属键建路径
-    ;[...graphBuckets.keys()].sort().forEach((key, i) => store.paths.push(makePath(key, i)))
+    ;[...graphBuckets.keys()].sort().forEach((key, i) => { store.paths.push(makePath(key, i)) })
   }
   recomputeAutoAnchors()
   store.selected = store.paths[0]?.id ?? ''
@@ -758,7 +1063,11 @@ function buildDefaultPathsFromAuto(): void {
 
 function rebuildAutoKeepManual(): void {
   runAuto(store.policy)
-  for (const p of store.paths) p.auto = graphBuckets.get(p.trackKey) ?? []
+  for (const p of store.paths) {
+    p.auto = graphBuckets.get(p.trackKey) ?? []
+    // 自动边被策略整体替换，但全局 removed 仍在 pathEdges 中继续抑制用户删过的边。
+    // 手动路径的锚点/显式连接原样保留；新产生的半连接不会自动补锚点。
+  }
   // 新归属键 → 追加路径；人工边/人工锚点保留
   const used = new Set(store.paths.map((p) => p.trackKey))
   graphBuckets.forEach((edges, key) => {
@@ -767,6 +1076,37 @@ function rebuildAutoKeepManual(): void {
   })
   recomputeAutoAnchors()
   if (!store.paths.some((p) => p.id === store.selected)) store.selected = store.paths[0]?.id ?? ''
+}
+/** 用户切换某一侧 focus/parallel：明确重建该侧锚点，另一侧保持原状。 */
+function applyAnchorMode(p: PathData, which: AnchorWhich, mode: AnchorMode): void {
+  if (which === 'start') p.anchorModeStart = mode
+  else p.anchorModeEnd = mode
+  p.anchorMode = p.anchorModeStart ?? 'focus'
+  if (which === 'start') p.anchorsManualStart = false
+  else p.anchorsManualEnd = false
+  // 任一侧仍手动时保留兼容字段；两侧都恢复自动后才清除。
+  p.anchorsManual = p.anchorsManualStart === true || p.anchorsManualEnd === true
+  recomputeAutoAnchors()
+  renderAll()
+}
+/** 一键把所有路径的漏音头/尾接到指定方向锚点；只处理有真实边的头/尾。 */
+function connectMissingSide(which: AnchorWhich): number {
+  const refs = which === 'start' ? validation.missingHeads : validation.missingTails
+  let count = 0
+  for (const ref of refs) {
+    const p = store.paths.find((x) => x.id === ref.pathId)
+    const e = epById.get(ref.noteId)
+    if (!p || !e) continue
+    // focus 复用一个共同锚点；parallel 每个漏音各自打点，避免完全重叠。
+    const mode = anchorModeOf(p, which)
+    let anchorId: string | null = null
+    if (mode === 'focus') anchorId = anchorIdsOf(p, which)[0] ?? null
+    if (!anchorId) anchorId = addAnchor(p, which, e.y)
+    if (connectNoteToAnchor(p, which, ref.noteId, anchorId)) count++
+  }
+  invalidateEdgeCache()
+  renderAll()
+  return count
 }
 
 // ── 头/尾端点与自动锚点（广义费马点 = 一维中位数，使接线总长最短） ─────
@@ -803,31 +1143,100 @@ function pathHeadsTails(p: PathData): { heads: string[]; tails: string[] } {
   return { heads, tails }
 }
 
-/** 自动锚点：同轨每个头/尾都接到起/终点线上同一个共同最近点（y 的中位数） */
+/** 自动锚点：focus=所有头/尾共用 y 中位数；parallel=每个头/尾各一个锚点。
+ *  只处理 anchorsManual=false 的路径；手动路径的 y、ID、显式连接一律保留。 */
 function recomputeAutoAnchors(): void {
   // 头/尾判定现在走 pathEdges（带缓存）；本函数总在 auto/manual 改动后调用，
   // 先作废缓存，避免读到改动前的旧边表。
   invalidateEdgeCache()
-  for (const p of store.paths) {
-    if (p.anchorsManual) continue
+  store.paths.forEach((p, pathIndex) => {
+    // 单侧手动只冻结该侧；另一侧仍可随自动边/策略收敛。
     const { heads, tails } = pathHeadsTails(p)
-    const hy = heads.map((id) => epById.get(id)?.y).filter((v): v is number => v !== undefined)
-    const ty = tails.map((id) => epById.get(id)?.y).filter((v): v is number => v !== undefined)
-    const sm = medianYs(hy), em = medianYs(ty)
-    p.ayStart = sm === null ? [] : [sm]
-    p.ayEnd = em === null ? [] : [em]
-  }
+    const modeStart = anchorModeOf(p, 'start')
+    const modeEnd = anchorModeOf(p, 'end')
+    p.anchorModeStart = modeStart
+    p.anchorModeEnd = modeEnd
+    p.anchorMode = modeStart
+    const rebuildSide = (which: AnchorWhich, noteIds: string[]): void => {
+      // normalize 只在 loadStore 执行一次；这里同样不能重分配已有稳定 ID。
+      if (anchorsManualOf(p, which)) return
+      const mode = which === 'start' ? modeStart : modeEnd
+      const pathOffset = mode === 'parallel' ? ((pathIndex % 5) - 2) * 2 : 0
+      const ids = anchorIdsOf(p, which)
+      const oldLinks = linksOf(p, which)
+      const located = noteIds
+        .map((noteId) => ({ noteId, e: epById.get(noteId) }))
+        .filter((x): x is { noteId: string; e: Endpoint } => !!x.e)
+      if (mode === 'focus') {
+        const med = medianYs(located.map((x) => x.e.y))
+        if (med === null) {
+          p.ayStart = which === 'start' ? [] : p.ayStart
+          p.ayEnd = which === 'end' ? [] : p.ayEnd
+          if (which === 'start') p.anchorIdsStart = []; else p.anchorIdsEnd = []
+          if (which === 'start') p.startLinks = {}; else p.endLinks = {}
+          return
+        }
+        let id = ids[0]
+        if (!id) id = allocateAnchorId()
+        const nextLinks: Record<string, string> = {}
+        for (const { noteId } of located) nextLinks[noteId] = id
+        if (which === 'start') {
+          p.ayStart = [med]; p.anchorIdsStart = [id]; p.startLinks = nextLinks
+        } else {
+          p.ayEnd = [med]; p.anchorIdsEnd = [id]; p.endLinks = nextLinks
+        }
+        return
+      }
+      // parallel：优先复用该音上次连接的锚点，流式铺开/自动重建时不跳点。
+      const nextIds: string[] = []
+      const nextYs: number[] = []
+      const nextLinks: Record<string, string> = {}
+      const used = new Set<string>()
+      for (const { noteId, e } of located) {
+        let id = oldLinks[noteId]
+        if (!id || used.has(id) || !ids.includes(id)) id = allocateAnchorId()
+        used.add(id)
+        nextIds.push(id)
+        nextYs.push(e.y + pathOffset)
+        nextLinks[noteId] = id
+      }
+      if (which === 'start') {
+        p.ayStart = nextYs; p.anchorIdsStart = nextIds; p.startLinks = nextLinks
+      } else {
+        p.ayEnd = nextYs; p.anchorIdsEnd = nextIds; p.endLinks = nextLinks
+      }
+    }
+    rebuildSide('start', heads)
+    rebuildSide('end', tails)
+  })
 }
 
 // ── 校验（只算/标红，不拦截） ───────────────────────────────────
+interface MissingRef { pathId: string; noteId: string }
+interface BadAnchorRef { pathId: string; which: AnchorWhich; id: string }
 interface Validation {
   backward: Set<string> // "pathId|a|b"
   badNodes: Set<string> // 倒流边涉及的端点 id
-  orphans: Set<string> // 任何路径都没连的端点
-  badAnchors: Set<string> // pathId:start/end
+  orphans: Set<string> // 任何路径都没有 note-note 边的端点（完全孤立）
+  missingHeads: MissingRef[] // 有入边/出边的一半连接，但缺起点锚点连接的头
+  missingTails: MissingRef[]
+  /** noteId → 缺失类型；同一音符在不同路径重复出现时保留首个用于提示。 */
+  missingHeadIds: Set<string>
+  missingTailIds: Set<string>
+  missingHeadKeys: Set<string> // pathId|noteId
+  missingTailKeys: Set<string>
+  badAnchors: Set<string> // pathId|start/end（缺整个方向的锚点，硬错误）
+  emptyAnchors: BadAnchorRef[] // 存在但没有任何显式连接的锚点
+  emptyAnchorKeys: Set<string>
 }
 function validate(): Validation {
-  const v: Validation = { backward: new Set(), badNodes: new Set(), orphans: new Set(), badAnchors: new Set() }
+  const v: Validation = {
+    backward: new Set(), badNodes: new Set(), orphans: new Set(),
+    missingHeads: [], missingTails: [],
+    missingHeadIds: new Set(), missingTailIds: new Set(),
+    missingHeadKeys: new Set(), missingTailKeys: new Set(),
+    badAnchors: new Set(), emptyAnchors: [], emptyAnchorKeys: new Set(),
+  }
   const used = new Set<string>()
   for (const pth of store.paths) {
     for (const { pair } of pathEdges(pth)) {
@@ -840,13 +1249,56 @@ function validate(): Validation {
         v.badNodes.add(a); v.badNodes.add(b)
       }
     }
+    const { heads, tails } = pathHeadsTails(pth)
+    // 流式铺开期间未来音符还没入表，当前头/尾只是临时集合：不报漏音、不清映射。
+    if (revealDone) {
+      // 头/尾来自真实 note-note 边，因此天然排除了两头皆空的 orphan。
+      for (const noteId of heads) {
+        if (linkedAnchorId(pth, 'start', noteId)) continue
+        v.missingHeads.push({ pathId: pth.id, noteId })
+        v.missingHeadIds.add(noteId); v.missingHeadKeys.add(`${pth.id}|${noteId}`)
+      }
+      for (const noteId of tails) {
+        if (linkedAnchorId(pth, 'end', noteId)) continue
+        v.missingTails.push({ pathId: pth.id, noteId })
+        v.missingTailIds.add(noteId); v.missingTailKeys.add(`${pth.id}|${noteId}`)
+      }
+      // 已获得入/出边的音符不再是头/尾：丢弃旧映射，防止以后删边时复活。
+      const headSet = new Set(heads), tailSet = new Set(tails)
+      const sl = pth.startLinks ?? {}
+      for (const noteId of Object.keys(sl)) if (!headSet.has(noteId)) delete sl[noteId]
+      const el = pth.endLinks ?? {}
+      for (const noteId of Object.keys(el)) if (!tailSet.has(noteId)) delete el[noteId]
+    }
     if (!pth.ayStart.length) v.badAnchors.add(`${pth.id}|start`)
     if (!pth.ayEnd.length) v.badAnchors.add(`${pth.id}|end`)
+    for (const which of ['start', 'end'] as const) {
+      const ids = anchorIdsOf(pth, which)
+      const links = linksOf(pth, which)
+      const activeNotes = new Set(which === 'start' ? heads : tails)
+      const linked = new Set<string>()
+      // 只统计当前头/尾的有效连接；旧边已删掉后残留的 note 映射不能让空锚点免责。
+      for (const noteId of activeNotes) {
+        const id = links[noteId]
+        if (id && ids.includes(id)) linked.add(id)
+      }
+      for (const id of ids) {
+        if (linked.has(id)) continue
+        v.emptyAnchors.push({ pathId: pth.id, which, id })
+        v.emptyAnchorKeys.add(anchorKey(pth.id, which, id))
+      }
+    }
   }
   for (const e of endpoints) if (!used.has(e.id)) v.orphans.add(e.id)
   return v
 }
-let validation: Validation = { backward: new Set(), badNodes: new Set(), orphans: new Set(), badAnchors: new Set() }
+let validation: Validation = {
+  backward: new Set(), badNodes: new Set(), orphans: new Set(),
+  missingHeads: [], missingTails: [],
+  missingHeadIds: new Set(), missingTailIds: new Set(),
+  missingHeadKeys: new Set(), missingTailKeys: new Set(),
+  badAnchors: new Set(), emptyAnchors: [], emptyAnchorKeys: new Set(),
+}
 
 /** 最终判定：每条路径 有起/终锚点、非空、边严格单向（头/尾自动接竖线）；漏音不管 */
 function finalCheck(): string[] {
@@ -854,7 +1306,8 @@ function finalCheck(): string[] {
   const problems: string[] = []
   for (const pth of store.paths) {
     const tag = pathDisplayName(pth)
-    if (!pth.ayStart.length || !pth.ayEnd.length) { problems.push(t('l3.problem.noTerm', { tag })); continue }
+    // 整侧无锚点不再硬拦截：其头/尾已进入 missing 集合，下一步走“漏音仍继续”
+    // 确认。这里只拦截真正没有任何 note-note 边的空路径。
     const es = pathEdges(pth)
     if (!es.length) { problems.push(t('l3.problem.empty', { tag })); continue }
     for (const { pair } of es) {
@@ -865,10 +1318,247 @@ function finalCheck(): string[] {
   return [...new Set(problems)]
 }
 
+/** 已确认 unlit：只在谱面完整铺开后，把已经修好（不再属于漏音）的 id 移除。
+ *  未铺开时 validation 只覆盖已挂载端点，绝不能拿部分集合误清空旧记录。 */
+function pruneConfirmedUnlit(): void {
+  if (!revealDone) return
+  const stillMissing = new Set<string>([
+    ...validation.missingHeadIds,
+    ...validation.missingTailIds,
+  ])
+  const linkedNow = new Set<string>()
+  for (const p of store.paths) {
+    const { heads, tails } = pathHeadsTails(p)
+    for (const id of heads) if (linkedAnchorId(p, 'start', id)) linkedNow.add(id)
+    for (const id of tails) if (linkedAnchorId(p, 'end', id)) linkedNow.add(id)
+  }
+  let changed = false
+  for (const id of [...confirmedUnlit]) {
+    // 只有当前仍有真实头/尾身份，且该侧已显式接上锚点，才算“已修复”。
+    // 若用户把 note-note 边删光，id 会同时离开 missing 集合与 linkedNow，
+    // 此时它只是变成了 orphan，不能因此恢复第五页点亮。
+    if (!linkedNow.has(id)) continue
+    if (stillMissing.has(id)) continue
+    confirmedUnlit.delete(id)
+    changed = true
+  }
+  const next = [...confirmedUnlit]
+  if (changed || (store.unlit?.length ?? 0) !== next.length) store.unlit = next
+  else if (!store.unlit) store.unlit = next
+}
+
+// ── 错误列表 / hover 气泡 / 定位导航 ───────────────────────────
+type ErrorKind = 'backward' | 'badNode' | 'orphan' | 'missingHead' | 'missingTail' | 'badAnchor' | 'emptyAnchor'
+interface ErrorEntry {
+  kind: ErrorKind
+  pathId: string
+  noteId?: string
+  pair?: Pair
+  which?: AnchorWhich
+  anchorId?: string
+}
+function pathOfNote(noteId: string): PathData | null {
+  for (const p of store.paths) {
+    if (pathEdges(p).some(({ pair }) => pair[0] === noteId || pair[1] === noteId)) return p
+  }
+  const ep = epById.get(noteId)
+  return store.paths.find((p) => p.trackKey === ep?.trackKey) ?? selectedPath() ?? store.paths[0] ?? null
+}
+function errorEntries(): ErrorEntry[] {
+  const out: ErrorEntry[] = []
+  if (!revealDone) return out
+  // 稳定顺序：倒流边 → 倒流端点 → 孤立音 → 缺起点 → 缺终点 → 整侧缺锚点 → 无连接锚点。
+  for (const p of store.paths) {
+    for (const { pair } of pathEdges(p)) {
+      if (validation.backward.has(`${p.id}|${pair[0]}|${pair[1]}`)) {
+        out.push({ kind: 'backward', pathId: p.id, pair })
+      }
+    }
+  }
+  for (const e of endpoints) {
+    if (!validation.badNodes.has(e.id)) continue
+    const p = pathOfNote(e.id)
+    if (p) out.push({ kind: 'badNode', pathId: p.id, noteId: e.id })
+  }
+  for (const e of endpoints) {
+    if (!validation.orphans.has(e.id)) continue
+    const p = pathOfNote(e.id)
+    if (p) out.push({ kind: 'orphan', pathId: p.id, noteId: e.id })
+  }
+  for (const ref of validation.missingHeads) out.push({ kind: 'missingHead', ...ref })
+  for (const ref of validation.missingTails) out.push({ kind: 'missingTail', ...ref })
+  for (const p of store.paths) {
+    if (!p.ayStart.length) out.push({ kind: 'badAnchor', pathId: p.id, which: 'start' })
+    if (!p.ayEnd.length) out.push({ kind: 'badAnchor', pathId: p.id, which: 'end' })
+  }
+  for (const a of validation.emptyAnchors) {
+    out.push({ kind: 'emptyAnchor', pathId: a.pathId, which: a.which, anchorId: a.id })
+  }
+  return out
+}
+function errorEntryText(entry: ErrorEntry): string {
+  const p = store.paths.find((x) => x.id === entry.pathId)
+  const tag = p ? pathDisplayName(p) : ''
+  const side = entry.which === 'end' ? t('l3.term.end') : t('l3.term.start')
+  switch (entry.kind) {
+    case 'backward':
+    case 'badNode': return t('l3.err.backward')
+    case 'orphan': return t('l3.err.orphan')
+    case 'missingHead': return t('l3.err.missingHead', { tag })
+    case 'missingTail': return t('l3.err.missingTail', { tag })
+    case 'badAnchor': return t('l3.err.badAnchor', { tag, side })
+    case 'emptyAnchor': return t('l3.err.emptyAnchor', { tag, side })
+  }
+}
+let errorTip: HTMLDivElement | null = null
+function ensureErrorTip(): HTMLDivElement {
+  if (errorTip?.isConnected) return errorTip
+  errorTip = document.createElement('div')
+  errorTip.className = 'lk-error-tip'
+  errorTip.setAttribute('role', 'tooltip')
+  document.body.appendChild(errorTip)
+  return errorTip
+}
+function hideErrorTip(): void {
+  if (errorTip) errorTip.style.display = 'none'
+}
+function placeErrorTip(clientX: number, clientY: number): void {
+  const tip = ensureErrorTip()
+  tip.style.display = 'block'
+  const r = tip.getBoundingClientRect()
+  const left = clamp(clientX + 14, 8, Math.max(8, window.innerWidth - r.width - 8))
+  const top = clamp(clientY + 16, 8, Math.max(8, window.innerHeight - r.height - 8))
+  tip.style.left = `${left}px`
+  tip.style.top = `${top}px`
+}
+function showErrorTip(text: string, clientX: number, clientY: number): void {
+  const tip = ensureErrorTip()
+  tip.textContent = text
+  placeErrorTip(clientX, clientY)
+}
+function errorTargetEl(entry: ErrorEntry): SVGElement | null {
+  const esc = CSS.escape
+  if (entry.kind === 'backward' && entry.pair) {
+    return svg?.querySelector<SVGPathElement>(
+      `.lk-edge[data-path-id="${esc(entry.pathId)}"][data-from="${esc(entry.pair[0])}"][data-to="${esc(entry.pair[1])}"] .lk-edge-line`,
+    ) ?? null
+  }
+  if (entry.noteId) {
+    return svg?.querySelector<SVGCircleElement>(
+      `g.lk-node-g[data-ep="${esc(entry.noteId)}"] .lk-node`,
+    ) ?? null
+  }
+  if (entry.kind === 'emptyAnchor' && entry.anchorId) {
+    return svg?.querySelector<SVGCircleElement>(
+      `.lk-anchor[data-path-id="${esc(entry.pathId)}"][data-anchor-id="${esc(entry.anchorId)}"]`,
+    ) ?? null
+  }
+  if (entry.which) {
+    return svg?.querySelector<SVGLineElement>(`.lk-term-line[data-which="${entry.which}"]`) ?? null
+  }
+  return null
+}
+function flashErrorEl(el: SVGElement): void {
+  el.classList.remove('lk-error-flash')
+  // 强制重新触发动画；只读取一次布局。
+  void el.getBoundingClientRect()
+  el.classList.add('lk-error-flash')
+  window.setTimeout(() => el.classList.remove('lk-error-flash'), 2200)
+}
+function centerOnSvgEl(el: SVGElement): void {
+  const r = el.getBoundingClientRect()
+  const sr = scoreEl.getBoundingClientRect()
+  const targetL = scoreEl.scrollLeft + (r.left - sr.left) - sr.width / 2 + r.width / 2
+  const targetT = scoreEl.scrollTop + (r.top - sr.top) - sr.height / 2 + r.height / 2
+  scoreEl.scrollLeft = Math.max(0, targetL)
+  scoreEl.scrollTop = Math.max(0, targetT)
+}
+let errorCursor = -1
+function navigateError(dir: -1 | 1): void {
+  // 错误集合覆盖完整谱面；流式铺开未完成时先同步补完剩余小节，避免漏导航。
+  if (measureQueue.length) revealMeasures(measureQueue.length) // 完成回调会 renderAll
+  const entries = errorEntries()
+  if (!entries.length) {
+    hintEl.textContent = t('l3.noErrors')
+    hintEl.style.color = 'var(--sh-ok, var(--lk-ok))'
+    window.setTimeout(() => { hintEl.style.color = '' }, 1800)
+    hideErrorTip()
+    return
+  }
+  if (errorCursor < 0) errorCursor = dir > 0 ? -1 : 0
+  errorCursor = (errorCursor + dir + entries.length) % entries.length
+  const entry = entries[errorCursor]!
+  store.selected = entry.pathId
+  selectedAnchor = entry.kind === 'emptyAnchor' && entry.which && entry.anchorId
+    ? { pathId: entry.pathId, which: entry.which, id: entry.anchorId }
+    : null
+  selectedEdge = entry.kind === 'backward' && entry.pair
+    ? { pathId: entry.pathId, pair: entry.pair }
+    : null
+  pendingFrom = null
+  renderAll()
+  const el = errorTargetEl(entry)
+  if (el) {
+    centerOnSvgEl(el)
+    flashErrorEl(el)
+    const r = el.getBoundingClientRect()
+    showErrorTip(errorEntryText(entry), r.left + r.width / 2, r.top + r.height / 2)
+  }
+}
+function hoverErrorText(target: Element): string | null {
+  if (!revealDone) return null
+  const anchor = target.closest?.('.lk-anchor, .lk-anchor-hit') as SVGCircleElement | null
+  if (anchor?.dataset.anchorId) {
+    const key = anchorKey(anchor.dataset.pathId!, anchor.dataset.which as AnchorWhich, anchor.dataset.anchorId)
+    return validation.emptyAnchorKeys.has(key) ? t('l3.err.emptyAnchorSimple') : null
+  }
+  const termHit = target.closest?.('.lk-term-hit') as SVGLineElement | null
+  if (termHit?.dataset.which) {
+    const which = termHit.dataset.which as AnchorWhich
+    const p = selectedPath()
+    if (p && validation.badAnchors.has(`${p.id}|${which}`)) {
+      return t('l3.err.badAnchor', { tag: pathDisplayName(p), side: which === 'end' ? t('l3.term.end') : t('l3.term.start') })
+    }
+  }
+  const edge = target.closest?.('.lk-edge-hit') as SVGPathElement | null
+  if (edge?.dataset.pathId && edge.dataset.from && edge.dataset.to) {
+    const key = `${edge.dataset.pathId}|${edge.dataset.from}|${edge.dataset.to}`
+    return validation.backward.has(key) ? t('l3.err.backward') : null
+  }
+  const node = target.closest?.('[data-ep]') as SVGGElement | null
+  const id = node?.dataset.ep
+  if (!id) return null
+  const parts: string[] = []
+  if (validation.badNodes.has(id)) parts.push(t('l3.err.backward'))
+  if (validation.orphans.has(id)) parts.push(t('l3.err.orphan'))
+  if (validation.missingHeadIds.has(id)) parts.push(t('l3.err.missingHeadSimple'))
+  if (validation.missingTailIds.has(id)) parts.push(t('l3.err.missingTailSimple'))
+  return parts.length ? parts.join(' · ') : null
+}
+function onErrorHover(e: PointerEvent): void {
+  if (epDrag || anchorDrag || edgeMidDrag || termDrag) { hideErrorTip(); return }
+  const target = e.target instanceof Element ? e.target : null
+  if (!target) { hideErrorTip(); return }
+  const text = hoverErrorText(target)
+  if (!text) { hideErrorTip(); return }
+  showErrorTip(text, e.clientX, e.clientY)
+}
+
 // ── 覆盖层渲染 ────────────────────────────────────────────────
 let pendingFrom: string | null = null
 let selectedEdge: { pathId: string; pair: Pair } | null = null
+let selectedAnchor: { pathId: string; which: AnchorWhich; id: string } | null = null
+/** 锚点 pointerdown 会重建层，后续 click 的目标可能变成 svg；短暂吞掉这一次。 */
+let suppressAnchorClickUntil = 0
 let mouseUser: { x: number; y: number } | null = null
+interface AnchorSnap {
+  pathId: string
+  which: AnchorWhich
+  x: number
+  y: number
+  /** 命中已有锚点时复用；否则松手新建。 */
+  id: string | null
+}
 // 端点拖动：重连选中边 / 新建连线。pointerdown 记录起点，移动超过阈值进入拖动，
 // 释放时若有吸附目标则执行重连/新建（重连到对端则删除该边），否则当作单击。
 interface EpDrag {
@@ -883,6 +1573,7 @@ interface EpDrag {
   edgePathId?: string
   edgePair?: Pair
   snapId: string | null
+  anchorSnap: AnchorSnap | null
   /** 只有端点已被选中（pendingFrom 或选中边端点）才允许拖动，否则本按压只是单击选中 */
   allowDrag: boolean
 }
@@ -905,6 +1596,7 @@ interface EdgeMidDrag {
   startY: number
   moved: boolean
   snapId: string | null
+  anchorSnap: AnchorSnap | null
 }
 let edgeMidDrag: EdgeMidDrag | null = null
 // 当前持有拖拽的那根手指/光标：多指同屏时，第二根手指的 move/up/cancel 会
@@ -912,12 +1604,84 @@ let edgeMidDrag: EdgeMidDrag | null = null
 let dragPointerId: number | null = null
 const tempLine = document.createElementNS(SVG_NS, 'path')
 tempLine.setAttribute('class', 'lk-temp')
-tempLine.style.stroke = '#3c4048'
+tempLine.style.stroke = 'var(--lk-ink)'
 tempLine.setAttribute('visibility', 'hidden')
 
-/** 有选中态（端点/边）时隐藏运动圆球，取消选中或播放时重新渲染 */
+/** 有选中态（端点/边/锚点）时隐藏运动圆球，取消选中或播放时重新渲染 */
 function selectionActive(): boolean {
-  return pendingFrom !== null || selectedEdge !== null || longPressActive
+  return pendingFrom !== null || selectedEdge !== null || selectedAnchor !== null || longPressActive
+}
+
+/** 屏幕像素 → 当前 SVG 用户单位。所有动态宽度/半径/命中带都走这里，
+ *  与 clientToUser 使用同一个显示缩放口径（非 viewBox 的几何缩放）。 */
+function screenUnits(px: number): number {
+  return px / Math.max(0.05, svgScale)
+}
+function currentStrokeWidth(multiplier = 1): number {
+  return (store?.strokeWidth ?? DEFAULT_STROKE_WIDTH) * multiplier
+}
+function applyAppearance(el: SVGElement, kind: 'edge' | 'node' | 'anchor' | 'temp', multiplier = 1): void {
+  if (kind === 'edge') {
+    el.style.strokeWidth = String(screenUnits(currentStrokeWidth(multiplier)))
+    el.style.opacity = String(store?.edgeOpacity ?? DEFAULT_EDGE_OPACITY)
+  } else if (kind === 'node') {
+    // 端点直径 = 当前线宽 × 2：r=线宽；选中/错误态只加粗描边，不改变直径。
+    if (el.tagName.toLowerCase() === 'circle') el.setAttribute('r', String(screenUnits(currentStrokeWidth())))
+    const emph = el.classList.contains('is-endpoint-sel') || el.classList.contains('is-pending') ||
+      el.classList.contains('is-snap') || el.classList.contains('is-bad-flash')
+    el.style.strokeWidth = String(screenUnits(1.4 * (emph ? 1.25 : 1) * multiplier))
+    el.style.opacity = String(store?.nodeOpacity ?? DEFAULT_NODE_OPACITY)
+  } else if (kind === 'anchor') {
+    // 锚点圆与端点同一尺寸规则、同一不透明度；选中仅加粗描边。
+    if (el.tagName.toLowerCase() === 'circle') el.setAttribute('r', String(screenUnits(currentStrokeWidth())))
+    el.style.strokeWidth = String(screenUnits(el.classList.contains('is-selected') ? 2.2 : 1.5))
+    el.style.opacity = String(store?.nodeOpacity ?? DEFAULT_NODE_OPACITY)
+  } else {
+    el.style.strokeWidth = String(screenUnits(currentStrokeWidth(multiplier)))
+    el.style.opacity = String(store?.edgeOpacity ?? DEFAULT_EDGE_OPACITY)
+  }
+}
+/** 缩放后统一重设所有动态 SVG 几何；内联样式优先于 index.html 里的固定 px。 */
+function applySvgScreenMetrics(): void {
+  if (!svg) return
+  const sw = screenUnits(currentStrokeWidth())
+  svg.querySelectorAll<SVGPathElement>('.lk-edge-line').forEach((el) => {
+    el.style.strokeWidth = String(el.classList.contains('is-emphasis') ? sw * 1.25 : sw)
+    el.style.opacity = String(store.edgeOpacity ?? DEFAULT_EDGE_OPACITY)
+  })
+  const hitPx = matchMedia('(pointer: coarse)').matches ? 28 : 16
+  const hitW = screenUnits(hitPx)
+  svg.querySelectorAll<SVGPathElement>('.lk-edge-hit').forEach((el) => {
+    el.style.strokeWidth = String(hitW)
+  })
+  svg.querySelectorAll<SVGCircleElement>('.lk-node').forEach((el) => { applyAppearance(el, 'node') })
+  svg.querySelectorAll<SVGCircleElement>('.lk-node-hit').forEach((el) => {
+    el.setAttribute('r', String(screenUnits(hitPx / 2 + 3)))
+  })
+  svg.querySelectorAll<SVGCircleElement>('.lk-anchor').forEach((el) => {
+    el.setAttribute('r', String(screenUnits(currentStrokeWidth())))
+    el.style.strokeWidth = String(screenUnits(el.classList.contains('is-selected') ? 2.2 : 1.5))
+    el.style.opacity = String(store.nodeOpacity ?? DEFAULT_NODE_OPACITY)
+  })
+  svg.querySelectorAll<SVGCircleElement>('.lk-anchor-hit').forEach((el) => {
+    el.setAttribute('r', String(screenUnits(matchMedia('(pointer: coarse)').matches ? 18 : 14)))
+  })
+  svg.querySelectorAll<SVGLineElement>('.lk-term-line').forEach((el) => {
+    el.style.strokeWidth = String(screenUnits(1.5))
+    el.style.opacity = '0.7'
+  })
+  svg.querySelectorAll<SVGLineElement>('.lk-term-hit').forEach((el) => {
+    el.style.strokeWidth = String(screenUnits(matchMedia('(pointer: coarse)').matches ? 44 : 24))
+  })
+  svg.querySelectorAll<SVGCircleElement>('.lk-ball').forEach((el) => {
+    el.setAttribute('r', String(screenUnits(5)))
+    el.style.strokeWidth = String(screenUnits(1.5))
+  })
+  tempLine.style.strokeWidth = String(screenUnits(currentStrokeWidth()))
+  tempLine.style.opacity = String(store.edgeOpacity ?? DEFAULT_EDGE_OPACITY)
+}
+function applyViewStyle(): void {
+  applySvgScreenMetrics()
 }
 
 function renderAll(save = true): void {
@@ -925,8 +1689,10 @@ function renderAll(save = true): void {
   // 边表缓存在一次整层重绘的范围内有效：渲染中途 store 不会再变，
   // 之后到下一次 renderAll 之间（播放每帧）都直接命中缓存
   invalidateEdgeCache()
+  inferLegacyLinks()
   renderRev++ // validation 只在这里重算，端点 class 缓存的签名要能感知到
   validation = validate()
+  pruneConfirmedUnlit()
   renderTerms()
   renderEdges()
   renderNodes()
@@ -938,12 +1704,15 @@ function renderAll(save = true): void {
     renderBalls(localTau)
   }
   if (save) persist()
+  // 工具面板只在打开时存在；用于刷新“漏音数量 / 策略选择”，不观察整棵 body 子树。
+  window.dispatchEvent(new Event('l3:render'))
 }
 
 function renderTerms(): void {
   termLayer!.innerHTML = ''
   if (!svg) return
   const vbH = Number(svg.dataset.vbH) || 1000
+  const coarse = matchMedia('(pointer: coarse)').matches
   for (const [x, which, labelKey] of [
     [startX, 'start', t('l3.term.start')],
     [endX, 'end', t('l3.term.end')],
@@ -954,11 +1723,16 @@ function renderTerms(): void {
     hit.setAttribute('x1', String(x)); hit.setAttribute('x2', String(x))
     hit.setAttribute('y1', '0'); hit.setAttribute('y2', String(vbH))
     hit.dataset.which = which
+    hit.style.strokeWidth = String(screenUnits(coarse ? 44 : 24))
+    hit.dataset.errorTarget = `term|${which}`
     termLayer!.appendChild(hit)
     const line = document.createElementNS(SVG_NS, 'line')
     line.setAttribute('class', 'lk-term-line')
     line.setAttribute('x1', String(x)); line.setAttribute('x2', String(x))
     line.setAttribute('y1', '0'); line.setAttribute('y2', String(vbH))
+    line.dataset.which = which
+    line.style.strokeWidth = String(screenUnits(1.5))
+    line.style.opacity = '0.7'
     termLayer!.appendChild(line)
     const lbl = document.createElementNS(SVG_NS, 'text')
     lbl.setAttribute('class', 'lk-term-label')
@@ -968,25 +1742,66 @@ function renderTerms(): void {
     termLayer!.appendChild(lbl)
   }
   for (const p of store.paths) {
-    const mk = (ays: number[], which: 'start' | 'end'): void => {
+    const mk = (which: AnchorWhich): void => {
       const bad = revealDone && validation.badAnchors.has(`${p.id}|${which}`)
+      const ids = anchorIdsOf(p, which)
+      const ays = anchorYsOf(p, which)
       ays.forEach((ay, idx) => {
+        const id = ids[idx]
+        if (!id) return
+        const empty = revealDone && validation.emptyAnchorKeys.has(anchorKey(p.id, which, id))
+        const selected = selectedAnchor?.pathId === p.id && selectedAnchor.which === which && selectedAnchor.id === id
         const c = document.createElementNS(SVG_NS, 'circle')
-        c.setAttribute('class', `lk-anchor${bad ? ' is-bad' : ''}${p.anchorsManual ? ' is-manual' : ''}`)
+        c.setAttribute('class', `lk-anchor${bad || empty ? ' is-bad' : ''}${p.anchorsManual ? ' is-manual' : ''}${selected ? ' is-selected' : ''}`)
         c.setAttribute('cx', String(which === 'start' ? startX : endX))
         c.setAttribute('cy', String(ay))
-        c.setAttribute('r', '11')
         c.dataset.pathId = p.id
         c.dataset.which = which
+        c.dataset.anchorId = id
         c.dataset.index = String(idx)
-        if (bad) { c.style.stroke = '#e5232b'; c.style.fill = '#ffe3e4' }
-        else if (p.anchorsManual) { c.style.stroke = p.color; c.style.strokeWidth = '4' }
+        c.dataset.errorTarget = `anchor|${p.id}|${which}|${id}`
+        applyAppearance(c, 'anchor')
+        if (bad || empty) { c.style.stroke = 'var(--lk-bad)'; c.style.fill = 'var(--lk-bad-soft)' }
+        else if (selected) { c.style.stroke = 'var(--lk-ok)'; c.style.fill = 'var(--lk-ok-soft, #dff7e9)' }
+        else if (p.anchorsManual) c.style.stroke = p.color
         termLayer!.appendChild(c)
+        // 足够大的透明命中圈，视觉圆仍只有约 8px。
+        const hit = document.createElementNS(SVG_NS, 'circle')
+        hit.setAttribute('class', 'lk-anchor-hit')
+        hit.setAttribute('cx', c.getAttribute('cx')!)
+        hit.setAttribute('cy', c.getAttribute('cy')!)
+        hit.setAttribute('r', String(screenUnits(coarse ? 18 : 14)))
+        hit.dataset.pathId = p.id
+        hit.dataset.which = which
+        hit.dataset.anchorId = id
+        hit.dataset.index = String(idx)
+        termLayer!.appendChild(hit)
+        // 命中圈必须在视觉圆之下：移到刚追加的视觉圆前面。
+        termLayer!.insertBefore(hit, c)
       })
     }
-    mk(p.ayStart, 'start')
-    mk(p.ayEnd, 'end')
+    mk('start')
+    mk('end')
   }
+  paintAnchorPreview()
+}
+
+const anchorPreview = document.createElementNS(SVG_NS, 'circle')
+anchorPreview.setAttribute('class', 'lk-anchor lk-anchor-preview is-selected')
+anchorPreview.style.stroke = 'var(--lk-ok)'
+anchorPreview.style.pointerEvents = 'none'
+function paintAnchorPreview(): void {
+  if (!termLayer) return
+  const snap = (epDrag?.moved && epDrag.allowDrag ? epDrag.anchorSnap : null)
+    ?? (edgeMidDrag?.moved ? edgeMidDrag.anchorSnap : null)
+  if (!snap) {
+    anchorPreview.remove()
+    return
+  }
+  if (anchorPreview.parentNode !== termLayer) termLayer.appendChild(anchorPreview)
+  anchorPreview.setAttribute('cx', String(snap.x))
+  anchorPreview.setAttribute('cy', String(snap.y))
+  applyAppearance(anchorPreview, 'anchor', 1.15)
 }
 
 function renderEdges(): void {
@@ -1001,6 +1816,9 @@ function renderEdges(): void {
     if (!a || !b) continue
     const g = document.createElementNS(SVG_NS, 'g')
     g.setAttribute('class', 'lk-edge')
+    g.dataset.pathId = p.id
+    g.dataset.from = pair[0]
+    g.dataset.to = pair[1]
     const isSel = selectedEdge && selectedEdge.pathId === p.id && pairEq(selectedEdge.pair[0], selectedEdge.pair[1], pair[0], pair[1])
     if (isSel) g.classList.add('is-selected')
     if (adjIds && adjIds.has(`${p.id}|${pair[0]}|${pair[1]}`)) g.classList.add('is-selected') // 复用虚线样式
@@ -1013,41 +1831,50 @@ function renderEdges(): void {
     hit.setAttribute('d', d)
     // Verovio 的 #id path{stroke:currentColor} 会把透明点击带也染成灰带，内联强制透明
     hit.style.stroke = 'transparent'
+    hit.style.strokeWidth = String(screenUnits(matchMedia('(pointer: coarse)').matches ? 28 : 16))
     hit.dataset.pathId = p.id
     hit.dataset.from = pair[0]
     hit.dataset.to = pair[1]
+    hit.dataset.errorTarget = `edge|${p.id}|${pair[0]}|${pair[1]}`
     const line = document.createElementNS(SVG_NS, 'path')
-    line.setAttribute('class', 'lk-edge-line')
+    line.setAttribute('class', `lk-edge-line${isSel || (isSel && validation.backward.has(badKey)) ? ' is-emphasis' : ''}`)
     line.setAttribute('d', d)
     line.style.stroke = p.color
+    applyAppearance(line, 'edge', isSel ? 1.25 : 1)
     g.append(hit, line)
     edgeLayer!.appendChild(g)
   }
-  // 头尾接线：每个头(无入边)→起点线上最近锚点，每个尾(无出边)→终点线上最近锚点；路径色细线
+  // 头尾接线：只画显式连接。缺连接的头/尾进入漏音模型，不再按最近锚点偷偷补线。
   for (const pth of store.paths) {
     const { heads, tails } = pathHeadsTails(pth)
-    const lead = (ids: string[], ays: number[], xLine: number): void => {
-      if (!ays.length) return
-      for (const id of ids) {
-        const e = epById.get(id)
-        if (!e) continue
-        const ay = nearestAnchor(ays, e.y)
+    const lead = (noteIds: string[], which: AnchorWhich, xLine: number): void => {
+      for (const noteId of noteIds) {
+        const e = epById.get(noteId)
+        const anchorId = linkedAnchorId(pth, which, noteId)
+        const ay = anchorId ? anchorYById(pth, which, anchorId) : null
+        if (!e || ay === null || !anchorId) continue
         const path = document.createElementNS(SVG_NS, 'path')
-        path.setAttribute('class', 'lk-edge-line')
+        path.setAttribute('class', 'lk-edge-line lk-term-link')
         path.style.stroke = pth.color
+        path.dataset.pathId = pth.id
+        path.dataset.noteId = noteId
+        path.dataset.which = which
+        path.dataset.anchorId = anchorId
+        path.dataset.errorTarget = `note|${pth.id}|${noteId}`
         path.setAttribute('d', `M ${xLine} ${ay} L ${e.x} ${e.y}`)
+        applyAppearance(path, 'edge')
         edgeLayer!.appendChild(path)
       }
     }
-    lead(heads, pth.ayStart, startX)
-    lead(tails, pth.ayEnd, endX)
+    lead(heads, 'start', startX)
+    lead(tails, 'end', endX)
   }
   // epDrag / edgeMidDrag 期间临时线由 pointermove 直接控制，这里不动它
   if (!epDrag && !edgeMidDrag) {
     if (pendingFrom && mouseUser) {
       const a = epById.get(pendingFrom)!
       tempLine.setAttribute('d', `M ${a.x} ${a.y} L ${mouseUser.x} ${mouseUser.y}`)
-      tempLine.style.stroke = selectedPath()?.color ?? '#3c4048'
+      tempLine.style.stroke = selectedPath()?.color ?? 'var(--lk-ink)'
       tempLine.setAttribute('visibility', 'visible')
     } else {
       tempLine.setAttribute('visibility', 'hidden')
@@ -1065,11 +1892,12 @@ interface NodeItem { ep: Endpoint; c: SVGCircleElement; cls: string }
 let nodeItems: NodeItem[] = []
 
 /** 端点当前状态对应的 class 串（优先级与原来一致） */
-function nodeClassFor(e: Endpoint, selIds: Set<string>, bad: boolean, visited: boolean): string {
+function nodeClassFor(e: Endpoint, selIds: Set<string>, bad: boolean, missing: boolean, visited: boolean): string {
   const sel = selIds.has(e.id) || pendingFrom === e.id
   let cls = 'lk-node'
   if (bad && sel) cls += ' is-bad-flash' // 选中报错端点：红绿闪烁
   else if (bad) cls += ' is-bad'
+  else if (missing) cls += ' is-missing'
   else if (epDrag?.snapId === e.id) cls += ' is-snap'
   else if (visited) cls += ' is-visited'
   else if (selIds.has(e.id)) cls += ' is-endpoint-sel'
@@ -1103,7 +1931,7 @@ function renderNodes(): void {
   if (selectedEdge) { selEpIds.add(selectedEdge.pair[0]); selEpIds.add(selectedEdge.pair[1]) }
   const dur = totalDur()
   const vis = localTau <= dur + 1e-6 ? countVisited(localTau) : 0
-  const sig = `${pendingFrom ?? ''}|${selectedEdge?.pathId ?? ''}|${selectedEdge?.pair[0] ?? ''}|${selectedEdge?.pair[1] ?? ''}|${epDrag?.snapId ?? ''}|${revealDone}|${renderRev}`
+  const sig = `${pendingFrom ?? ''}|${selectedEdge?.pathId ?? ''}|${selectedEdge?.pair[0] ?? ''}|${selectedEdge?.pair[1] ?? ''}|${epDrag?.snapId ?? ''}|${revealDone}|${renderRev}|${store.nodeOpacity}|${store.strokeWidth}|${svgScale}`
   const structural = nodeItems.length !== endpoints.length || nodeItems.some((it, i) => it.ep !== endpoints[i])
   // 播放中的绝大多数帧：绿了多少个没变、选中/吸附/校验也都没动 → 整轮直接跳过
   if (!structural && sig === lastNodeSig && vis === lastVisited) return
@@ -1116,10 +1944,11 @@ function renderNodes(): void {
       g.dataset.ep = e.id
       const hit = document.createElementNS(SVG_NS, 'circle')
       hit.setAttribute('class', 'lk-node-hit')
-      hit.setAttribute('cx', String(e.x)); hit.setAttribute('cy', String(e.y)); hit.setAttribute('r', '13')
+      hit.setAttribute('cx', String(e.x)); hit.setAttribute('cy', String(e.y))
+      hit.setAttribute('r', String(screenUnits(matchMedia('(pointer: coarse)').matches ? 17 : 11)))
       const c = document.createElementNS(SVG_NS, 'circle')
-      c.setAttribute('r', '6.5')
       c.setAttribute('cx', String(e.x)); c.setAttribute('cy', String(e.y))
+      applyAppearance(c, 'node')
       g.append(hit, c)
       nodeLayer!.appendChild(g)
       nodeItems.push({ ep: e, c, cls: '' })
@@ -1129,14 +1958,251 @@ function renderNodes(): void {
     const it = nodeItems[i]!
     // 流式铺开未完成时不标红（未来小节的端点尚未出现，避免一路红闪）
     const bad = revealDone && (validation.badNodes.has(it.ep.id) || validation.orphans.has(it.ep.id))
-    const cls = nodeClassFor(it.ep, selEpIds, bad, i < vis)
+    const missing = revealDone && (validation.missingHeadIds.has(it.ep.id) || validation.missingTailIds.has(it.ep.id))
+    const cls = nodeClassFor(it.ep, selEpIds, bad, missing, i < vis)
     if (cls !== it.cls) {
       it.c.setAttribute('class', cls)
       it.cls = cls
     }
+    // 外观滑块/缩放后即使 class 没变，也要更新内联几何与透明度。
+    applyAppearance(it.c, 'node')
   }
   lastNodeSig = sig
   lastVisited = vis
+}
+
+// ── AI 连线数据：导出完整上下文 / 接收整份 Markdown 或 JSON ──────────
+function downloadTextFile(name: string, text: string, type = 'text/markdown;charset=utf-8'): void {
+  const blob = new Blob([text], { type })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  a.style.display = 'none'
+  document.body.append(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 5000)
+}
+
+function exportLinkAiMarkdown(): void {
+  const xml = sessionStorage.getItem('lumiscore.xml') ?? ''
+  const data: LinkAiData = {
+    format: LINK_AI_FORMAT,
+    version: LINK_AI_VERSION,
+    score: {
+      name: sessionStorage.getItem('lumiscore.name') ?? 'score',
+      fingerprint: scoreFingerprint(xml),
+      noteCount: heads.filter((h) => !!h.noteId).length,
+    },
+    rules: {
+      edge: '[fromNoteId,toNoteId]，方向必须沿时间向前；不得自环或引用不存在的 ID',
+      paths: 'auto 为算法边，manual 为用户/AI 明确指定的边；导入时二者都作为显式结果保存',
+      scope: 'AI 只需修改 paths；不要改 score/heads。未列出的路径在 replace 模式下会被删除',
+      anchors: '通常不用提供；省略时保留现有首尾锚点并按新边重算自动侧',
+    },
+    heads: heads.map((h, index) => {
+      const e = h.noteId ? epById.get(h.noteId) : undefined
+      return {
+        id: h.noteId,
+        index,
+        part: h.part,
+        measure: h.measure,
+        staff: h.staff,
+        voice: h.voice,
+        onset: h.onset,
+        duration: h.dur,
+        midi: h.midi,
+        trackKey: trackKeyOf(h),
+        time: e?.time ?? headTime.get(h.noteId) ?? null,
+        x: e?.x ?? null,
+        y: e?.y ?? null,
+        endpoint: !!h.noteId && !h.rest && !h.tieCont && !h.grace && h.midi !== null,
+      }
+    }),
+    paths: store.paths.map((p) => ({
+      id: p.id,
+      ...(p.name ? { name: p.name } : {}),
+      trackKey: p.trackKey,
+      color: p.color,
+      auto: p.auto.map((pair) => [...pair] as [string, string]),
+      manual: p.manual.map((pair) => [...pair] as [string, string]),
+      anchors: {
+        start: (p.ayStart ?? []).map((y, i) => ({ id: p.anchorIdsStart?.[i] ?? `s${i}`, y })),
+        end: (p.ayEnd ?? []).map((y, i) => ({ id: p.anchorIdsEnd?.[i] ?? `e${i}`, y })),
+      },
+    })),
+  }
+  downloadTextFile(`${(sessionStorage.getItem('lumiscore.name') || 'score').replace(/[\\/:*?"<>|]+/g, '_')}-links-ai.md`, linkAiMarkdown(data, xml))
+  hintEl.textContent = t('l3.ai.exported', { n: data.heads.length })
+}
+
+function aiPathToStore(p: LinkAiPath, previous: PathData | undefined, index: number): PathData {
+  const baseId = /^p\d+$/.test(p.id) ? p.id : `ai-${p.id.replace(/[^\w-]/g, '_')}`
+  let id = baseId
+  let suffix = index
+  while (store.paths.some((x) => x.id === id && x !== previous)) {
+    id = `${baseId}-${++suffix}`
+  }
+  const color = p.color ?? previous?.color ?? themePathPalette(store.paths.length + 1)[store.paths.length]!
+  const next: PathData = {
+    id,
+    color,
+    trackKey: p.trackKey || previous?.trackKey || `manual:${id}`,
+    auto: p.auto,
+    manual: p.manual,
+    ayStart: previous ? [...previous.ayStart] : [],
+    ayEnd: previous ? [...previous.ayEnd] : [],
+    anchorIdsStart: previous ? [...(previous.anchorIdsStart ?? [])] : [],
+    anchorIdsEnd: previous ? [...(previous.anchorIdsEnd ?? [])] : [],
+    startLinks: previous ? { ...previous.startLinks } : {},
+    endLinks: previous ? { ...previous.endLinks } : {},
+    missingDismissed: previous ? [...(previous.missingDismissed ?? [])] : [],
+    anchorMode: previous?.anchorMode ?? 'focus',
+    anchorModeStart: previous?.anchorModeStart ?? 'focus',
+    anchorModeEnd: previous?.anchorModeEnd ?? 'focus',
+    anchorsManual: previous?.anchorsManual ?? false,
+    anchorsManualStart: previous?.anchorsManualStart ?? false,
+    anchorsManualEnd: previous?.anchorsManualEnd ?? false,
+    linksMigrated: true,
+  }
+  if (p.name !== undefined) next.name = p.name
+  if (p.anchors?.start) {
+    next.ayStart = p.anchors.start.map((a) => a.y)
+    next.anchorIdsStart = p.anchors.start.map((a) => a.id)
+    next.startLinks = {}
+    next.anchorsManualStart = true
+    next.anchorsManual = true
+  }
+  if (p.anchors?.end) {
+    next.ayEnd = p.anchors.end.map((a) => a.y)
+    next.anchorIdsEnd = p.anchors.end.map((a) => a.id)
+    next.endLinks = {}
+    next.anchorsManualEnd = true
+    next.anchorsManual = true
+  }
+  normalizePathAnchors(next)
+  return next
+}
+
+async function receiveLinkAiText(text: string): Promise<void> {
+  let parsed: ReturnType<typeof parseLinkAiText>
+  try {
+    parsed = parseLinkAiText(text)
+  } catch (err) {
+    await confirmDialog({
+      title: t('l3.ai.invalidTitle'),
+      message: t('l3.ai.parseError', { err: (err as Error).message.slice(0, 240) }),
+      confirmText: t('common.close'),
+      cancelText: t('l3.ai.retry'),
+    })
+    return
+  }
+  const xml = sessionStorage.getItem('lumiscore.xml') ?? ''
+  const connectableHeads = heads.filter((h) => !!h.noteId && !h.rest && !h.tieCont && !h.grace && h.midi !== null)
+  const noteIds = new Set(connectableHeads.map((h) => h.noteId))
+  const positions = new Map(connectableHeads.map((h) => [h.noteId, {
+    measure: h.measure,
+    onset: h.onset,
+    endpoint: true,
+  }]))
+  const result = validateLinkAiPatch(parsed.data, {
+    noteIds,
+    positions,
+    fingerprint: scoreFingerprint(xml),
+    currentPathIds: new Set(store.paths.map((p) => p.id)),
+  })
+  if (result.errors.length) {
+    await confirmDialog({
+      title: t('l3.ai.invalidTitle'),
+      message: result.errors.slice(0, 5).join('\n'),
+      confirmText: t('common.close'),
+      cancelText: t('l3.ai.retry'),
+      danger: true,
+    })
+    return
+  }
+  const mode = parsed.data.mode === 'merge' ? 'merge' : 'replace'
+  const ok = await confirmDialog({
+    title: t('l3.ai.confirmTitle'),
+    message: t('l3.ai.confirmMessage', {
+      mode: mode === 'replace' ? t('l3.ai.replace') : t('l3.ai.merge'),
+      paths: result.paths.length,
+      edges: result.paths.reduce((n, p) => n + p.auto.length + p.manual.length, 0),
+      warnings: result.warnings.length ? `\n${result.warnings.slice(0, 3).join('\n')}` : '',
+    }),
+    confirmText: t('l3.ai.confirmApply'),
+    cancelText: t('confirm.cancel'),
+    danger: mode === 'replace',
+  })
+  if (!ok) return
+
+  const previousById = new Map(store.paths.map((p) => [p.id, p]))
+  if (mode === 'replace') {
+    store.paths = result.paths.map((p, i) => aiPathToStore(p, previousById.get(p.id), i))
+  } else {
+    const next = store.paths.slice()
+    for (const [i, p] of result.paths.entries()) {
+      const idx = next.findIndex((x) => x.id === p.id)
+      const converted = aiPathToStore(p, previousById.get(p.id), i)
+      if (idx >= 0) next[idx] = converted
+      else next.push(converted)
+    }
+    store.paths = next
+  }
+  if (parsed.data.policy) {
+    const policy = parsed.data.policy as { scope: AutoPolicy['scope']; succ: AutoPolicy['succ'] }
+    store.policy = { scope: policy.scope, succ: policy.succ }
+    saveAutoPolicy(sessionStorage.getItem('lumiscore.name') ?? 'untitled', store.policy)
+  }
+  if (result.removed.length) store.removed = result.removed
+  else if (mode === 'replace') store.removed = []
+  anchorIdsInUse.clear()
+  for (const p of store.paths) {
+    for (const id of [...(p.anchorIdsStart ?? []), ...(p.anchorIdsEnd ?? [])]) anchorIdsInUse.add(id)
+  }
+  recomputeAutoAnchors()
+  if (!store.paths.some((p) => p.id === store.selected)) store.selected = store.paths[0]?.id ?? ''
+  dirty = true
+  persist()
+  invalidateEdgeCache()
+  renderAll()
+  hintEl.textContent = t('l3.ai.applied', { n: store.paths.length })
+}
+
+function installAiDropZone(): void {
+  document.body.dataset.aiDropHint = t('l3.ai.drop')
+  let depth = 0
+  window.addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types.includes('Files')) return
+    depth++
+    document.body.classList.add('l3-ai-dragging')
+  })
+  window.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types.includes('Files')) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  })
+  window.addEventListener('dragleave', () => {
+    depth = Math.max(0, depth - 1)
+    if (!depth) document.body.classList.remove('l3-ai-dragging')
+  })
+  window.addEventListener('drop', (e) => {
+    if (!e.dataTransfer?.files?.length) return
+    e.preventDefault()
+    depth = 0
+    document.body.classList.remove('l3-ai-dragging')
+    const file = e.dataTransfer.files[0]!
+    // 用户/AI 可能把返回内容保存成任意扩展名：统一按文本尝试，解析失败再报数据错误。
+    void file.text().then(receiveLinkAiText).catch((err) => {
+      void confirmDialog({
+        title: t('l3.ai.invalidTitle'),
+        message: String(err),
+        confirmText: t('common.close'),
+        cancelText: t('confirm.cancel'),
+      })
+    })
+  })
 }
 
 // ── 路径选择悬浮窗 ────────────────────────────────────────────
@@ -1151,6 +2217,82 @@ function settleRename(): void {
   renameState = null
   st.apply() // 只落数据不重绘：调用方本来就在重绘
 }
+let pathColorPickerClose: (() => void) | null = null
+let pathColorPickerPathId: string | null = null
+/** 单击会重建路径行，双击判定必须按 pathId 保存在 DOM 之外 */
+const pathSwClickAt = new Map<string, number>()
+
+/** 路径色弹窗：复用第五页取色器，选色过程中即时生效，不需要再点确认。 */
+function openPathColorPicker(p: PathData, sw: HTMLElement): void {
+  if (pathColorPickerPathId === p.id) return
+  pathColorPickerClose?.()
+  pathColorPickerPathId = p.id
+  const surface = createUiSurface('l3-path-color')
+  surface.className = 'sh-modal l3-color-modal'
+  surface.setAttribute('role', 'dialog')
+  surface.setAttribute('aria-modal', 'true')
+  surface.setAttribute('aria-label', t('l3.changeColor'))
+  const card = document.createElement('div')
+  card.className = 'sh-modal__card l3-color-card'
+  const head = document.createElement('div')
+  head.className = 'sh-modal__head'
+  const title = document.createElement('h2')
+  title.textContent = pathDisplayName(p)
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.className = 'sh-icon-btn'
+  closeBtn.textContent = '×'
+  closeBtn.setAttribute('aria-label', t('common.close'))
+  head.append(title, closeBtn)
+  const body = document.createElement('div')
+  body.className = 'sh-modal__body'
+
+  let raf = 0
+  let changed = false
+  const flush = (): void => {
+    if (raf) { cancelAnimationFrame(raf); raf = 0 }
+    if (!changed) return
+    changed = false
+    sw.style.background = p.color
+    const row = Array.from(pathPanel.querySelectorAll<HTMLElement>('.lk-pathrow'))
+      .find((r) => r.dataset.pathId === p.id)
+    const currentSw = row?.querySelector<HTMLElement>('.lk-sw')
+    if (currentSw) currentSw.style.background = p.color
+    renderEdges()
+    renderTerms()
+    persist()
+  }
+  const picker = createColorPicker({
+    value: parseHex(p.color) ?? 0x888888,
+    showOk: false,
+    onCommit: (v) => {
+      p.color = hexString(v)
+      changed = true
+      // 拖动时合并到帧末重绘，避免每个 pointermove 都重建全部连线和持久化大 JSON。
+      if (!raf) raf = requestAnimationFrame(flush)
+    },
+  })
+  body.append(picker.el)
+  card.append(head, body)
+  surface.append(card)
+  document.body.append(surface)
+  bringToFront(surface)
+  showUiSurface(surface)
+
+  const close = (): void => {
+    flush()
+    hideUiSurface(surface)
+    surface.remove()
+    pathColorPickerClose = null
+    pathColorPickerPathId = null
+  }
+  pathColorPickerClose = close
+  closeBtn.addEventListener('click', close)
+  surface.addEventListener('click', (e) => { if (e.target === surface) close() })
+  surface.addEventListener('cancel', (e) => { e.preventDefault(); close() })
+  surface.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); close() } })
+}
+
 function renderPathWindow(): void {
   if (!pathPanel) return
   settleRename()
@@ -1197,6 +2339,7 @@ function renderPathWindow(): void {
     const keepFocus = !!pathPanel?.contains(document.activeElement)
     store.selected = id
     selectedEdge = null
+    selectedAnchor = null
     pendingFrom = null
     renderAll()
     if (keepFocus) focusRow(id)
@@ -1213,30 +2356,7 @@ function renderPathWindow(): void {
     row.tabIndex = active ? 0 : -1
 
     const openPicker = (): void => {
-      // 同一时刻只留一个取色器：上一次没正常关闭（取消/不支持弹层）时先清掉，避免隐形 input 堆积
-      document.querySelector('.lk-colorpick')?.remove()
-      const picker = document.createElement('input')
-      picker.type = 'color'
-      picker.className = 'lk-colorpick'
-      picker.value = p.color
-      picker.style.position = 'fixed'
-      picker.style.left = '-9999px'
-      picker.style.opacity = '0'
-      picker.style.pointerEvents = 'none'
-      document.body.appendChild(picker)
-      picker.addEventListener('input', () => {
-        p.color = picker.value
-        sw.style.background = p.color
-        renderEdges()
-        renderTerms()
-        persist()
-      })
-      // change=选定关闭；cancel=未选直接 dismiss（Chrome 111+）。两者都要移除，
-      // 否则取消弹层后隐形 input 永远留在 body 里。
-      const cleanup = (): void => { picker.remove(); renderAll() }
-      picker.addEventListener('change', cleanup)
-      picker.addEventListener('cancel', cleanup)
-      picker.click()
+      openPathColorPicker(p, sw)
     }
     const sw = document.createElement('button')
     sw.type = 'button'
@@ -1245,8 +2365,20 @@ function renderPathWindow(): void {
     sw.title = t('l3.dblClickColor')
     sw.setAttribute('aria-label', t('l3.changeColor'))
     sw.tabIndex = -1 // 键盘走所在行的 C 键，不让 Tab 在每行里停三次
-    sw.addEventListener('click', (ev) => { ev.stopPropagation(); select(p.id) })
-    sw.addEventListener('dblclick', (ev) => { ev.stopPropagation(); openPicker() })
+    sw.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      const now = performance.now()
+      const last = pathSwClickAt.get(p.id) ?? 0
+      // select() 会重建路径行，原生 dblclick 的目标可能已被替换；自己识别双击。
+      if (now - last < 450) {
+        pathSwClickAt.delete(p.id)
+        openPicker()
+        return
+      }
+      pathSwClickAt.set(p.id, now)
+      select(p.id)
+    })
+    sw.addEventListener('dblclick', (ev) => { ev.preventDefault(); ev.stopPropagation(); openPicker() })
     sw.addEventListener('keydown', (ev) => {
       if (ev.key !== 'Enter' && ev.key !== ' ') return
       ev.preventDefault()
@@ -1266,7 +2398,8 @@ function renderPathWindow(): void {
       input.select()
       const apply = (): void => {
         const next = uniquePathName(input.value, p.id)
-        p.name = next || undefined
+        if (next) p.name = next
+        else delete p.name
       }
       renameState = { input, apply }
       const commit = (): void => {
@@ -1341,9 +2474,14 @@ function renderPathWindow(): void {
 function addPath(): void {
   const p: PathData = {
     id: `p${++pathSeq}`,
-    color: PALETTE[store.paths.length % PALETTE.length]!,
+    color: themePathPalette(store.paths.length + 1)[store.paths.length]!,
     trackKey: `manual:${pathSeq}`,
-    auto: [], manual: [], ayStart: [], ayEnd: [], anchorsManual: true,
+    auto: [], manual: [], ayStart: [], ayEnd: [],
+    anchorIdsStart: [], anchorIdsEnd: [], startLinks: {}, endLinks: {},
+    missingDismissed: [], anchorMode: 'focus',
+    anchorModeStart: 'focus', anchorModeEnd: 'focus',
+    anchorsManual: true, anchorsManualStart: true, anchorsManualEnd: true,
+    linksMigrated: true,
   }
   store.paths.push(p)
   store.selected = p.id
@@ -1352,6 +2490,8 @@ function addPath(): void {
 function removePath(id: string): void {
   store.paths = store.paths.filter((p) => p.id !== id)
   if (store.selected === id) store.selected = store.paths[0]?.id ?? ''
+  if (selectedAnchor?.pathId === id) selectedAnchor = null
+  if (selectedEdge?.pathId === id) selectedEdge = null
   renderAll()
 }
 
@@ -1369,6 +2509,7 @@ function applyScale(): void {
   if (!svg) return
   if (vbW) svg.style.width = `${vbW * svgScale}px`
   if (vbH) svg.style.height = `${vbH * svgScale}px`
+  applySvgScreenMetrics()
 }
 function zoomAt(clientX: number, clientY: number, factor: number): void {
   if (!svg) return
@@ -1451,23 +2592,47 @@ scoreEl.addEventListener(
 )
 
 function onSvgClick(ev: MouseEvent): void {
+  if (performance.now() < suppressAnchorClickUntil) {
+    suppressAnchorClickUntil = 0
+    return
+  }
+  // 锚点的选择已在 pointerdown 完成；click 一律不再走空白取消（无论事件目标是
+  // 视觉圆、透明命中圈还是刚重绘的竖线层）。
+  if (selectedAnchor) {
+    const clickedAnchor = (ev.target as Element).closest?.('.lk-anchor, .lk-anchor-hit')
+    if (clickedAnchor || termLayer?.contains(ev.target as Node)) return
+  }
   // 端点交互（单击选中/拖动连线）统一在 pointerup 里处理，这里只处理「点边选中」和「点空白取消」
   const edgeHit = (ev.target as Element).closest?.('.lk-edge-hit') as SVGPathElement | null
   if (edgeHit) {
     const pathId = edgeHit.dataset.pathId!
     const pair: Pair = [edgeHit.dataset.from!, edgeHit.dataset.to!]
     selectedEdge = { pathId, pair }
+    selectedAnchor = null
     pendingFrom = null
     longPressActive = false
     renderAll()
     return
   }
+  const anchorEl = (ev.target as Element).closest?.('.lk-anchor, .lk-anchor-hit') as SVGCircleElement | null
+  if (anchorEl?.dataset.anchorId) {
+    selectedAnchor = {
+      pathId: anchorEl.dataset.pathId!,
+      which: anchorEl.dataset.which === 'end' ? 'end' : 'start',
+      id: anchorEl.dataset.anchorId,
+    }
+    selectedEdge = null
+    pendingFrom = null
+    renderAll()
+    return
+  }
   if ((ev.target as Element).closest?.('[data-ep]')) return
-  // 竖线（含刚拖完的那一下）不当成「点空白」，否则选中的边会被顺手取消
+  // 竖线（含刚拖完的那一下）不当成「点空白」，否则选中的边/锚点会被顺手取消
   if ((ev.target as Element).closest?.('.lk-term-hit')) return
-  // 空白处：取消选中边 + 取消待连线起点 + 退出长按
+  // 空白处：取消选中边/锚点 + 取消待连线起点 + 退出长按
   pendingFrom = null
   selectedEdge = null
+  selectedAnchor = null
   longPressActive = false
   renderAll()
 }
@@ -1485,17 +2650,29 @@ document.addEventListener('keydown', (e) => {
     // 策略面板等自绘下拉是 <button>，展开时 Esc/Backspace 归它，不该顺手删边
     isSelectUI(e.target)
   if (typing || document.querySelector('.sh-modal:not([hidden])')) return
+  if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnchor) {
+    const p = store.paths.find((x) => x.id === selectedAnchor!.pathId)
+    if (p) removeAnchor(p, selectedAnchor.which, selectedAnchor.id)
+    selectedAnchor = null
+    renderAll()
+    return
+  }
   if ((e.key === 'Delete' || e.key === 'Backspace') && selectedEdge) {
     deleteEdge(selectedEdge.pathId, selectedEdge.pair)
     selectedEdge = null
     renderAll()
     return
   }
-  if (e.key === 'Escape') { pendingFrom = null; selectedEdge = null; longPressActive = false; renderAll() }
+  if (e.key === 'Escape') {
+    pendingFrom = null; selectedEdge = null; selectedAnchor = null
+    longPressActive = false
+    hideErrorTip()
+    renderAll()
+  }
 })
 
 // 鼠标移动：临时连线跟随 + 锚点拖动 + 端点拖动吸附 + 线段中间加点预览
-let anchorDrag: { pathId: string; which: 'start' | 'end'; index: number } | null = null
+let anchorDrag: { pathId: string; which: AnchorWhich; id: string } | null = null
 // 起/终点竖线水平拖拽：落账的是「离符头的距离」（store.termStartGap/termEndGap），
 // 第五页按同一份数据放起点/终点线 → 这里拖一次，两页的竖线一起动。
 let termDrag: { which: 'start' | 'end' } | null = null
@@ -1526,8 +2703,11 @@ window.addEventListener('pointermove', (e) => {
     const u = clientToUser(e.clientX, e.clientY)
     const p = store.paths.find((x) => x.id === anchorDrag!.pathId)
     if (p) {
-      const arr = anchorDrag.which === 'start' ? p.ayStart : p.ayEnd
-      if (anchorDrag.index in arr) arr[anchorDrag.index] = u.y
+      const i = anchorIdsOf(p, anchorDrag.which).indexOf(anchorDrag.id)
+      const arr = anchorYsOf(p, anchorDrag.which)
+      if (i >= 0 && i < arr.length) arr[i] = u.y
+      markAnchorsManual(p, anchorDrag.which)
+      selectedAnchor = { pathId: p.id, which: anchorDrag.which, id: anchorDrag.id }
       renderTerms()
       renderEdges()
     }
@@ -1543,21 +2723,34 @@ window.addEventListener('pointermove', (e) => {
       }
     }
     if (epDrag.moved && epDrag.allowDrag) {
-      const snap = findSnapTarget(mouseUser.x, mouseUser.y, epDrag.id)
+      const dragPathId = epDrag.edgePathId ?? selectedPath()?.id
+      epDrag.anchorSnap = dragPathId ? findAnchorSnap(mouseUser.x, mouseUser.y, dragPathId) : null
+      paintAnchorPreview()
+      const canNoteDrag = epDrag.reconnect || pendingFrom === epDrag.id
+      const snap = !epDrag.anchorSnap && canNoteDrag ? findSnapTarget(mouseUser.x, mouseUser.y, epDrag.id) : null
       epDrag.snapId = snap?.id ?? null
       if (longPressActive) {
         // 共端点重连：预览所有相邻边的对端 → 吸附点
         renderAdjacentReconnectPreview(epDrag.id, epDrag.snapId ?? mouseUser)
       } else {
         // 单条边重连 / 新建连线
-        const from = epDrag.reconnect ? (epDrag.snapId ?? mouseUser) : epById.get(epDrag.id)!
+        const otherEp = epDrag.reconnect && epDrag.edgePair
+          ? epById.get(otherEndpointOf(epDrag.edgePair, epDrag.id) ?? '')
+          : null
+        const from = epDrag.reconnect
+          ? (epDrag.anchorSnap ?? (epDrag.snapId ? epById.get(epDrag.snapId) : mouseUser))
+          : epById.get(epDrag.id)!
         const to = epDrag.reconnect
-          ? epById.get(otherEndpointOf(epDrag.edgePair!, epDrag.id)!)!
-          : (epDrag.snapId ? epById.get(epDrag.snapId)! : mouseUser)
-        const fx = typeof from === 'object' ? from.x : (epById.get(from as string)?.x ?? mouseUser.x)
-        const fy = typeof from === 'object' ? from.y : (epById.get(from as string)?.y ?? mouseUser.y)
-        tempLine.setAttribute('d', `M ${fx} ${fy} L ${to.x} ${to.y}`)
-        tempLine.style.stroke = epDrag.reconnect ? pathColor(epDrag.edgePathId!) : (selectedPath()?.color ?? '#3c4048')
+          ? otherEp
+          : (epDrag.anchorSnap ?? (epDrag.snapId ? epById.get(epDrag.snapId) : mouseUser))
+        const fx = typeof from === 'object' && from ? from.x : mouseUser.x
+        const fy = typeof from === 'object' && from ? from.y : mouseUser.y
+        const tx = to && 'x' in to ? to.x : mouseUser.x
+        const ty = to && 'y' in to ? to.y : mouseUser.y
+        tempLine.setAttribute('d', otherEp || !epDrag.reconnect
+          ? `M ${fx} ${fy} L ${tx} ${ty}`
+          : `M ${fx} ${fy} L ${mouseUser.x} ${mouseUser.y}`)
+        tempLine.style.stroke = epDrag.reconnect ? pathColor(epDrag.edgePathId!) : (selectedPath()?.color ?? 'var(--lk-ink)')
         tempLine.setAttribute('visibility', 'visible')
       }
     }
@@ -1573,13 +2766,17 @@ window.addEventListener('pointermove', (e) => {
       if (d > EP_DRAG_THRESHOLD) edgeMidDrag.moved = true
     }
     if (edgeMidDrag.moved) {
-      const snap = findSnapTarget(mouseUser.x, mouseUser.y, '')
+      edgeMidDrag.anchorSnap = findAnchorSnap(mouseUser.x, mouseUser.y, edgeMidDrag.pathId)
+      paintAnchorPreview()
+      const snap = edgeMidDrag.anchorSnap ? null : findSnapTarget(mouseUser.x, mouseUser.y, '')
       edgeMidDrag.snapId = snap?.id ?? null
-      // 预览：A → 吸附点 → B（两段虚线）
+      // 预览：A → 吸附点 → B（两段虚线）；靠哪条竖线就预演哪一端改接锚点。
       const A = epById.get(edgeMidDrag.pair[0])!
       const B = epById.get(edgeMidDrag.pair[1])!
       const mid = edgeMidDrag.snapId ? epById.get(edgeMidDrag.snapId)! : mouseUser
-      tempLine.setAttribute('d', `M ${A.x} ${A.y} L ${mid.x} ${mid.y} L ${B.x} ${B.y}`)
+      tempLine.setAttribute('d', edgeMidDrag.anchorSnap
+        ? `M ${A.x} ${A.y} L ${mid.x} ${mid.y} M ${B.x} ${B.y} L ${mid.x} ${mid.y}`
+        : `M ${A.x} ${A.y} L ${mid.x} ${mid.y} L ${B.x} ${B.y}`)
       tempLine.style.stroke = pathColor(edgeMidDrag.pathId)
       tempLine.setAttribute('visibility', 'visible')
     }
@@ -1597,10 +2794,27 @@ window.addEventListener('pointerup', (e) => {
   if (termDrag) { termDrag = null; renderAll(true); return }
   if (anchorDrag) { anchorDrag = null; renderAll(); return }
   clearLongPress()
+  anchorPreview.remove()
   if (edgeMidDrag) {
     const d = edgeMidDrag
     edgeMidDrag = null
-    if (d.moved && d.snapId) {
+    if (d.moved && d.anchorSnap) {
+      const ea = epById.get(d.pair[0]), eb = epById.get(d.pair[1])
+      let noteId: string | null = null
+      if (ea && eb && Math.abs(ea.time - eb.time) > 1e-6) {
+        // 起点线接较早的 A，终点线接较晚的 B；同刻/无法判断则不破坏原边。
+        if (d.anchorSnap.which === 'start' && ea.time < eb.time) noteId = d.pair[0]
+        if (d.anchorSnap.which === 'end' && eb.time > ea.time) noteId = d.pair[1]
+      }
+      if (noteId) {
+        // A-B 原边保留，同时把时间上靠近该侧的一端接到新锚点；
+        // 该端其他同方向边被抑制/删除，反方向边不受影响。
+        attachNoteToAnchor(d.anchorSnap, noteId, d.pair)
+      } else {
+        hintEl.textContent = t('l3.anchor.ambiguous')
+      }
+      selectedEdge = null
+    } else if (d.moved && d.snapId) {
       splitEdge(d.pathId, d.pair, d.snapId)
       // 选中新插入的第一段，方便继续操作
       const ea = epById.get(d.pair[0]), em = epById.get(d.snapId)
@@ -1616,7 +2830,18 @@ window.addEventListener('pointerup', (e) => {
   const drag = epDrag
   epDrag = null
   if (drag.moved && drag.allowDrag) {
-    if (longPressActive && drag.snapId) {
+    if (drag.anchorSnap && !longPressActive) {
+      if (drag.edgePathId && drag.edgePair) {
+        drag.anchorSnap.pathId = drag.edgePathId
+        attachNoteToAnchor(drag.anchorSnap, drag.id)
+      } else if (selectedPath()) {
+        drag.anchorSnap.pathId = selectedPath()!.id
+        attachNoteToAnchor(drag.anchorSnap, drag.id)
+      } else {
+        hintEl.textContent = t('l3.needPath')
+      }
+      pendingFrom = null
+    } else if (longPressActive && drag.snapId) {
       // 共端点重连：把所有相邻边里的 drag.id 换成 snapId
       reconnectAdjacentEdges(drag.id, drag.snapId)
       pendingFrom = null
@@ -1685,6 +2910,8 @@ function abortEdgeDrags(): void {
   anchorDrag = null
   edgeMidDrag = null
   termDrag = null
+  anchorPreview.remove()
+  tempLine.setAttribute('visibility', 'hidden')
   clearLongPress()
   longPressActive = false
   renderAll()
@@ -1698,17 +2925,24 @@ function onSvgPointerDown(e: PointerEvent): void {
   // 已有手指在拖：第二根手指只该用于捏合缩放（scoreEl 上另有监听），这里不接管，
   // 否则会把第一根手指正在进行的拖拽状态整个换掉
   if (dragPointerId !== null && e.pointerId !== dragPointerId) return
-  const a = (e.target as Element).closest?.('.lk-anchor') as SVGCircleElement | null
-  if (a && selectedPath() && selectedPath()!.id === a.dataset.pathId) {
-    const p = selectedPath()!
-    p.anchorsManual = true
-    anchorDrag = {
-      pathId: a.dataset.pathId!,
-      which: a.dataset.which as 'start' | 'end',
-      index: Number(a.dataset.index ?? 0),
+  const a = (e.target as Element).closest?.('.lk-anchor, .lk-anchor-hit') as SVGCircleElement | null
+  if (a?.dataset.anchorId) {
+    const p = store.paths.find((q) => q.id === a.dataset.pathId)
+    if (p) {
+      store.selected = p.id
+      selectedEdge = null
+      pendingFrom = null
+      selectedAnchor = {
+        pathId: p.id,
+        which: a.dataset.which === 'end' ? 'end' : 'start',
+        id: a.dataset.anchorId,
+      }
+      anchorDrag = { pathId: p.id, which: selectedAnchor.which, id: selectedAnchor.id }
+      dragPointerId = e.pointerId
+      suppressAnchorClickUntil = performance.now() + 800
+      e.preventDefault()
+      renderAll()
     }
-    dragPointerId = e.pointerId
-    e.preventDefault()
     return
   }
   // 起点/终点竖线：整条可横向拖拽（锚点在竖线上，先让锚点命中）
@@ -1723,7 +2957,9 @@ function onSvgPointerDown(e: PointerEvent): void {
   if (epEl) {
     const id = epEl.getAttribute('data-ep')!
     const edge = edgeOfEndpoint(id)
-    const allowDrag = pendingFrom === id || !!edge // 必须先选中（变绿）才能拖动
+    // 仍保留“先选中才可拖到另一个音符”的防误触；但任何端点都允许直接拖向竖线，
+    // pointermove 只有进入竖线吸附带才显示预览，普通轻点仍走点击-点击连线。
+    const allowDrag = true
     epDrag = {
       id,
       startX: e.clientX,
@@ -1731,9 +2967,9 @@ function onSvgPointerDown(e: PointerEvent): void {
       moved: false,
       touch: e.pointerType === 'touch',
       reconnect: !!edge,
-      edgePathId: edge?.pathId,
-      edgePair: edge?.pair,
+      ...(edge ? { edgePathId: edge.pathId, edgePair: edge.pair } : {}),
       snapId: null,
+      anchorSnap: null,
       allowDrag,
     }
     dragPointerId = e.pointerId
@@ -1742,32 +2978,44 @@ function onSvgPointerDown(e: PointerEvent): void {
     e.preventDefault()
     return
   }
-  // 选中边的中间拖动 → 加点
+  // 线段中间直接拖动：未选中的边也能一次拖向音符/竖线；没有超过位移阈值时
+  // pointerup 仍按普通点击处理（选中由 click/收尾 renderAll 完成）。
   const edgeHit = (e.target as Element).closest?.('.lk-edge-hit') as SVGPathElement | null
-  if (edgeHit && selectedEdge && selectedEdge.pathId === edgeHit.dataset.pathId) {
-    const pair: Pair = [edgeHit.dataset.from!, edgeHit.dataset.to!]
-    if (pairEq(selectedEdge.pair[0], selectedEdge.pair[1], pair[0], pair[1])) {
-      edgeMidDrag = {
-        pathId: selectedEdge.pathId,
-        pair,
-        startX: e.clientX,
-        startY: e.clientY,
-        moved: false,
-        snapId: null,
-      }
-      dragPointerId = e.pointerId
-      e.preventDefault()
+  if (edgeHit?.dataset.pathId && edgeHit.dataset.from && edgeHit.dataset.to) {
+    const pathId = edgeHit.dataset.pathId
+    const pair: Pair = [edgeHit.dataset.from, edgeHit.dataset.to]
+    selectedEdge = { pathId, pair }
+    selectedAnchor = null
+    pendingFrom = null
+    edgeMidDrag = {
+      pathId,
+      pair,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+      snapId: null,
+      anchorSnap: null,
     }
+    dragPointerId = e.pointerId
+    e.preventDefault()
   }
 }
-// 在竖线上点击给当前路径补默认打点（点空白处而非已有圆点）
+// 双击竖线空白：给当前路径追加一个有稳定 ID 的锚点（暂无连接，错误导航会提示）。
 function onSvgDblClick(e: MouseEvent): void {
+  if ((e.target as Element).closest?.('.lk-anchor, .lk-anchor-hit')) return
   const p = selectedPath()
   if (!p) return
   const u = clientToUser(e.clientX, e.clientY)
-  p.anchorsManual = true
-  if (Math.abs(u.x - startX) < 20) { p.ayStart.push(u.y); renderAll() }
-  else if (Math.abs(u.x - endX) < 20) { p.ayEnd.push(u.y); renderAll() }
+  const near = screenUnits(20)
+  if (Math.abs(u.x - startX) < near) {
+    const id = addAnchor(p, 'start', u.y)
+    selectedAnchor = { pathId: p.id, which: 'start', id }
+    renderAll()
+  } else if (Math.abs(u.x - endX) < near) {
+    const id = addAnchor(p, 'end', u.y)
+    selectedAnchor = { pathId: p.id, which: 'end', id }
+    renderAll()
+  }
 }
 
 // ── 长按：共端点重连相邻两边 ────────────────────────────────────
@@ -1799,6 +3047,7 @@ function reconnectAdjacentEdges(oldId: string, newId: string): void {
       if (!dup) newManual.push(sorted)
     }
     p.manual = newManual
+    markEdgesManual(p)
     // 处理自动边：把含 oldId 的自动边抑制，转人工（避免重建时复活）
     const affected = p.auto.filter((x) => x[0] === oldId || x[1] === oldId)
     for (const pair of affected) {
@@ -1831,7 +3080,7 @@ function renderAdjacentReconnectPreview(oldId: string, target: { x: number; y: n
     d += `M ${o.x} ${o.y} L ${tx} ${ty} `
   }
   tempLine.setAttribute('d', d || `M 0 0 L 0 0`)
-  tempLine.style.stroke = selectedPath()?.color ?? '#3c4048'
+  tempLine.style.stroke = selectedPath()?.color ?? 'var(--lk-ink)'
   tempLine.setAttribute('visibility', 'visible')
 }
 
@@ -1858,13 +3107,64 @@ function otherEndpointOf(pair: Pair, id: string): string | null {
 /** 查找吸附范围内最近的端点 */
 function findSnapTarget(x: number, y: number, excludeId: string): Endpoint | null {
   let best: Endpoint | null = null
-  let bestD = SNAP_RADIUS
+  let bestD = screenUnits(SNAP_RADIUS)
   for (const e of endpoints) {
     if (e.id === excludeId) continue
     const d = Math.hypot(e.x - x, e.y - y)
     if (d < bestD) { bestD = d; best = e }
   }
   return best
+}
+/** 鼠标是否在指定路径的起/终竖线吸附带内；y 可跟随鼠标，不强制吸附已有圆点。 */
+function findAnchorSnap(x: number, y: number, pathId: string): AnchorSnap | null {
+  const p = store.paths.find((q) => q.id === pathId)
+  if (!p) return null
+  const radius = screenUnits(24)
+  const ds = Math.abs(x - startX)
+  const de = Math.abs(x - endX)
+  let which: AnchorWhich | null = null
+  let lineX = 0
+  if (ds <= radius && de <= radius) {
+    if (ds <= de) { which = 'start'; lineX = startX }
+    else { which = 'end'; lineX = endX }
+  } else if (ds <= radius) { which = 'start'; lineX = startX }
+  else if (de <= radius) { which = 'end'; lineX = endX }
+  if (!which) return null
+  let id: string | null = null
+  let best = screenUnits(18)
+  anchorIdsOf(p, which).forEach((aid, i) => {
+    const ay = anchorYsOf(p, which)[i]
+    if (ay === undefined) return
+    const d = Math.abs(ay - y)
+    if (d < best) { best = d; id = aid }
+  })
+  return { pathId, which, x: lineX, y, id }
+}
+/** 把音符接到竖线锚点。起点移除入边、终点移除出边；反方向的边原样保留。
+ *  自动边通过 deleteEdge 写入 removed，人工边直接删除；不生成 note-anchor Pair。 */
+function attachNoteToAnchor(ref: AnchorSnap, noteId: string, preservePair?: Pair): string | null {
+  const p = store.paths.find((q) => q.id === ref.pathId)
+  const ep = epById.get(noteId)
+  if (!p || !ep) return null
+  const incoming: Pair[] = []
+  const outgoing: Pair[] = []
+  for (const { pair } of pathEdges(p)) {
+    if (preservePair && pairEq(pair[0], pair[1], preservePair[0], preservePair[1])) continue
+    if (pair[1] === noteId) incoming.push(pair)
+    if (pair[0] === noteId) outgoing.push(pair)
+  }
+  // 起点替换该音符所有入边，终点替换所有出边；反方向边保留。
+  // preservePair（线中间拖动的 A-B）本身保留，并额外建立头/尾锚点连接。
+  const remove = ref.which === 'start' ? incoming : outgoing
+  for (const pair of remove) deleteEdge(p.id, pair)
+  let anchorId = ref.id
+  if (!anchorId || !validAnchorId(p, ref.which, anchorId)) anchorId = addAnchor(p, ref.which, ref.y)
+  connectNoteToAnchor(p, ref.which, noteId, anchorId)
+  selectedAnchor = { pathId: p.id, which: ref.which, id: anchorId }
+  selectedEdge = null
+  pendingFrom = null
+  invalidateEdgeCache()
+  return anchorId
 }
 /** 在指定路径新增一条人工边（自动按时间排序、去重、拦截同刻） */
 function addManualEdge(p: PathData, idA: string, idB: string): void {
@@ -1880,6 +3180,7 @@ function addManualEdge(p: PathData, idA: string, idB: string): void {
   const pair: Pair = [from, to]
   const exists = allPairs().some((x) => x.path.id === p.id && pairEq(x.pair[0], x.pair[1], pair[0], pair[1]))
   if (!exists) p.manual.push(pair)
+  markEdgesManual(p)
   // 边表缓存按路径 id 存，manual/auto/removed 一改就脏：下面这些改边的函数
   // 出口统一作废，别让下一个读边表的人（或下一次 renderAll 前的校验）拿到旧表。
   invalidateEdgeCache()
@@ -1894,12 +3195,14 @@ function deleteEdge(pathId: string, pair: Pair): void {
     p.auto = p.auto.filter((x) => !pairEq(x[0], x[1], pair[0], pair[1]))
     if (!store.removed.some((r) => pairEq(r[0], r[1], pair[0], pair[1]))) store.removed.push(pair)
   }
+  markEdgesManual(p)
   invalidateEdgeCache()
 }
 /** 重连：把边的一个端点换成新端点（自动边→转人工，保留原自动边的抑制） */
 function reconnectEdge(pathId: string, pair: Pair, oldId: string, newId: string): void {
   const p = store.paths.find((x) => x.id === pathId)
   if (!p || oldId === newId) return
+  markEdgesManual(p)
   let newPair: Pair = [pair[0] === oldId ? newId : pair[0], pair[1] === oldId ? newId : pair[1]]
   // 保证时间单向（小时间在前），避免重连后产生倒流边
   const ea = epById.get(newPair[0]), eb = epById.get(newPair[1])
@@ -1926,6 +3229,7 @@ function reconnectEdge(pathId: string, pair: Pair, oldId: string, newId: string)
 function splitEdge(pathId: string, pair: Pair, midId: string): void {
   const p = store.paths.find((x) => x.id === pathId)
   if (!p) return
+  markEdgesManual(p)
   const [A, B] = pair
   if (midId === A || midId === B) return
   // 删除原边
@@ -1950,10 +3254,10 @@ function splitEdge(pathId: string, pair: Pair, midId: string): void {
 }
 
 // ── 播放：圆点沿路径匀速走，音频在留白后进入 ─────────────────────
-let player: MideePlayer | null = null
+let player: ScorePlayer | null = null
 // 加载中的共享 promise：togglePlay 与初始化可能并发调用 ensurePlayer，
-// 没有锁的话两者都会 new MideePlayer 并 load，后建的覆盖先建的 → 音频句柄泄漏/错乱。
-let playerLoading: Promise<MideePlayer | null> | null = null
+// 没有锁的话两者都会 new ScorePlayer 并 load，后建的覆盖先建的 → 音频句柄泄漏/错乱。
+let playerLoading: Promise<ScorePlayer | null> | null = null
 let trackPanel: TrackPanelHandle | null = null
 let localTau = 0
 let isPlaying = false
@@ -2001,10 +3305,12 @@ function ballPositionsAt(tau: number): BallPos[] {
     // ① 首留白：无入边的头端点，从起点线匀速飞入，到达时刻 = 该音时间
     for (const id of nodes) {
       if (indeg.has(id)) continue
+      const anchorId = linkedAnchorId(p, 'start', id)
+      const y0 = anchorId ? anchorYById(p, 'start', anchorId) : null
+      if (y0 === null) continue // 漏音头：没有起点连接，不画从竖线飞入的球
       const E = epById.get(id)!
       const te = E.time + os
       if (tau >= -1e-6 && tau <= te + 1e-6) {
-        const y0 = p.ayStart.length ? nearestAnchor(p.ayStart, E.y) : E.y
         const u = clamp(tau / Math.max(1e-6, te), 0, 1)
         out.push(lerp(startX, y0, E.x, E.y, u, p.color))
       }
@@ -2021,10 +3327,12 @@ function ballPositionsAt(tau: number): BallPos[] {
     // ③ 尾留白：无出边的尾端点，从末音匀速飞向终点线
     for (const id of nodes) {
       if (outdeg.has(id)) continue
+      const anchorId = linkedAnchorId(p, 'end', id)
+      const y1 = anchorId ? anchorYById(p, 'end', anchorId) : null
+      if (y1 === null) continue // 漏音尾：没有终点连接，不画向竖线飞出的球
       const E = epById.get(id)!
       const te = E.time + os
       if (tau >= te - 1e-6 && tau <= tot + 1e-6) {
-        const y1 = p.ayEnd.length ? nearestAnchor(p.ayEnd, E.y) : E.y
         const u = clamp((tau - te) / Math.max(1e-6, tot - te), 0, 1)
         out.push(lerp(E.x, E.y, endX, y1, u, p.color))
       }
@@ -2047,9 +3355,9 @@ function renderBalls(tau: number): BallPos[] {
   while (ballPool.length < pos.length) {
     const c = document.createElementNS(SVG_NS, 'circle')
     c.setAttribute('class', 'lk-ball')
-    c.setAttribute('r', '8')
-    c.setAttribute('stroke', '#fff')
-    c.setAttribute('stroke-width', '2')
+    c.setAttribute('r', String(screenUnits(5)))
+    c.style.stroke = 'var(--lk-paper)'
+    c.style.strokeWidth = String(screenUnits(1.5))
     ballLayer.appendChild(c)
     ballPool.push(c)
   }
@@ -2104,18 +3412,18 @@ function followBalls(pos: BallPos[]): void {
   progScrollY = scoreEl.scrollTop
 }
 
-async function ensurePlayer(): Promise<MideePlayer | null> {
+async function ensurePlayer(): Promise<ScorePlayer | null> {
   if (player) return player
   if (playerLoading) return playerLoading
   const b64 = playbackMidiB64()
   if (!b64) return null
   playerLoading = (async () => {
     try {
-      const p = new MideePlayer({ onProgress: () => undefined, onEnd: onPlayEnd, onState: () => undefined })
+      const p = new ScorePlayer({ onProgress: () => undefined, onEnd: onPlayEnd, onState: () => undefined })
       const bin = atob(b64)
       const bytes = new Uint8Array(bin.length)
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-      await p.load(bytes, sessionStorage.getItem('midee.name') ?? undefined)
+      await p.load(bytes, sessionStorage.getItem('lumiscore.name') ?? undefined)
       player = p
       bar?.attachPlayer()
       trackPanel?.refresh()
@@ -2241,58 +3549,183 @@ rafId = requestAnimationFrame(frame)
 function policyPanel(): HTMLElement {
   const box = document.createElement('div')
   box.className = 'sh-dd-scroll sh-panel-sliders'
-  const scopeSel = createSelect({
+  let apply: (rollback?: () => void, resetRemoved?: boolean) => Promise<void> = async () => {}
+  const scopeSel: ReturnType<typeof createSelect> = createSelect({
     options: ([
       ['voice', t('l3.scope.voice')],
       ['voiceStable', t('l3.scope.voiceStable')],
       ['staff', t('l3.scope.staff')],
     ] as [AutoScope, string][]).map(([v, l]) => ({ v, l })),
     value: store.policy.scope,
-    onChange: () => apply(),
+    // apply 在下方定义；选择只可能在面板挂载并完成初始化后发生。
+    onChange: () => { void apply(() => scopeSel.setValue(store.policy.scope)) },
     ariaLabel: t('l3.scope'),
     className: 'lk-sel',
   })
-  const succSel = createSelect({
+  const succSel: ReturnType<typeof createSelect> = createSelect({
     options: ([
       ['onset', t('l3.succ.onset')],
       ['release', t('l3.succ.release')],
     ] as [AutoSucc, string][]).map(([v, l]) => ({ v, l })),
     value: store.policy.succ,
-    onChange: () => apply(),
+    onChange: () => { void apply(() => succSel.setValue(store.policy.succ)) },
     ariaLabel: t('l3.succ'),
     className: 'lk-sel',
   })
-  const mkRow = (label: string, selEl: HTMLElement): HTMLElement => {
+  const mkRow = (label: string, ...controls: HTMLElement[]): HTMLElement => {
     const row = document.createElement('div')
     row.className = 'lk-polrow'
     const k = document.createElement('span')
     k.textContent = label
-    row.append(k, selEl)
+    const right = document.createElement('div')
+    right.className = 'lk-polcontrols'
+    right.append(...controls)
+    row.append(k, right)
     return row
   }
-  box.append(mkRow(t('l3.scope'), scopeSel.el), mkRow(t('l3.succ'), succSel.el))
-  const apply = (): void => {
+  apply = async (rollback?: () => void, resetRemoved = false): Promise<void> => {
+    if (!(await confirmAutoRebuild())) {
+      rollback?.()
+      return
+    }
     store.policy = { scope: scopeSel.value() as AutoScope, succ: succSel.value() as AutoSucc }
-    const name = sessionStorage.getItem('midee.name') ?? 'untitled'
+    if (resetRemoved) store.removed = []
+    const name = sessionStorage.getItem('lumiscore.name') ?? 'untitled'
     saveAutoPolicy(name, store.policy)
     renderProg.show(t('l3.prog.reauto'))
     // 让出一帧让弹窗绘制，再做同步的图计算 + 重绘
     requestAnimationFrame(() => {
       rebuildAutoKeepManual()
       selectedEdge = null
+      selectedAnchor = null
       renderAll()
       renderProg.done(t('l3.prog.reautoDone'))
+      refreshPanel()
     })
   }
+  box.append(mkRow(t('l3.scope'), scopeSel.el), mkRow(t('l3.succ'), succSel.el))
+
+  // 锚点策略 / 漏音连接：按当前选中路径显示。语言切换时整个面板由 buildTools 重建。
+  const anchorRows: HTMLElement[] = []
+  const refreshPanel = (): void => {
+    for (const row of anchorRows) row.remove()
+    anchorRows.length = 0
+    const p = selectedPath()
+    if (!p) return
+    const mkAnchorRow = (which: AnchorWhich): void => {
+      // 漏音按钮按需求作用于全部路径；无漏音时显示当前路径该侧的锚点策略。
+      const missing = which === 'start' ? validation.missingHeads.length : validation.missingTails.length
+      const label = which === 'start' ? t('l3.anchor.start') : t('l3.anchor.end')
+      let control: HTMLElement
+      if (missing > 0) {
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.className = 'sh-btn sh-btn--primary lk-connect-missing'
+        b.textContent = t('l3.anchor.connectMissing', { n: missing })
+        b.addEventListener('click', () => {
+          connectMissingSide(which)
+          refreshPanel()
+        })
+        control = b
+      } else {
+        const modeSel = createSelect({
+          options: [
+            { v: 'focus', l: t('l3.anchor.focus') },
+            { v: 'parallel', l: t('l3.anchor.parallel') },
+          ],
+          value: anchorModeOf(p, which),
+          onChange: async (v) => {
+            const next = v === 'parallel' ? 'parallel' : 'focus'
+            const previous = anchorModeOf(p, which)
+            if (next === previous) return
+            // 只确认会被这次操作覆盖的那一侧；别的路径/另一侧的手动工作不受影响。
+            if (await confirmAutoRebuild('anchor', anchorsManualOf(p, which))) {
+              applyAnchorMode(p, which, next)
+            }
+            // 无论确认还是取消都重建这一行：取消时把自绘 select 的显示值回滚。
+            refreshPanel()
+          },
+          ariaLabel: label,
+          className: 'lk-sel lk-sel--anchor',
+        })
+        control = modeSel.el
+      }
+      const row = mkRow(label, control)
+      anchorRows.push(row)
+      box.insertBefore(row, rerun)
+    }
+    mkAnchorRow('start')
+    mkAnchorRow('end')
+  }
+
   const rerun = document.createElement('button')
   rerun.type = 'button'
   rerun.className = 'sh-dd-item'
   rerun.textContent = t('l3.rerunAuto')
-  rerun.addEventListener('click', () => {
-    store.removed = []
-    apply()
-  })
+  rerun.addEventListener('click', () => { void apply(undefined, true) })
   box.append(rerun)
+
+  const errorRow = document.createElement('div')
+  errorRow.className = 'lk-polrow lk-error-nav'
+  const errorLabel = document.createElement('span')
+  errorLabel.textContent = t('l3.errorNav')
+  const prev = document.createElement('button')
+  prev.type = 'button'; prev.className = 'sh-btn'; prev.textContent = t('l3.errorPrev')
+  const next = document.createElement('button')
+  next.type = 'button'; next.className = 'sh-btn'; next.textContent = t('l3.errorNext')
+  prev.addEventListener('click', () => navigateError(-1))
+  next.addEventListener('click', () => navigateError(1))
+  errorRow.append(errorLabel, prev, next)
+  box.append(errorRow)
+
+  // ── 显示 / 外观 ──
+  const sep = document.createElement('div'); sep.className = 'sh-dd-sep'
+  const appearanceTitle = document.createElement('div')
+  appearanceTitle.className = 'lk-appearance-title'
+  appearanceTitle.textContent = t('l3.appearance')
+  box.append(sep, appearanceTitle)
+  const sliderRow = (label: string, min: number, max: number, step: number, get: () => number, set: (v: number) => void, format?: (v: number) => string): void => {
+    const row = document.createElement('label')
+    row.className = 'lk-polrow lk-range-row'
+    const k = document.createElement('span'); k.textContent = label
+    const input = document.createElement('input')
+    input.type = 'range'; input.min = String(min); input.max = String(max); input.step = String(step)
+    input.value = String(get())
+    input.setAttribute('aria-label', label)
+    const val = document.createElement('output')
+    val.textContent = format ? format(get()) : String(get())
+    input.addEventListener('input', () => {
+      const v = Number(input.value)
+      if (!Number.isFinite(v)) return
+      set(v)
+      val.textContent = format ? format(v) : String(v)
+      // 只更新 SVG 几何，不重建面板/路径列表，拖动滑块不会丢焦点。
+      applyViewStyle()
+      persist()
+    })
+    row.append(k, input, val)
+    box.append(row)
+  }
+  sliderRow(t('l3.strokeWidth'), 1, 6, 0.5,
+    () => store.strokeWidth ?? DEFAULT_STROKE_WIDTH,
+    (v) => { store.strokeWidth = clamp(v, 1, 6) }, (v) => `${v}px`)
+  sliderRow(t('l3.edgeOpacity'), 0.2, 1, 0.05,
+    () => store.edgeOpacity ?? DEFAULT_EDGE_OPACITY,
+    (v) => { store.edgeOpacity = clamp(v, 0.2, 1) }, (v) => `${Math.round(v * 100)}%`)
+  sliderRow(t('l3.nodeOpacity'), 0.2, 1, 0.05,
+    () => store.nodeOpacity ?? DEFAULT_NODE_OPACITY,
+    (v) => { store.nodeOpacity = clamp(v, 0.2, 1) }, (v) => `${Math.round(v * 100)}%`)
+
+  refreshPanel()
+  // 路径行切换/删改后刷新漏音数量；面板关闭后的下一次事件会自动注销。
+  const onPanelRefresh = (): void => {
+    if (!box.isConnected) {
+      window.removeEventListener('l3:render', onPanelRefresh)
+      return
+    }
+    refreshPanel()
+  }
+  window.addEventListener('l3:render', onPanelRefresh)
   return box
 }
 
@@ -2311,25 +3744,29 @@ function editPanel(): HTMLElement {
     if (!p) return
     p.manual = []
     for (const e of p.auto) if (!store.removed.some((r) => pairEq(r[0], r[1], e[0], e[1]))) store.removed.push(e)
-    p.anchorsManual = true
-    p.ayStart = []; p.ayEnd = []
+    clearAnchors(p)
     renderAll()
   })
   mk(t('l3.restoreAuto'), () => {
     const p = selectedPath()
     if (!p) return
-    p.manual = []
-    // 解除归属该路径轨道的全部自动边的人工删除抑制
-    store.removed = store.removed.filter((r) => {
-      const h = heads.find((x) => x.noteId === r[0])
-      return !h || trackKeyOf(h) !== p.trackKey
-    })
-    p.anchorsManual = false
-    renderProg.show(t('l3.prog.restore'))
-    requestAnimationFrame(() => {
-      rebuildAutoKeepManual()
-      renderAll()
-      renderProg.done(t('l3.prog.restoreDone'))
+    void confirmAutoRebuild().then((ok) => {
+      if (!ok) return
+      p.manual = []
+      // 解除归属该路径轨道的全部自动边的人工删除抑制
+      store.removed = store.removed.filter((r) => {
+        const h = heads.find((x) => x.noteId === r[0])
+        return !h || trackKeyOf(h) !== p.trackKey
+      })
+      p.anchorsManualStart = false
+      p.anchorsManualEnd = false
+      p.anchorsManual = false
+      renderProg.show(t('l3.prog.restore'))
+      requestAnimationFrame(() => {
+        rebuildAutoKeepManual()
+        renderAll()
+        renderProg.done(t('l3.prog.restoreDone'))
+      })
     })
   })
   mk(t('l3.delSelectedPath'), () => {
@@ -2369,7 +3806,7 @@ function playbackPanel(): HTMLElement {
 }
 
 // ── 启动 ──────────────────────────────────────────────────────
-function goNext(): void {
+async function goNext(): Promise<void> {
   const probs = finalCheck()
   if (probs.length) {
     hintEl.textContent = `${t('l3.hasProblems')}：${probs.slice(0, 3).join('；')}${probs.length > 3 ? ' …' : ''}`
@@ -2377,11 +3814,34 @@ function goNext(): void {
     return
   }
   hintEl.style.color = ''
+  // 同步一次，避免 pointerup/键盘操作后直接点“下一步”读到上一帧校验。
+  invalidateEdgeCache()
+  validation = validate()
+  pruneConfirmedUnlit()
+  const missingIds = new Set<string>([...validation.missingHeadIds, ...validation.missingTailIds])
+  if (missingIds.size) {
+    document.documentElement.classList.add('l3-confirming')
+    let ok = false
+    try {
+      ok = await confirmDialog({
+        title: t('l3.missingConfirmTitle'),
+        message: t('l3.missingConfirm', { n: missingIds.size }),
+        confirmText: t('l3.missingConfirmOk'),
+      })
+    } finally {
+      document.documentElement.classList.remove('l3-confirming')
+    }
+    // 取消：不写 unlit、不跳步。确认：只写本次仍漏音的 noteId；orphan 不在集合中。
+    if (!ok) return
+    for (const id of missingIds) confirmedUnlit.add(id)
+    store.unlit = [...confirmedUnlit]
+    persist()
+  }
   goStep(4)
 }
 
 async function boot(): Promise<void> {
-  const xml = sessionStorage.getItem('midee.xml')
+  const xml = sessionStorage.getItem('lumiscore.xml')
   if (!xml) {
     emptyEl.style.display = 'block'
     document.getElementById('score')!.style.display = 'none'
@@ -2389,6 +3849,20 @@ async function boot(): Promise<void> {
     return
   }
   store = loadStore()
+  // 旧彩虹板路径：只迁移「默认色」，用户用取色器改过的非板内颜色不动。
+  // 迁移结果随 store 落盘，第五页读到的就是同一套主题色阶。
+  if (store.paths.length) {
+    const ramp = themePathPalette(store.paths.length)
+    let migrated = false
+    store.paths.forEach((p, i) => {
+      if (!isLegacyPathColor(p.color)) return
+      p.color = ramp[i]!
+      migrated = true
+    })
+    if (migrated) {
+      try { sessionStorage.setItem(LINKS_KEY, JSON.stringify(store)) } catch { /* noop */ }
+    }
+  }
   pathSeq = store.paths.reduce((m, p) => Math.max(m, Number(p.id.replace('p', '')) || 0), 0)
   let openCache: (() => void) | null = null
   trackPanel = createTrackPanel({
@@ -2397,12 +3871,17 @@ async function boot(): Promise<void> {
   })
   shell = mountShell({
     step: 3,
-    title: sessionStorage.getItem('midee.name') ?? t('common.untitled'),
+    title: sessionStorage.getItem('lumiscore.name') ?? t('common.untitled'),
     tools: [],
     tracks: trackPanel.el,
     next: {
       onNext: goNext,
       items: [
+        {
+          label: t('l3.aiExport'),
+          labelKey: 'l3.aiExport',
+          run: exportLinkAiMarkdown,
+        },
         {
           label: t('p2.exportProject'),
           labelKey: 'p2.exportProject',
@@ -2414,6 +3893,7 @@ async function boot(): Promise<void> {
     onExport: () => openProjectExportDialog(3),
   })
   openCache = shell.openCache
+  installAiDropZone()
   // 超宽/竖屏两段的底部拖动条（滚动时出条、静止时出提示，见 shell/scrollrail.ts）
   createScrollRail(() => scoreEl)
   const buildTools = (): { id: string; label: string; node: HTMLElement }[] => [
@@ -2428,6 +3908,37 @@ async function boot(): Promise<void> {
     // renderAll(false) 会整层重画（含路径列表），save=false 不重复落盘
     renderAll(false)
   })
+  // 切换九色主题 / 明暗：只重配仍使用主题默认色的路径，手动自定义色保持不变。
+  let lastAccent = getAccent()
+  let lastMode: 'light' | 'dark' = isDarkTheme() ? 'dark' : 'light'
+  const syncPathTheme = (): void => {
+    const accent = getAccent()
+    const mode: 'light' | 'dark' = isDarkTheme() ? 'dark' : 'light'
+    if ((accent === lastAccent && mode === lastMode) || !store.paths.length) {
+      lastAccent = accent
+      lastMode = mode
+      return
+    }
+    // 用「切换前」的色阶判断：属于旧主题默认色的才跟随，用户自定义色不动。
+    const oldRamp = themePathPalette(store.paths.length, lastAccent, lastMode)
+    const ramp = themePathPalette(store.paths.length, accent, mode)
+    let changed = false
+    store.paths.forEach((p, i) => {
+      if (!isThemeDefaultPathColor(p.color, oldRamp)) return
+      p.color = ramp[i]!
+      changed = true
+    })
+    lastAccent = accent
+    lastMode = mode
+    if (changed) {
+      persist()
+      renderAll(false)
+    }
+  }
+  new MutationObserver(syncPathTheme).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme', 'data-accent'],
+  })
 
   pathPanel = document.createElement('div')
   pathPanel.className = 'lk-paths'
@@ -2435,13 +3946,16 @@ async function boot(): Promise<void> {
 
   // 竖屏（底栏）与超宽（侧栏）两档：路径面板当抽屉用，默认收起来，
   // 由「路径」按钮就地展开；回到横屏/中窄那两档再摊开——那两档底栏按钮是隐藏的。
-  const drawerBands = [
-    window.matchMedia('(max-aspect-ratio: 1/1)'),
-    window.matchMedia('(min-aspect-ratio: 2/1)'),
-  ]
+  const portraitMq = window.matchMedia('(max-aspect-ratio: 1/1)')
+  let drawerMode = false
   let stowedByBand = false
   const syncPanelStow = (): void => {
-    if (drawerBands.some((m) => m.matches)) {
+    // 抽屉形态看【实际布局】而不是只看宽高比：超宽强制 topbar 后，
+    // 路径按钮回到播放条/顶栏，面板必须恢复常驻，不能继续被超宽规则藏着。
+    const nextDrawer = portraitMq.matches || getEffectiveLayout() === 'rail'
+    if (nextDrawer === drawerMode) return
+    drawerMode = nextDrawer
+    if (drawerMode) {
       if (!pathPanel.hidden) {
         pathPanel.hidden = true
         stowedByBand = true
@@ -2453,11 +3967,12 @@ async function boot(): Promise<void> {
   }
   syncPanelStow()
   window.addEventListener('resize', syncPanelStow)
-  for (const m of drawerBands) m.addEventListener('change', syncPanelStow)
+  window.addEventListener('lumi:layout-mode', syncPanelStow)
+  portraitMq.addEventListener('change', syncPanelStow)
 
   bar = createPlayerBar({
     shell,
-    storageKey: 'midee.float.link2d',
+    storageKey: 'lumiscore.float.link2d',
     getPlayer: () => player,
     togglePlay: () => void togglePlay(),
     seekFrac,
@@ -2497,7 +4012,10 @@ async function boot(): Promise<void> {
   svg!.addEventListener('click', onSvgClick)
   svg!.addEventListener('pointerdown', onSvgPointerDown)
   svg!.addEventListener('dblclick', onSvgDblClick)
-  if (sessionStorage.getItem('midee.midi')) void ensurePlayer()
+  svg!.addEventListener('pointermove', onErrorHover)
+  svg!.addEventListener('pointerleave', hideErrorTip)
+  window.addEventListener('pointerup', hideErrorTip, { passive: true })
+  if (sessionStorage.getItem('lumiscore.midi')) void ensurePlayer()
   dirtyWatch = true
 }
 void boot()

@@ -3,17 +3,19 @@
 //   右栏：格式下拉 + 导出内容/参数；底部「取消 / 导出」。
 // 本模块只负责 UI 与选项收集，真正的导出逻辑由 main.ts 通过 ExportApi 注入。
 // 视觉复用 shell 的 CSS 变量（--sh-*）与基础类（sh-modal / sh-btn）。
-import { buildExportShell, h } from '../shell/export-shell'
+import { buildExportShell, cycleTextButton, h } from '../shell/export-shell'
 import { t } from '../shell/i18n'
 import { createSelect } from '../shell/select'
-import { ASPECT_RATIOS, aspectById } from './aspect-ratio'
+import { hideUiSurface, showUiSurface } from '../shell/ui-mode'
+import { getDevicePolicy } from '../shared/device-capabilities'
+import { ASPECT_RATIOS, loadCustomAspect, ratioById, saveCustomAspect } from './aspect-ratio'
 
 export type ModelFormat = 'glb' | 'obj' | 'stl'
 export type VideoFps = 24 | 30 | 60
 export type VideoQuality = '720p' | '1080p' | '1440p' | '2160p'
 export type ExportKind = 'video' | 'model' | 'image' | 'project'
 
-/** 工程文件导出：勾选要打进 zip 的内容 */
+/** 工程文件导出：勾选要打进 zip 的内容（互斥组用循环文字按钮） */
 export interface ProjectExportOpts {
   /** 用户原始 MIDI（仅当导入时带原始 MIDI 才存在） */
   includeOrigMidi: boolean
@@ -29,24 +31,26 @@ export interface ProjectExportOpts {
   includeCam: boolean
   /** 时间设置（工具 ▾ → 时间：首尾留白/音画对齐） */
   includeTime: boolean
-  /** 已下载资源清单（重下链接） */
-  includeResources: boolean
+  /** 音色：不保存 / 外链重下 / 打包音色（CC-BY 署名随包） */
+  soundfont: 'none' | 'links' | 'bundle'
+  /** 音轨偏好（音色/音量/静音/自定义轨名） */
+  trackPrefs: boolean
+  /** 谱面视觉：编辑态（重渲染可续编）/ SVG（冻结 pathSvg + id-map 绑定） */
+  scoreMode: 'editable' | 'svg'
+  /** SVG 模式附带 score.text.json 文字回退记录 */
+  textFallback: boolean
 }
 
 /** 图片导出模式：raster = 位图（PNG/JPEG/WebP…，浏览器原生编码）；vector = 矢量 SVG */
 export type ImageMode = 'raster' | 'vector'
-export type SvgRenderMode = 'wireframe' | 'filled' | 'both'
 export type SvgFillSource = 'material' | 'solid' | 'none'
 export type SvgBackground = 'transparent' | 'solid' | 'scene'
 
 /** 矢量 SVG 导出的高自由度设置 */
 export interface SvgExportOpts {
-  /** 渲染风格：线框 / 填充 / 线框+填充 */
-  renderMode: SvgRenderMode
   includeModel: boolean // 谱面（音符立体层）
   includePaths: boolean // 小球轨迹路径线
-  includeBalls: boolean // 小球
-  includeTrails: boolean // 拖尾
+  includeBalls: boolean // 小球与拖尾
   includeBackground: boolean // 背景（地面/背板/水面）
   includeHelpers: boolean // 辅助线/参考线
   /** 线条颜色（线框/描边用） */
@@ -67,7 +71,6 @@ export type SvgIncludeKey =
   | 'includeModel'
   | 'includePaths'
   | 'includeBalls'
-  | 'includeTrails'
   | 'includeBackground'
   | 'includeHelpers'
 
@@ -177,6 +180,7 @@ export function openExportModal(api: ExportApi): void {
   }
   modal = buildModal(api)
   document.body.append(modal)
+  showUiSurface(modal)
 }
 
 /** 颜色拾取控件 */
@@ -205,7 +209,14 @@ function numberInput(
   input.max = String(max)
   input.step = String(step)
   input.value = String(value)
-  input.addEventListener('input', () => onChange(Number(input.value)))
+  input.addEventListener('input', () => {
+    if (!input.value.trim()) return
+    const next = Number(input.value)
+    if (!Number.isFinite(next)) return
+    const clamped = Math.max(min, Math.min(max, next))
+    if (clamped !== next) input.value = String(clamped)
+    onChange(clamped)
+  })
   return input
 }
 
@@ -258,12 +269,10 @@ function buildModal(api: ExportApi): HTMLElement {
       dpi: 192,
       ratio: 'source',
       svg: {
-        renderMode: 'both',
         includeModel: true,
         includePaths: true,
         includeBalls: true,
-        includeTrails: false,
-        includeBackground: true,
+        includeBackground: false,
         includeHelpers: false,
         strokeColor: '#1a1a1a',
         strokeWidth: 1,
@@ -275,7 +284,7 @@ function buildModal(api: ExportApi): HTMLElement {
         height: 1080,
       },
     },
-    project: { includeOrigMidi: true, includeMidi: true, includeXml: true, includeConfig: true, includePrefs: true, includeCam: true, includeTime: true, includeResources: true },
+    project: { includeOrigMidi: true, includeMidi: true, includeXml: true, includeConfig: true, includePrefs: true, includeCam: true, includeTime: true, soundfont: 'links', trackPrefs: true, scoreMode: 'editable', textFallback: true },
     exporting: false,
   }
 
@@ -342,9 +351,14 @@ function buildModal(api: ExportApi): HTMLElement {
       modal = null
       abortRunning = null
     }
+    hideUiSurface(wrap)
     wrap.remove()
   }
   closeBtn.addEventListener('click', close)
+  wrap.addEventListener('cancel', (e) => {
+    e.preventDefault()
+    close()
+  })
   wrap.addEventListener('click', (e) => {
     if (e.target === wrap) close()
   })
@@ -422,7 +436,7 @@ function buildModal(api: ExportApi): HTMLElement {
       progFill.style.width = '100%'
       finished = true
       autoClose = window.setTimeout(() => {
-        if (finished) close()
+        if (finished && modal === wrap) close()
       }, 1200)
     } catch (err) {
       const aborted = /cancel|abort/i.test((err as Error)?.name ?? '')
@@ -511,26 +525,32 @@ function buildModal(api: ExportApi): HTMLElement {
     )
     box.append(row(t('ex.row.audio'), audioSel))
 
-    // 帧率（最高 60，低性能自动降级）
+    const policy = getDevicePolicy()
+    const fpsOptions = [
+      { value: '24' as const, label: '24 fps' },
+      { value: '30' as const, label: '30 fps' },
+      { value: '60' as const, label: '60 fps', tag: t('ex.tag.highPerf') },
+    ].filter((item) => Number(item.value) <= policy.exportMaxFps)
+    if (!fpsOptions.some((item) => Number(item.value) === state.video.fps))
+      state.video.fps = Number(fpsOptions[fpsOptions.length - 1]!.value) as VideoFps
     const fpsSel = selectFrom(
-      [
-        { value: '24' as const, label: '24 fps' },
-        { value: '30' as const, label: '30 fps' },
-        { value: '60' as const, label: '60 fps', tag: t('ex.tag.highPerf') },
-      ],
+      fpsOptions,
       String(state.video.fps) as '24' | '30' | '60',
       (v) => (state.video.fps = Number(v) as VideoFps),
     )
     box.append(row(t('ex.row.fps'), fpsSel))
 
-    // 画质（最高 4K，低性能自动降级）
+    const qualityHeight = { '720p': 720, '1080p': 1080, '1440p': 1440, '2160p': 2160 } as const
+    const qualityOptions = [
+      { value: '720p' as const, label: t('ex.quality.720p') },
+      { value: '1080p' as const, label: t('ex.quality.1080p') },
+      { value: '1440p' as const, label: '2K QHD' },
+      { value: '2160p' as const, label: t('ex.quality.2160p'), tag: t('ex.tag.highPerf') },
+    ].filter((item) => qualityHeight[item.value] <= policy.exportMaxHeight)
+    if (!qualityOptions.some((item) => item.value === state.video.quality))
+      state.video.quality = qualityOptions[qualityOptions.length - 1]!.value
     const qSel = selectFrom(
-      [
-        { value: '720p' as const, label: t('ex.quality.720p') },
-        { value: '1080p' as const, label: t('ex.quality.1080p') },
-        { value: '1440p' as const, label: '2K QHD' },
-        { value: '2160p' as const, label: t('ex.quality.2160p'), tag: t('ex.tag.highPerf') },
-      ],
+      qualityOptions,
       state.video.quality,
       (v) => (state.video.quality = v),
     )
@@ -541,6 +561,7 @@ function buildModal(api: ExportApi): HTMLElement {
       [
         { value: 'source', label: t('ex.ratio.source') },
         ...ASPECT_RATIOS.map((r) => ({ value: r.id, label: r.id })),
+        { value: 'custom', label: t('aspect.custom') },
       ],
       state.video.ratio,
       (v) => (state.video.ratio = v),
@@ -643,6 +664,7 @@ function buildModal(api: ExportApi): HTMLElement {
         [
           { value: 'source', label: t('ex.ratio.source') },
           ...ASPECT_RATIOS.map((r) => ({ value: r.id, label: r.id })),
+        { value: 'custom', label: t('aspect.custom') },
         ],
         state.image.ratio,
         (v) => {
@@ -661,26 +683,15 @@ function buildModal(api: ExportApi): HTMLElement {
       wip.textContent = t('ex.svgWip')
       box.append(wip)
       box.append(sectionTitle(t('ex.sec.svgRender')))
-      const rmSel = selectFrom<SvgRenderMode>(
-        [
-          { value: 'wireframe', label: t('ex.svg.wireframe') },
-          { value: 'filled', label: t('ex.svg.filled') },
-          { value: 'both', label: t('ex.svg.both') },
-        ],
-        state.image.svg.renderMode,
-        (v) => {
-          state.image.svg.renderMode = v
-          schedulePreview()
-        },
-      )
-      box.append(row(t('ex.svg.renderMode'), rmSel))
+      const outlineNote = h('div', 'ex-note')
+      outlineNote.textContent = t('ex.svg.outlineMode')
+      box.append(outlineNote)
 
       box.append(sectionTitle(t('ex.sec.content')))
       const checks: Array<{ key: SvgIncludeKey; labelKey: string }> = [
         { key: 'includeModel', labelKey: 'ex.inc.model' },
         { key: 'includePaths', labelKey: 'ex.inc.paths' },
-        { key: 'includeBalls', labelKey: 'ex.inc.balls' },
-        { key: 'includeTrails', labelKey: 'ex.inc.trails' },
+        { key: 'includeBalls', labelKey: 'ex.inc.ballsTrails' },
         { key: 'includeBackground', labelKey: 'ex.inc.background' },
         { key: 'includeHelpers', labelKey: 'ex.inc.helpers' },
       ]
@@ -776,6 +787,7 @@ function buildModal(api: ExportApi): HTMLElement {
         [
           { value: 'source', label: t('ex.ratio.source') },
           ...ASPECT_RATIOS.map((r) => ({ value: r.id, label: r.id })),
+        { value: 'custom', label: t('aspect.custom') },
         ],
         state.image.ratio,
         (v) => {
@@ -804,6 +816,20 @@ function buildModal(api: ExportApi): HTMLElement {
           }),
         ),
       )
+      if (state.image.ratio === 'custom') {
+        const custom = loadCustomAspect()
+        const wInput = numberInput(custom.w, 1, 100000, 1, () => undefined) as HTMLInputElement
+        const hInput = numberInput(custom.h, 1, 100000, 1, () => undefined) as HTMLInputElement
+        const commit = (): void => {
+          saveCustomAspect({ w: Number(wInput.value), h: Number(hInput.value) })
+          applyRatioToSvgSize()
+          syncRight()
+          schedulePreview()
+        }
+        wInput.addEventListener('change', commit)
+        hInput.addEventListener('change', commit)
+        box.append(row(t('ex.svg.customRatio'), wInput), row(t('ex.svg.customRatioH'), hInput))
+      }
 
       const note = h('div', 'ex-note')
       note.textContent = t('ex.svgNote')
@@ -824,35 +850,88 @@ function buildModal(api: ExportApi): HTMLElement {
     )
     box.append(sectionTitle(t('ex.sec.content')))
 
-    const hasOrig = !!sessionStorage.getItem('midee.midiOrig')
+    const hasOrig = !!sessionStorage.getItem('lumiscore.midiOrig')
     const items: Array<{
       key: keyof ProjectExportOpts
       labelKey: string
       supported: boolean
     }> = [
-      { key: 'includeXml', labelKey: 'ex.inc.xml', supported: !!sessionStorage.getItem('midee.xml') },
-      { key: 'includeMidi', labelKey: 'ex.inc.midi', supported: !!sessionStorage.getItem('midee.midi') },
+      { key: 'includeXml', labelKey: 'ex.inc.xml', supported: !!sessionStorage.getItem('lumiscore.xml') },
+      { key: 'includeMidi', labelKey: 'ex.inc.midi', supported: !!sessionStorage.getItem('lumiscore.midi') },
       { key: 'includeOrigMidi', labelKey: 'ex.inc.origMidi', supported: hasOrig },
       { key: 'includeConfig', labelKey: 'ex.inc.config', supported: true },
       { key: 'includePrefs', labelKey: 'ex.inc.prefs', supported: true },
       { key: 'includeCam', labelKey: 'ex.inc.cam', supported: true },
       { key: 'includeTime', labelKey: 'ex.inc.time', supported: true },
-      { key: 'includeResources', labelKey: 'ex.inc.resources', supported: true },
     ]
     for (const it of items) {
       const lab = h('label', 'ex-check' + (it.supported ? '' : ' ex-check--off'))
       const input = h('input') as HTMLInputElement
       input.type = 'checkbox'
-      input.checked = state.project[it.key] && it.supported
+      input.checked = state.project[it.key] as boolean && it.supported
       input.disabled = !it.supported
       input.addEventListener('change', () => {
-        state.project[it.key] = input.checked
+        state.project[it.key] = input.checked as never
       })
       const span = h('span')
       span.textContent = `${t(it.labelKey)}${it.supported ? '' : t('ex.unsupported')}`
       lab.append(input, span)
       box.append(lab)
     }
+
+    // 互斥组：循环文字按钮（与第二/三页工程导出弹窗同一套口径）
+    const hasSvg = !!sessionStorage.getItem('lumiscore.pathSvg')
+    const fbBtn = cycleTextButton(
+      [
+        { value: 'on' as const, label: t('ex.tf.on') },
+        { value: 'off' as const, label: t('ex.tf.off') },
+      ],
+      state.project.textFallback ? 'on' : 'off',
+      (v) => (state.project.textFallback = v === 'on'),
+    )
+    fbBtn.classList.toggle('ex-cycle--off', state.project.scoreMode !== 'svg')
+    box.append(
+      row(
+        t('ex.row.soundfont'),
+        cycleTextButton(
+          [
+            { value: 'none' as const, label: t('ex.sf.none') },
+            { value: 'links' as const, label: t('ex.sf.links') },
+            { value: 'bundle' as const, label: t('ex.sf.bundle') },
+          ],
+          state.project.soundfont,
+          (v) => (state.project.soundfont = v),
+        ),
+      ),
+      row(
+        t('ex.row.trackPrefs'),
+        cycleTextButton(
+          [
+            { value: 'on' as const, label: t('ex.tp.on') },
+            { value: 'off' as const, label: t('ex.tp.off') },
+          ],
+          state.project.trackPrefs ? 'on' : 'off',
+          (v) => (state.project.trackPrefs = v === 'on'),
+        ),
+      ),
+      row(
+        t('ex.row.scoreMode'),
+        !hasSvg
+          ? cycleTextButton([{ value: 'editable' as const, label: t('ex.score.editable') }], 'editable', () => undefined, true)
+          : cycleTextButton(
+              [
+                { value: 'editable' as const, label: t('ex.score.editable') },
+                { value: 'svg' as const, label: t('ex.score.svg') },
+              ],
+              state.project.scoreMode,
+              (v) => {
+                state.project.scoreMode = v
+                fbBtn.classList.toggle('ex-cycle--off', v !== 'svg')
+              },
+            ),
+      ),
+      row(t('ex.row.textFb'), fbBtn),
+    )
 
     const note = h('div', 'ex-note')
     note.textContent = t('ex.projectNote')
@@ -938,12 +1017,12 @@ function buildModal(api: ExportApi): HTMLElement {
   syncKind()
   syncRight()
 
-  // 切换比例时给矢量模式一个默认输出尺寸（基准宽 1920，按比例算高）
+  // 比例决定默认尺寸；用户随后可独立修改宽高，导出时不再强制覆盖。
   function applyRatioToSvgSize(): void {
-    const r = aspectById(state.image.ratio)
-    if (r) {
+    const ratio = ratioById(state.image.ratio)
+    if (ratio !== null && Number.isFinite(ratio) && ratio > 0) {
       state.image.svg.width = 1920
-      state.image.svg.height = Math.max(100, Math.round(1920 / r.ratio))
+      state.image.svg.height = Math.max(100, Math.min(8000, Math.round(1920 / ratio)))
     }
   }
 

@@ -26,7 +26,7 @@ export class WaterSurface {
   private segZ: number
   private amp: number
   private maxAmp: number
-  private time = 0
+  private phase = 0
   private speed = 0.6
   private waveLength = 1.4
   enabled = true
@@ -57,9 +57,21 @@ export class WaterSurface {
   /** 波幅（钳制在上限内，绝不超过乐谱浮起高度） */
   setAmplitude(a: number): void {
     this.amp = Math.max(0, Math.min(this.maxAmp, a))
+    this.writeGeometry()
   }
   setSpeed(v: number): void { this.speed = Math.max(0, v) }
-  setWaveLength(v: number): void { this.waveLength = Math.max(0.2, v) }
+  setWaveLength(v: number): void {
+    this.waveLength = Math.max(0.2, v)
+    this.writeGeometry()
+  }
+  getPhase(): number { return this.phase }
+  setPhase(phase: number): void {
+    this.phase = Number.isFinite(phase) ? phase : 0
+    this.writeGeometry()
+  }
+  getRenderTarget(): THREE.WebGLRenderTarget | null {
+    return (this.mesh as unknown as { getRenderTarget?: () => THREE.WebGLRenderTarget }).getRenderTarget?.() ?? null
+  }
   setColor(hex: number): void {
     const mat = this.mesh.material as THREE.ShaderMaterial
     (mat.uniforms.color!.value as THREE.Color).setHex(hex)
@@ -67,6 +79,7 @@ export class WaterSurface {
   setVisible(v: boolean): void {
     this.enabled = v
     this.mesh.visible = v
+    this.writeGeometry()
   }
   /** 水面跟随相机焦点平移（只铺焦点周围区域，省反射渲染面积） */
   setCenterX(x: number): void {
@@ -74,21 +87,22 @@ export class WaterSurface {
   }
 
   update(dt: number): void {
+    this.setPhase(this.phase + dt * this.speed)
+  }
+
+  private writeGeometry(): void {
     if (!this.enabled || this.amp <= 0) return
-    this.time += dt * this.speed
     const pos = this.mesh.geometry.attributes.position as THREE.BufferAttribute
     const arr = pos.array as Float32Array
     const k = (Math.PI * 2) / this.waveLength
     for (let i = 0; i < arr.length; i += 3) {
       const lx = this.base[i]!
       const ly = this.base[i + 1]!
-      // 两个方向的行波叠加，幅度钳在 ±amp（amp≤乐谱浮起高度）
       arr[i + 2] =
-        Math.sin(lx * k + this.time) * this.amp * 0.6 +
-        Math.cos(ly * k * 0.7 - this.time * 1.3) * this.amp * 0.4
+        Math.sin(lx * k + this.phase) * this.amp * 0.6 +
+        Math.cos(ly * k * 0.7 - this.phase * 1.3) * this.amp * 0.4
     }
     pos.needsUpdate = true
-    // 反射投影随波浪走，不需要 computeVertexNormals（纯反射平面无光照）
   }
 
   dispose(): void {

@@ -3,10 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <script>
+    // 一次性旧偏好迁移：midee.* → lumiscore.*（新键优先，随后删除旧键）。
+    try{(function(){for(const st of [localStorage,sessionStorage]){for(let i=st.length-1;i>=0;i--){const k=st.key(i);if(k&&k.startsWith('midee.')){const nk='lumiscore.'+k.slice(6);if(st.getItem(nk)===null){const v=st.getItem(k);if(v!==null)st.setItem(nk,v)}st.removeItem(k)}}}})()}catch(e){}
+  </script>
   <title>星跃谱 LumiScore · 2D 乐谱检查</title>
   <meta name="color-scheme" content="light dark" />
   <link rel="icon" type="image/svg+xml" href="../../icons/lumiscore-favicon.svg" />
   <link rel="stylesheet" href="../../shell-theme.css" />
+  <script src="../../runtime-notice.js"></script>
   <!-- 首屏这几件事必须内联（外链脚本和模块都要等整张依赖图下载求值完才执行）：
        ① 主题/动效偏好：原来要等 JS 才写 data-theme，暗色用户必然先白闪一下再转暗；
        ② data-boot='1'：让 public/shell-theme.css 里的令牌副本先顶着首帧，
@@ -21,19 +26,26 @@
       var root = document.documentElement
       root.dataset.boot = '1'
       try {
-        var tm = localStorage.getItem('midee.theme') || 'system'
+        var tm = localStorage.getItem('lumiscore.theme') || 'system'
         root.dataset.theme =
           tm === 'dark' || (tm === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
             ? 'dark'
             : 'light'
-        root.dataset.motion = localStorage.getItem('midee.motion') === 'reduced' ? 'reduced' : 'full'
+        var accent = localStorage.getItem('lumiscore.accent')
+        var accentMap = { blue: 'dailan', purple: 'jinzi', green: 'zhuqing', orange: 'hupo', rose: 'yanzhi', cyan: 'canglang' }
+        if (accent && !/^(zhusha|hupo|qiuxiang|zhuqing|canglang|dailan|jinzi|yanzhi|xuanmo)$/.test(accent)) {
+          accent = accentMap[accent] || 'dailan'
+          localStorage.setItem('lumiscore.accent', accent)
+        }
+        root.dataset.accent = accent || 'dailan'
+        root.dataset.motion = localStorage.getItem('lumiscore.motion') === 'reduced' ? 'reduced' : 'full'
       } catch (e) {
         /* 隐私模式读不到 localStorage：按默认亮色 */
       }
       // 看门狗跑在模块图之前，没法 import i18n：就地按持久化语言挑一份极简词表
       var zh = false
       try {
-        var savedLocale = localStorage.getItem('midee.locale')
+        var savedLocale = localStorage.getItem('lumiscore.locale')
         zh = savedLocale
           ? savedLocale.indexOf('zh') === 0
           : (navigator.language || '').indexOf('zh') === 0
@@ -56,53 +68,26 @@
         return !!(e && e.message && (!e.target || e.target === window))
       }
       function show(reason) {
-        if (box || root.dataset.topbar === 'expanded') return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail'
-        box.setAttribute('role', 'alert')
-        box.textContent = L.head + (reason ? L.sep + reason : '') + L.tail
-        var btn = document.createElement('button')
-        btn.type = 'button'
-        btn.textContent = L.retry
-        btn.addEventListener('click', function () {
-          location.reload()
+        if (box || root.dataset.topbar === 'expanded' || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.head + (reason ? L.sep + reason : '') + L.tail,
+          actions: [{ label: L.retry, primary: true, onClick: function () { location.reload() } }],
         })
-        box.appendChild(btn)
-        document.body.appendChild(box)
       }
       // 装配中断专用：不看 topbar，把错误原文摊开，给「重新加载」和「暂不处理」两个出口
       function showAsm() {
-        if (asm.ready || asm.hushed || box) return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail lumi-bootfail--asm'
-        box.setAttribute('role', 'alert')
-        var p = document.createElement('div')
-        p.textContent = L.asm
-        box.appendChild(p)
-        if (asm.err) {
-          var d = document.createElement('div')
-          d.className = 'lumi-bootfail__err'
-          d.textContent = asm.err
-          box.appendChild(d)
-        }
-        var r = document.createElement('button')
-        r.type = 'button'
-        r.textContent = L.retry
-        r.addEventListener('click', function () {
-          location.reload()
+        if (asm.ready || asm.hushed || box || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.asm,
+          detail: asm.err,
+          tone: 'warning',
+          actions: [
+            { label: L.retry, primary: true, onClick: function () { location.reload() } },
+            { label: L.ignore, onClick: function () { asm.hushed = true; box = null } },
+          ],
         })
-        var x = document.createElement('button')
-        x.type = 'button'
-        x.className = 'lumi-bootfail__x'
-        x.textContent = L.ignore
-        x.addEventListener('click', function () {
-          // 记下「暂不处理」：15s 那条兜底定时器不能再把横幅弹回来
-          asm.hushed = true
-          box.remove()
-          box = null
-        })
-        box.append(r, x)
-        document.body.appendChild(box)
       }
       // 报错先宽限 1.5s：无关资源 404 不该抢先把人吓一跳，外壳正常挂上就一笔勾销；
       // 装配未完成时的脚本错误就是真凶，不等。
@@ -186,17 +171,63 @@
     /* 乐谱区：无限画布，固定白底（不跟随深色模式）；黑底白谱由 body.dark2d 切换 */
     #score {
       position: fixed;
-      inset: var(--sh-topbar-h) calc(var(--sh-side-inset) + var(--sh-dock-right, 0px)) 30px var(--sh-dock-left, 0px);
+      inset: var(--sh-dock-top, var(--sh-topbar-h)) calc(var(--sh-side-inset) + var(--sh-dock-right, 0px)) 30px var(--sh-dock-left, 0px);
       overflow: auto;
       background: #fff;
       transition: top var(--sh-dur) var(--sh-ease);
     }
     body.dark2d #score {
-      background: #14161a;
+      background: var(--sh-score-bg, #14161a);
     }
-    body.dark2d #scoreInner svg :is(path, rect, circle, ellipse, line, polyline, polygon, text, use) {
-      fill: #f0f2f5 !important;
-      stroke: #f0f2f5 !important;
+    /* 黑底白谱：乐谱本体反白；所有交互选框/手柄/光标不参与反白，
+       统一使用当前主题色（浅色模式下的白底谱同样走下面的 light 分支）。 */
+    body.dark2d #scoreInner svg :is(path, rect, circle, ellipse, line, polyline, polygon, text, use):not(
+      [class*='md-sel'], [class*='md-sel'] *, [class*='md-marquee'], [class*='md-marquee'] *
+    ) {
+      fill: var(--sh-score-ink, #f0f2f5) !important;
+      stroke: var(--sh-score-ink, #f0f2f5) !important;
+    }
+    :root {
+      /* 白底谱上的主题强调色由 shell-theme 的 --sh-score-accent 提供：
+         固定取该主题浅色版的「填充上文字」深色，深色界面下也不会变浅。 */
+      --sh-score-bg: #ffffff;
+      --sh-score-ink: #141922;
+      --sh-score-muted: #5d6673;
+      --sh-score-handle-border: #ffffff;
+    }
+    :root[data-theme='dark'] {
+      /* 深色界面但未开黑底白谱：纸面仍是白色，仍用浅色版深主题色 */
+      --sh-score-bg: #ffffff;
+      --sh-score-ink: #141922;
+      --sh-score-muted: #5d6673;
+      --sh-score-handle-border: #ffffff;
+    }
+    body.dark2d {
+      --sh-score-accent: var(--sh-accent);
+      --sh-score-bg: #14161a;
+      --sh-score-ink: #f0f2f5;
+      --sh-score-muted: #aeb6c2;
+      --sh-score-handle-border: #14161a;
+    }
+    /* 选字虚线框：加粗到 2.5px，颜色随纸面明暗取对应主题色阶；
+       锁定结构（音符/小节线）的红色禁止提示保留为危险色。 */
+    #scoreInner svg .md-edit.md-drag:hover,
+    #scoreInner svg .md-freetext.md-drag:hover {
+      outline: 2.5px dashed var(--sh-score-accent);
+      outline-offset: 3px;
+    }
+    #scoreInner svg .md-marquee-hit {
+      outline: 2.5px dashed var(--sh-score-accent) !important;
+      outline-offset: 2px;
+    }
+    #scoreInner svg .md-sel {
+      outline: 2.5px dashed var(--sh-score-accent) !important;
+      outline-offset: 2px;
+      filter: drop-shadow(0 0 3px color-mix(in srgb, var(--sh-score-accent) 55%, transparent));
+    }
+    #scoreInner svg .md-sel :is(path, use, rect, circle, ellipse, polygon, polyline, text) {
+      fill: var(--sh-score-accent) !important;
+      stroke: var(--sh-score-accent) !important;
     }
     :root[data-topbar='collapsed'] #score {
       top: 0;
@@ -218,7 +249,7 @@
       font-size: 16px;
       font-weight: 650;
       letter-spacing: -0.01em;
-      color: #141922;
+      color: var(--sh-score-ink);
       line-height: 1.4;
     }
     #scoreTitle[hidden] {
@@ -227,12 +258,12 @@
     #scoreTitle .sep {
       margin: 0 6px;
       font-weight: 400;
-      color: #69727f;
+      color: var(--sh-score-muted);
     }
     #scoreTitle .author {
       font-weight: 400;
       font-size: 14px;
-      color: #69727f;
+      color: var(--sh-score-muted);
     }
 
     #scoreInner svg {
@@ -248,7 +279,7 @@
       touch-action: none;
     }
     #scoreInner svg .md-drag:hover {
-      outline: 1px dashed color-mix(in srgb, var(--sh-accent) 55%, transparent);
+      outline: 2.5px dashed var(--sh-score-accent);
       outline-offset: 3px;
     }
     /* 结构锚点（音符/小节线）：锁定，仅提示不可拖 */
@@ -262,9 +293,9 @@
       width: 12px;
       height: 12px;
       border-radius: 3px;
-      background: var(--sh-accent);
-      border: 2px solid #fff;
-      box-shadow: 0 0 4px color-mix(in srgb, var(--sh-accent) 70%, transparent);
+      background: var(--sh-score-accent);
+      border: 2px solid var(--sh-score-handle-border);
+      box-shadow: 0 0 4px color-mix(in srgb, var(--sh-score-accent) 70%, transparent);
       cursor: nwse-resize;
       z-index: 70;
       touch-action: none;
@@ -284,39 +315,70 @@
       touch-action: pan-x pan-y;
     }
     #scoreInner svg .md-lock:hover {
-      outline: 1px dashed color-mix(in srgb, var(--sh-danger) 50%, transparent);
+      outline: 2px dashed color-mix(in srgb, var(--sh-danger) 55%, transparent);
       outline-offset: 2px;
     }
+    .md-render-error {
+      position: fixed; left: 50%; top: 50%; z-index: 80; transform: translate(-50%, -50%);
+      width: min(460px, calc(100vw - 32px)); padding: 18px 20px;
+      border: 1px solid var(--sh-danger); border-radius: 12px;
+      background: var(--sh-surface); color: var(--sh-text);
+      box-shadow: var(--sh-shadow-2); line-height: 1.6; text-align: center;
+    }
+    .md-render-error[hidden] { display: none; }
+    .md-render-error p { margin: 0 0 14px; }
+    /* 触屏/笔的显式编辑入口：鼠标隐藏，避免遮挡谱面 */
+    #editTools {
+      position: fixed;
+      right: 14px;
+      top: calc(var(--sh-topbar-h, 52px) + 12px);
+      z-index: 45;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #editTools button {
+      min-width: 44px;
+      min-height: 44px;
+      padding: 0 12px;
+      border: 1px solid var(--sh-border);
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--sh-surface) 94%, transparent);
+      color: var(--sh-text);
+      box-shadow: var(--sh-shadow-2);
+      font: inherit;
+      font-size: 13px;
+      touch-action: manipulation;
+    }
+    #editTools button[aria-pressed='true'] {
+      border-color: var(--sh-accent);
+      background: var(--sh-accent-soft);
+      color: var(--sh-accent);
+    }
+    @media (pointer: coarse), (pointer: none) {
+      #editTools { display: flex; }
+    }
+    #scoreInner.md-marquee-mode,
+    #scoreInner.md-marquee-mode svg,
+    #scoreInner.md-marquee-mode svg * { touch-action: none; }
+
     /* 框选矩形 */
     .md-marquee {
       position: fixed;
       z-index: 60;
-      border: 1px solid color-mix(in srgb, var(--sh-accent) 90%, transparent);
-      background: color-mix(in srgb, var(--sh-accent) 8%, transparent);
+      border: 1.5px solid var(--sh-score-accent);
+      background: color-mix(in srgb, var(--sh-score-accent) 8%, transparent);
       pointer-events: none;
-    }
-    #scoreInner svg .md-marquee-hit {
-      outline: 1.5px dashed color-mix(in srgb, var(--sh-accent) 80%, transparent);
-      outline-offset: 2px;
     }
     #scoreInner svg .md-drag.is-dragging {
       cursor: grabbing;
-      outline: 1.5px solid color-mix(in srgb, var(--sh-accent) 90%, transparent);
+      outline: 2.5px solid var(--sh-score-accent);
       outline-offset: 3px;
     }
 
     /* 可点选元素（非音符、非五线谱） */
     #scoreInner svg .md-edit {
       cursor: pointer;
-    }
-    #scoreInner svg .md-sel {
-      outline: 2px solid var(--sh-accent);
-      outline-offset: 2px;
-      filter: drop-shadow(0 0 3px var(--sh-accent));
-    }
-    #scoreInner svg .md-sel :is(path, use, rect, circle, ellipse, polygon, polyline, text) {
-      fill: var(--sh-accent) !important;
-      stroke: var(--sh-accent) !important;
     }
     #scoreInner svg .md-hidden {
       display: none !important;
@@ -327,8 +389,8 @@
       position: absolute;
       top: 0;
       width: 2px;
-      background: var(--sh-accent);
-      box-shadow: 0 0 8px color-mix(in srgb, var(--sh-accent) 55%, transparent);
+      background: var(--sh-score-accent);
+      box-shadow: 0 0 8px color-mix(in srgb, var(--sh-score-accent) 55%, transparent);
       pointer-events: none;
       z-index: 4;
     }
@@ -339,15 +401,36 @@
       width: 12px;
       height: 12px;
       border-radius: 50%;
-      background: var(--sh-accent);
-      border: 2px solid #fff;
-      box-shadow: 0 0 6px color-mix(in srgb, var(--sh-accent) 70%, transparent);
+      background: var(--sh-score-accent);
+      border: 2px solid var(--sh-score-handle-border);
+      box-shadow: 0 0 6px color-mix(in srgb, var(--sh-score-accent) 70%, transparent);
       pointer-events: auto;
       cursor: ew-resize;
       touch-action: none;
     }
+    #cursorDot::before {
+      content: '';
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 32px;
+      height: 32px;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+    }
     #cursorDot.is-dragging {
       transform: scale(1.25);
+    }
+    @media (pointer: coarse) {
+      #cursorDot {
+        width: 16px;
+        height: 16px;
+        left: -8px;
+      }
+      #cursorDot::before {
+        width: 44px;
+        height: 44px;
+      }
     }
     #cursor[hidden] {
       display: none;
@@ -359,10 +442,10 @@
       z-index: 80;
       margin: 0;
       padding: 1px 4px;
-      border: 1.5px solid var(--sh-accent);
+      border: 1.5px solid var(--sh-score-accent);
       border-radius: 6px;
-      background: #fff;
-      color: #141922;
+      background: var(--sh-score-bg);
+      color: var(--sh-score-ink);
       font: inherit;
       box-shadow: 0 4px 14px rgba(16, 24, 40, 0.18);
     }
@@ -375,9 +458,11 @@
       flex-direction: column;
       gap: 3px;
       padding: 3px;
-      background: rgba(22, 26, 34, 0.94);
+      background: color-mix(in srgb, var(--sh-surface) 96%, transparent);
+      border: 1px solid var(--sh-border);
       border-radius: 9px;
-      box-shadow: 0 6px 18px rgba(10, 14, 22, 0.3);
+      box-shadow: var(--sh-shadow-2);
+      backdrop-filter: blur(10px);
     }
     .md-editpop[hidden] { display: none; }
     .md-editpop-row {
@@ -388,7 +473,7 @@
     .md-editpop button {
       border: 0;
       background: transparent;
-      color: #fff;
+      color: var(--sh-text);
       font: inherit;
       font-size: 12px;
       padding: 4px 9px;
@@ -397,10 +482,12 @@
       white-space: nowrap;
     }
     .md-editpop button:hover {
-      background: rgba(255, 255, 255, 0.16);
+      background: var(--sh-surface-2);
+      color: var(--sh-accent-on-soft);
     }
     .md-editpop button.is-danger:hover {
-      background: rgba(214, 60, 60, 0.9);
+      background: var(--sh-danger);
+      color: var(--sh-on-danger);
     }
     /* 字体下拉：外壳自绘的 .sh-select（原生 <select> 的弹层在触屏上是系统 UI）。
        按钮落在本条 HUD 里要跟着暗色底走，所以显式覆盖主题令牌；
@@ -414,25 +501,25 @@
       width: 100%;
       height: 26px;
       padding: 0 6px;
-      border: 1px solid rgba(255, 255, 255, 0.22);
+      border: 1px solid var(--sh-border);
       border-radius: 6px;
-      background: rgba(255, 255, 255, 0.1);
-      color: #fff;
+      background: var(--sh-surface-2);
+      color: var(--sh-text);
       font: inherit;
       font-size: 12px;
       cursor: pointer;
       outline: none;
     }
     .md-editpop .sh-select:hover {
-      background: rgba(255, 255, 255, 0.18);
-      border-color: rgba(255, 255, 255, 0.22);
+      background: var(--sh-surface-3);
+      border-color: var(--sh-accent);
     }
     .md-editpop .sh-select:focus-visible,
     .md-editpop .sh-select.is-open {
-      border-color: rgba(120, 190, 255, 0.9);
+      border-color: var(--sh-accent);
     }
     .md-editpop .sh-select__caret {
-      color: rgba(255, 255, 255, 0.7);
+      color: var(--sh-faint);
     }
     .md-editpop [hidden] { display: none; }
 
@@ -545,9 +632,17 @@
       }
       #score::-webkit-scrollbar { display: none; }
     }
+    @media (min-aspect-ratio: 2/1) {
+      /* 超宽（包括强制 topbar）的播放条仍浮在左下角，状态行必须上移避让。 */
+      #statusbar { bottom: calc(var(--sh-dock-bottom, 44px) + 4px); }
+    }
     @media (max-aspect-ratio: 1/1) {
       /* 竖屏底栏是停靠的播放条：状态条和拖动条都抬到它上方 */
       #statusbar { bottom: calc(var(--sh-dock-bottom, 84px) + 4px); }
+    }
+    /* 强制 rail 的普通横屏也使用底部横铺播放条，状态行同样上移避让。 */
+    html[data-effective-layout='rail'] #statusbar {
+      bottom: calc(var(--sh-dock-bottom, 44px) + 4px);
     }
 
     @media (max-width: 640px) {
@@ -563,6 +658,11 @@
       </div>
       <div id="cursor" hidden><span id="cursorDot"></span></div>
     </div>
+  </div>
+
+  <div id="editTools" role="toolbar" aria-label="触屏编辑工具">
+    <button type="button" data-tool="text" aria-pressed="false" data-i18n="p2.tool.text">文字</button>
+    <button type="button" data-tool="marquee" aria-pressed="false" data-i18n="p2.tool.marquee">框选</button>
   </div>
 
   <div id="statusbar">

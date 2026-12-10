@@ -1,6 +1,6 @@
 // ── 唯一事件源（score/midiEvents） ───────────────────────────
 // 「单事件源」原则：第三页与第五页的音符时间必须来自同一份解析结果——
-// 标准 MIDI `midee.midi`（@tonejs/midi 解析，时间单位秒）。任何页面不得再
+// 标准 MIDI `lumiscore.midi`（@tonejs/midi 解析，时间单位秒）。任何页面不得再
 // 自行解析 MIDI / 使用 Verovio timemap 之类第二份时间源。
 import { Midi } from "@tonejs/midi";
 
@@ -12,7 +12,7 @@ export interface PlayEvent {
 	channel: number; // 有音符的轨的索引（点亮颜色 trackColors[channel]）
 }
 
-/** 从 midee.midi(base64) 解析事件流；失败返回 []（上层可回退 XML 提取） */
+/** 从 lumiscore.midi(base64) 解析事件流；失败返回 []（上层可回退 XML 提取） */
 export function parseMidiEvents(b64: string | null): PlayEvent[] {
 	if (!b64) return [];
 	try {

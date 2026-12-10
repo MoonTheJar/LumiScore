@@ -12,7 +12,8 @@ import { xmlToMidi } from '../shared/midi-xml'
 
 const BENCH_NAME = '测试台示例曲'
 
-// link2d 同款路径色（src/link2d/main.ts PALETTE）
+// 旧彩虹板固定测试数据：专门覆盖第五页「检测到自定义路径色」分支。
+// 生产环境的新路径默认色已改为 theme-atlas 主题色阶，这里不要再当默认色来源。
 const PALETTE = [
   '#2266ff', '#e11d48', '#16a34a', '#ea580c', '#7c3aed',
   '#0891b2', '#ca8a04', '#be185d', '#15803d', '#4f46e5',
@@ -61,7 +62,7 @@ for (const e of graph.edges) {
   buckets.set(ka, arr)
 }
 
-// ③ 组装 midee.links（link2d LinksStore v5 形状；第五页 loadLinkTracks / readOffsets 消费）
+// ③ 组装 lumiscore.links（link2d LinksStore v5 形状；第五页 loadLinkTracks / readOffsets 消费）
 let seq = 0
 const paths = [...buckets.keys()].sort().map((key) => ({
   id: `p${++seq}`,
@@ -88,7 +89,7 @@ const links = {
 // ④ MIDI：由同一份 XML 直转（与谱面音符一一对应），供播放与事件对齐
 const midiB64 = bytesToBase64(xmlToMidi(xmlWithIds))
 
-write('midee.xml', xmlWithIds)
-write('midee.name', BENCH_NAME)
-write('midee.midi', midiB64)
-write('midee.links', JSON.stringify(links))
+write('lumiscore.xml', xmlWithIds)
+write('lumiscore.name', BENCH_NAME)
+write('lumiscore.midi', midiB64)
+write('lumiscore.links', JSON.stringify(links))

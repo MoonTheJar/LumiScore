@@ -7,25 +7,24 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["vite/client"],
+    "types": ["vite/client", "node"],
     "outDir": "dist",
-    "rootDir": "src",
+    "rootDir": ".",
     "skipLibCheck": true,
     "isolatedModules": true,
     "jsx": "preserve",
     "jsxImportSource": "solid-js"
   },
   "include": [
-    "src/import",
-    "src/2dpreview",
-    "src/3dconfig",
-    "src/3dpreview",
-    "src/3dtest",
-    "src/balltest",
-    "src/bench",
-    "src/shared",
-    "src/shell",
-    "src/types/verovio.d.ts"
-  ],
-  "exclude": ["src/test"]
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "src/**/*.d.ts",
+    "e2e/**/*.ts",
+    "playwright.config.ts",
+    "vite.config.ts",
+    "vite.lumiscore.config.ts",
+    "vite.lumiscore-legacy.config.ts",
+    "vite-plugin-api.ts",
+    "vitest.setup.ts"
+  ]
 }

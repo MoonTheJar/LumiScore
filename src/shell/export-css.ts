@@ -1,10 +1,10 @@
 // 导出弹窗共用样式：第五页（3D 导出）与第二/三页（工程文件导出）同用一套 .ex-* 类，
 // 保证「观感一致」。样式随弹窗内联注入，避免全局污染。
 export const EXPORT_CSS = `
-.ex-modal{position:fixed;inset:0;z-index:1300;display:flex;align-items:center;justify-content:center;
-  padding:24px;background:color-mix(in srgb,var(--sh-bg,#0b0d13) 62%,transparent);backdrop-filter:blur(3px)}
+.ex-modal{position:fixed;inset:var(--sh-dock-top,var(--sh-topbar-h,0px)) 0 var(--sh-dock-bottom,0px);z-index:1300;display:flex;align-items:center;justify-content:center;
+  padding:12px;background:color-mix(in srgb,var(--sh-bg,#0b0d13) 62%,transparent);backdrop-filter:blur(3px)}
 .ex-modal[hidden]{display:none}
-.ex-card{width:min(860px,96vw);max-height:92vh;display:flex;flex-direction:column;overflow:hidden;
+.ex-card{width:min(860px,100%);max-height:calc(100svh - var(--sh-dock-top,var(--sh-topbar-h,0px)) - var(--sh-dock-bottom,0px) - 24px);display:flex;flex-direction:column;overflow:hidden;
   background:var(--sh-surface);border:1px solid var(--sh-border);border-radius:var(--sh-r-lg,14px);
   box-shadow:var(--sh-shadow-2,0 18px 60px rgba(0,0,0,.35))}
 .ex-head{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--sh-border)}
@@ -23,12 +23,12 @@ export const EXPORT_CSS = `
   color:var(--sh-text);font:inherit;font-size:13.5px;cursor:pointer;transition:all .12s}
 .ex-kind:hover{border-color:var(--sh-accent)}
 .ex-kind--on{border-color:var(--sh-accent);background:var(--sh-accent-soft,color-mix(in srgb,var(--sh-accent) 12%,transparent));
-  color:var(--sh-accent);font-weight:650}
+  color:var(--sh-accent-on-soft);font-weight:650}
 .ex-kind--off{opacity:.45;cursor:not-allowed}
 .ex-kind--off:hover{border-color:var(--sh-border)}
 .ex-kind__icon{display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:9px;
   background:var(--sh-surface-2);border:1px solid var(--sh-border)}
-.ex-kind--on .ex-kind__icon{background:var(--sh-surface);color:var(--sh-accent)}
+.ex-kind--on .ex-kind__icon{background:var(--sh-surface);color:var(--sh-accent-on-soft)}
 .ex-kind__tag{margin-left:auto;font-size:10.5px;font-weight:600;color:var(--sh-faint);
   border:1px solid var(--sh-border);border-radius:99px;padding:1px 7px}
 .ex-desc{font-size:12px;line-height:1.7;color:var(--sh-muted);margin-bottom:8px}
@@ -53,6 +53,11 @@ export const EXPORT_CSS = `
   border-radius:9px;background:var(--sh-surface-2);font-size:13px;color:var(--sh-text);cursor:pointer}
 .ex-check input{width:16px;height:16px;accent-color:var(--sh-accent)}
 .ex-check--off{opacity:.45;cursor:not-allowed}
+.ex-cycle{height:34px;padding:0 14px;border:1px solid var(--sh-border);border-radius:8px;text-align:center;
+  background:var(--sh-surface-2);color:var(--sh-text);font:inherit;font-size:13px;font-weight:600;cursor:pointer;
+  transition:color .15s,border-color .15s}
+.ex-cycle:hover{color:var(--sh-accent);border-color:var(--sh-accent)}
+.ex-cycle--off{opacity:.45;cursor:not-allowed}
 .ex-note{margin-top:8px;padding:9px 11px;border-radius:9px;font-size:11.5px;line-height:1.65;
   color:var(--sh-faint);background:var(--sh-surface-2);border:1px solid var(--sh-border)}
 .ex-wip{margin-bottom:2px;padding:8px 12px;border-radius:9px;font-size:11.5px;line-height:1.6;
@@ -78,15 +83,15 @@ export const EXPORT_CSS = `
 .ex-seg__btn{flex:1;padding:7px 10px;border:1px solid transparent;border-radius:7px;
   background:transparent;color:var(--sh-muted);font:inherit;font-size:12.5px;cursor:pointer;transition:all .12s}
 .ex-seg__btn:hover{color:var(--sh-text)}
-.ex-seg__btn--on{background:var(--sh-accent);border-color:var(--sh-accent);color:#fff;font-weight:600}
+.ex-seg__btn--on{background:var(--sh-accent);border-color:var(--sh-accent);color:var(--sh-accent-text);font-weight:600}
 .ex-color{display:flex}
 .ex-color input[type=color]{width:38px;height:30px;padding:2px;border:1px solid var(--sh-border);
   border-radius:7px;background:var(--sh-surface-2);cursor:pointer}
 .ex-num{width:100%;height:32px;padding:0 9px;border:1px solid var(--sh-border);border-radius:8px;
   background:var(--sh-surface-2);color:var(--sh-text);font:inherit;font-size:13px}
-.ex-lightbox{position:fixed;inset:0;z-index:1500;display:flex;align-items:center;justify-content:center;
-  padding:32px;background:rgba(0,0,0,.82);cursor:zoom-out;animation:ex-fade .15s ease}
-.ex-lightbox__img{max-width:92vw;max-height:88vh;object-fit:contain;border-radius:8px;
+.ex-lightbox{position:fixed;inset:var(--sh-dock-top,var(--sh-topbar-h,0px)) 0 var(--sh-dock-bottom,0px);z-index:1500;display:flex;align-items:center;justify-content:center;
+  padding:16px;background:rgba(0,0,0,.82);cursor:zoom-out;animation:ex-fade .15s ease}
+.ex-lightbox__img{max-width:100%;max-height:calc(100svh - var(--sh-dock-top,var(--sh-topbar-h,0px)) - var(--sh-dock-bottom,0px) - 32px);object-fit:contain;border-radius:8px;
   box-shadow:0 20px 60px rgba(0,0,0,.5);cursor:default}
 .ex-lightbox__close{position:absolute;top:18px;right:22px;width:38px;height:38px;display:flex;
   align-items:center;justify-content:center;border-radius:50%;background:rgba(255,255,255,.12);

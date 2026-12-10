@@ -16,6 +16,23 @@ const STEPS = ['import', '2dpreview', 'link2d', '3dconfig', '3dpreview', 'bench'
 const MIRROR = '.lumiscore-entry-legacy'
 const OUT = 'lumiscore-legacy'
 
+// 与主管线同款 <base> 注入：宿主吐 /pages/import（不带尾斜杠）时 document.baseURI
+// 少算一级，SystemJS chunk 与 webmscore 相对路径全部多上一级 404 —— 页面挂掉后
+// JS 探针没机会跑，手工补路径也总有一处漏网。<base> 治本（两份配置必须同步）。
+const injectBase = (): Plugin => ({
+  name: 'lumiscore-inject-base-legacy',
+  apply: 'build',
+  transformIndexHtml: {
+    order: 'pre',
+    handler(html, ctx) {
+      if (/<base\s/i.test(html)) return html
+      const isPage = /[\\/]pages[\\/][^\\/]+[\\/]index\.html$/.test(ctx.filename ?? '')
+      const base = isPage ? '../../' : './'
+      return html.replace(/<head(\s[^>]*)?>/i, (m) => `${m}\n    <base href="${base}">`)
+    },
+  },
+})
+
 // 降级包只产 legacy chunk（renderModernChunks: false）：
 // plugin-legacy 的“现代浏览器探测”片段（import'data:text/javascript,if(!import.meta.resolve)throw …'）
 // 只在同时出现代 chunk 时插入，入口 chunk 开头那句 __vite_legacy_guard 同理。
@@ -71,6 +88,7 @@ export default defineConfig({
   base: './',
   publicDir: 'deploy/public',
   plugins: [
+    injectBase(),
     flowMirror(process.cwd()),
     legacy({
       // 只产 legacy chunk：页面上不再有 type="module" 脚本，也就没有 import.meta.resolve 探测。

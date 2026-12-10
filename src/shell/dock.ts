@@ -36,14 +36,22 @@ export const mqRich: MediaQueryList = matchMedia(
 )
 
 export function isRichLayout(): boolean {
-  return mqRich.matches
+  return mqRich.matches && document.documentElement.dataset.effectiveLayout !== 'rail'
 }
 
 // 断点订阅只注册一次（每个浮层各挂一套 mqRich 监听没必要）
 const richFns = new Set<(rich: boolean) => void>()
-mqRich.addEventListener('change', (e) => {
-  for (const fn of richFns) fn(e.matches)
-})
+let lastRich = isRichLayout()
+function emitRichChange(): void {
+  const rich = isRichLayout()
+  if (rich === lastRich) return
+  lastRich = rich
+  for (const fn of richFns) fn(rich)
+}
+mqRich.addEventListener('change', emitRichChange)
+// 强制 topbar/rail 只改 data-effective-layout，不会改变媒体查询结果；
+// 必须显式响应 lumi:layout-mode，否则 dock 不会把悬浮窗收回/恢复。
+window.addEventListener('lumi:layout-mode', emitRichChange)
 
 export function onRichChange(fn: (rich: boolean) => void): () => void {
   richFns.add(fn)
@@ -416,12 +424,14 @@ export interface DockRegistry {
 export function createDockRegistry(sides: SideDocks): DockRegistry {
   const items = new Map<string, Dockable>()
   const forms = new Map<string, DockForm>()
+  /** 离开普通横屏前用户选择的形态；回到 topbar 时恢复，而不是永久写回 drop。 */
+  const richForms = new Map<string, DockForm>()
   const fns = new Set<(id: string, form: DockForm) => void>()
   /** 刚拖出过图标：紧随其后的 click 不能再开下拉 */
   const draggedAt = new Map<string, number>()
 
-  const key = (id: string): string => `midee.dockform.${id}`
-  const slotKey = (id: string): string => `midee.dockslot.${id}`
+  const key = (id: string): string => `lumiscore.dockform.${id}`
+  const slotKey = (id: string): string => `lumiscore.dockslot.${id}`
   const read = (id: string, d: Dockable): DockForm => {
     const allow = d.forms ?? ['drop', 'float']
     const def = d.defaultForm && allow.includes(d.defaultForm) ? d.defaultForm : allow[0] ?? 'drop'
@@ -496,6 +506,7 @@ export function createDockRegistry(sides: SideDocks): DockRegistry {
       items.set(d.id, d)
       const f = read(d.id, d)
       forms.set(d.id, f)
+      richForms.set(d.id, f)
       // 落点也要按存过的来：apply 读的是 d.sideSlot，不回填的话开机时两块侧编辑区
       // 全按字面默认值挤进同一条右栏的整格，上下半区的手动布局每次刷新就丢。
       d.sideSlot = readSlot(d.id)
@@ -532,6 +543,7 @@ export function createDockRegistry(sides: SideDocks): DockRegistry {
       const sameForm = next === forms.get(id) && form === next
       if (sameForm && next !== 'side') return
       forms.set(id, next)
+      if (isRichLayout()) richForms.set(id, next)
       write(id, next)
       apply(d, next, pos ?? null, collapsed ?? false)
       emit(id, next)
@@ -614,7 +626,14 @@ export function createDockRegistry(sides: SideDocks): DockRegistry {
     reapplyAll(): void {
       // 折叠策略和开机一致：原本就是悬浮窗的（播放条/场景窗）保持展开，
       // 用户手动拖出来的才折成小图标。窗口来回跨界不该把播放条折没。
-      for (const [id, d] of items) apply(d, forms.get(id) ?? 'drop', null, d.defaultForm !== 'float')
+      const rich = isRichLayout()
+      for (const [id, d] of items) {
+        const wanted = rich ? (richForms.get(id) ?? forms.get(id) ?? 'drop') : (d.defaultForm ?? 'drop')
+        // apply 内部也会做同样的降级；这里同步内存，避免 formOf 仍报告 float/side，
+        // 让顶栏按钮、拖拽和关闭逻辑误以为内容还在悬浮窗/侧栏里。
+        forms.set(id, wanted)
+        apply(d, wanted, null, d.defaultForm !== 'float')
+      }
     },
 
     rememberSlot(id, side, slot): void {
@@ -692,7 +711,7 @@ function sideRect(side: Side, slot: SideSlot, w: number): Rect {
 }
 
 export function createSideZone(side: Side): SideZoneHandle {
-  const wKey = `midee.sidedock.${side}.w`
+  const wKey = `lumiscore.sidedock.${side}.w`
   let w = SIDE_DEFAULT_W
   try {
     const v = Number(localStorage.getItem(wKey))

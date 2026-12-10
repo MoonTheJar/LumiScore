@@ -15,7 +15,7 @@
 //   - download: 取一个资源，返回 { value, bytes }（value 存进 IndexedDB）
 //   - inUse:    该资源当前是否被场景占用（决定状态显示「使用中/闲置中」）
 
-export type ResCategory = 'soundfont' | 'texture' | 'font' | 'piano' | 'score'
+export type ResCategory = 'soundfont' | 'texture' | 'score'
 export type ResStatus = 'idle' | 'queued' | 'downloading' | 'done' | 'failed' | 'error'
 
 export interface ResState {
@@ -63,7 +63,8 @@ export interface CategoryDriver {
 const DB_NAME = 'lumiscore-resources'
 const DB_VERSION = 1
 const STORE = 'resources'
-const META_KEY = 'midee.resMeta'
+const META_ID = '__resource_meta__'
+const META_KEY = 'lumiscore.resMeta'
 
 // ── IndexedDB 封装 ─────────────────────────────────────────────
 let dbPromise: Promise<IDBDatabase> | null = null
@@ -71,12 +72,23 @@ function openDB(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION)
+    const timer = window.setTimeout(() => reject(new Error('IndexedDB open timed out')), 4000)
     req.onupgradeneeded = () => {
       const db = req.result
       if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE)
     }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
+    req.onsuccess = () => {
+      window.clearTimeout(timer)
+      resolve(req.result)
+    }
+    req.onerror = () => {
+      window.clearTimeout(timer)
+      reject(req.error)
+    }
+    req.onblocked = () => {
+      window.clearTimeout(timer)
+      reject(new Error('IndexedDB upgrade blocked'))
+    }
   })
   return dbPromise
 }
@@ -104,14 +116,45 @@ function dbDelete(key: string): Promise<void> {
     tx.onerror = () => reject(tx.error)
   }))
 }
+function dbMetaGet(): Promise<unknown> {
+  return openDB().then((db) => new Promise((resolve, reject) => {
+    const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(META_ID)
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  }))
+}
+function dbMetaPut(value: unknown): Promise<void> {
+  return openDB().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite')
+    tx.objectStore(STORE).put(value, META_ID)
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+  }))
+}
 
-// ── 状态元数据（localStorage，仅 id→{category,name,bytes,downloadedAt}） ──
+// ── 状态元数据（IndexedDB 为权威，localStorage 仅兼容旧版本与同步缓存） ──
 interface ResMeta { category: ResCategory; name: string; bytes: number; downloadedAt: number }
+let metaCache: Record<string, ResMeta> | null = null
 function loadMeta(): Record<string, ResMeta> {
+  if (metaCache) return metaCache
   try { return JSON.parse(localStorage.getItem(META_KEY) || '{}') } catch { return {} }
 }
 function saveMeta(m: Record<string, ResMeta>): void {
-  try { localStorage.setItem(META_KEY, JSON.stringify(m)) } catch { /* quota */ }
+  metaCache = m
+  try { localStorage.setItem(META_KEY, JSON.stringify(m)) } catch { /* IndexedDB 仍可持久化 */ }
+  void dbMetaPut(m).catch(() => { /* 存储不可用时保留内存状态 */ })
+}
+let metaHydration: Promise<void> | null = null
+function hydrateMeta(): Promise<void> {
+  if (metaHydration) return metaHydration
+  metaHydration = dbMetaGet().then((stored) => {
+    const fromDb = stored && typeof stored === 'object' ? stored as Record<string, ResMeta> : {}
+    const merged = { ...loadMeta(), ...fromDb }
+    metaCache = merged
+    try { localStorage.setItem(META_KEY, JSON.stringify(merged)) } catch { /* noop */ }
+    for (const [cat, driver] of drivers) restoreCategory(cat, driver)
+  }).catch(() => { /* localStorage 旧数据仍可用 */ })
+  return metaHydration
 }
 
 // ── 运行时状态（内存；页面加载时从 IndexedDB + meta 重建 done 状态） ──
@@ -136,9 +179,7 @@ function applyDef(s: ResState, def: ResDef): void {
   else delete s.groupEn
 }
 
-export function registerCategory(cat: ResCategory, driver: CategoryDriver): void {
-  drivers.set(cat, driver)
-  // 重建该类已下载资源的状态
+function restoreCategory(cat: ResCategory, driver: CategoryDriver): void {
   const meta = loadMeta()
   const catalogIds = new Set(driver.catalog.map((d) => d.id))
   for (const def of driver.catalog) {
@@ -161,8 +202,6 @@ export function registerCategory(cat: ResCategory, driver: CategoryDriver): void
       states.set(def.id, st)
     }
   }
-  // catalog 未加载（如贴图清单还没拉）时，已下载的资源也要恢复状态，
-  // 否则 listDownloaded 返回空，下拉列表里看不到已下载项
   for (const [id, m] of Object.entries(meta)) {
     if (m.category !== cat || catalogIds.has(id) || states.has(id)) continue
     states.set(id, {
@@ -172,6 +211,12 @@ export function registerCategory(cat: ResCategory, driver: CategoryDriver): void
     })
   }
   emit()
+}
+
+export function registerCategory(cat: ResCategory, driver: CategoryDriver): void {
+  drivers.set(cat, driver)
+  restoreCategory(cat, driver)
+  void hydrateMeta()
 }
 
 export function listCategories(): ResCategory[] {
@@ -265,6 +310,25 @@ const MAX_CONCURRENT = 3
 let running = 0
 const waitQueue: string[] = []
 
+// 下载完成等待者：运行时（播放器建音色）与手动下载共用同一条队列，
+// requestResource 挂在这里等终态，不再另开一条绕过登记的下载路径。
+const completionPromises = new Map<string, Promise<ResState>>()
+const completionResolvers = new Map<string, (s: ResState) => void>()
+function completionFor(id: string): Promise<ResState> {
+  let p = completionPromises.get(id)
+  if (!p) {
+    p = new Promise<ResState>((resolve) => { completionResolvers.set(id, resolve) })
+    completionPromises.set(id, p)
+  }
+  return p
+}
+function settleCompletion(id: string, state: ResState): void {
+  const resolve = completionResolvers.get(id)
+  completionPromises.delete(id)
+  completionResolvers.delete(id)
+  resolve?.(state)
+}
+
 function pumpQueue(): void {
   while (running < MAX_CONCURRENT && waitQueue.length) {
     const id = waitQueue.shift()!
@@ -289,9 +353,30 @@ export async function downloadResource(id: string): Promise<void> {
   state.status = 'queued'
   state.progress = 0
   delete state.error
+  completionFor(id)
   emit()
   waitQueue.push(id)
   pumpQueue()
+}
+
+/**
+ * 运行时统一下载入口：已下载直接返回；未下载则进资源管理器队列并等待终态。
+ * 播放建音色与手动下载走同一条队列 / 同一份登记，不再有两套口径。
+ */
+export function requestResource(id: string): Promise<ResState> {
+  const state = states.get(id)
+  if (!state) return Promise.reject(new Error(`未知资源：${id}`))
+  if (state.status === 'done') return Promise.resolve(state)
+  const driver = drivers.get(state.category)
+  if (!driver?.downloadable) return Promise.reject(new Error(`资源不可下载：${id}`))
+  const p = completionFor(id)
+  if (state.status !== 'downloading' && state.status !== 'queued') void downloadResource(id)
+  return p
+}
+
+/** 导出收集前确保元数据已从权威 IndexedDB 合并（localStorage 只是缓存） */
+export function ensureResourceMeta(): Promise<void> {
+  return hydrateMeta()
 }
 
 /** 真正执行一次下载（只由 pumpQueue 调用，保证并发上限） */
@@ -324,6 +409,7 @@ async function runDownload(id: string): Promise<void> {
     state.status = 'failed'
     state.error = e instanceof Error ? e.message : String(e)
   } finally {
+    settleCompletion(id, state)
     emit()
   }
 }
@@ -388,6 +474,7 @@ export async function deleteResource(id: string, keepMeta = false): Promise<void
   state.bytes = 0
   delete state.error
   state.updatedAt = 0
+  settleCompletion(id, state)
   emit()
 }
 
@@ -402,4 +489,17 @@ export function refreshInUse(cat: ResCategory): void {
     if (s.inUse !== next) { s.inUse = next; changed = true }
   }
   if (changed) emit()
+}
+
+/** 字节数 → 人类可读（1024 进制） */
+export function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let v = n
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${i === 0 || v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
 }

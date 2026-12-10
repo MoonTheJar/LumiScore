@@ -11,12 +11,15 @@
 // 11 左右箭头图标（悬停提示同 12）    12 缩放滑杆（2D：谱面宽度；3D：小球拖尾长度）
 // 13 ×（点击收成一个图标）
 
+import { getEffectiveLayout } from './layout-mode'
 import { createFloatingWindow, setPlayingProbe } from './floating'
 import type { ShellHandle } from './shell'
 import { onLocaleChange, t } from './i18n'
 import { bindTip, bindRangeTip } from './tooltip'
-import { getNudgeSec, onAudioPrefChange } from '../shared/audio-prefs'
-import type { MideePlayer } from '../3dpreview/player'
+import { registerCommands, isTextEntry } from './keyboard'
+import { getNudgeSec, onAudioPrefChange, setNudgeSec } from '../shared/audio-prefs'
+import { showToast } from './shell'
+import type { ScorePlayer } from '../3dpreview/player'
 import { fmtTime } from '../3dpreview/player'
 
 export interface PlayerBarZoom {
@@ -34,7 +37,7 @@ export interface PlayerBarZoom {
 export interface PlayerBarOptions {
   storageKey: string
   /** 播放器可能延迟创建，故用取值函数 */
-  getPlayer(): MideePlayer | null
+  getPlayer(): ScorePlayer | null
   /** 点击播放/暂停：由页面负责懒加载播放器与播放前后的业务（如 3D 球复位） */
   togglePlay(): void | Promise<void>
   /** 第 12 项滑杆的含义由页面定义；不传则隐藏缩放滑杆（如连线页，排版已在第 2 步锁定） */
@@ -116,6 +119,7 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
 
   // 竖屏/超宽把播放条停靠底部（非可拖悬浮窗）时不受闲置自动隐藏影响
   const dockedMq = matchMedia('(max-aspect-ratio: 1/1), (min-aspect-ratio: 2/1)')
+  const isDocked = (): boolean => dockedMq.matches || getEffectiveLayout() === 'rail'
   const win = createFloatingWindow({
     storageKey: opts.storageKey,
     host,
@@ -126,7 +130,7 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
     reopenHTML:
       opts.reopenHTML ??
       '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" draggable="false"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>',
-    autoHide: { isPlaying: () => !dockedMq.matches && opts.getPlayer()?.playing === true },
+    autoHide: { isPlaying: () => !isDocked() && opts.getPlayer()?.playing === true },
   })
   // 顶栏拖下来的那些悬浮窗也要「播放中闲置自动隐藏」，但它们拿不到播放器实例：
   // 由播放条把这个口径挂到浮层模块上，一处判定、各窗共用。
@@ -169,6 +173,8 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   let seeking = false
   let curTime = 0
   let totalTime = 0
+  let lastProgressText = ''
+  let lastProgressValue = -1
   seek.addEventListener('pointerdown', () => {
     seeking = true
   })
@@ -274,10 +280,10 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
     }
   }
 
-  let volume = readPrefNum('midee.volume', 100) || 0
+  let volume = readPrefNum('lumiscore.volume', 100) || 0
   if (volume > 150) volume = 150
   let lastNonZero = volume > 0 ? volume : 100
-  let speedIdx = Math.max(0, SPEEDS.indexOf(readPrefNum('midee.speed', 1)))
+  let speedIdx = Math.max(0, SPEEDS.indexOf(readPrefNum('lumiscore.speed', 1)))
 
   const volumeText = (): string => `${t('player.volume')}-${Math.round(volume)}%`
   const paintVolume = (): void => {
@@ -293,13 +299,13 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
     volume = Number(vol.value)
     if (volume > 0) lastNonZero = volume
     opts.getPlayer()?.setMasterVolume(volume / 100)
-    writePref('midee.volume', volume)
+    writePref('lumiscore.volume', volume)
     paintVolume()
   })
   volBtn.addEventListener('click', () => {
     volume = volume > 0 ? 0 : lastNonZero
     opts.getPlayer()?.setMasterVolume(volume / 100)
-    writePref('midee.volume', volume)
+    writePref('lumiscore.volume', volume)
     paintVolume()
   })
   paintVolume()
@@ -308,13 +314,14 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
     const s = SPEEDS[speedIdx]!
     speedBtn.textContent = Number.isInteger(s) ? `${s}×` : `${s.toFixed(2).replace(/0$/, '')}×`
   }
-  speedBtn.addEventListener('click', () => {
-    speedIdx = (speedIdx + 1) % SPEEDS.length
+  const cycleSpeed = (dir: 1 | -1): void => {
+    speedIdx = (speedIdx + dir + SPEEDS.length) % SPEEDS.length
     const s = SPEEDS[speedIdx]!
     opts.getPlayer()?.setSpeed(s)
-    writePref('midee.speed', s)
+    writePref('lumiscore.speed', s)
     paintSpeed()
-  })
+  }
+  speedBtn.addEventListener('click', () => cycleSpeed(1))
   paintSpeed()
 
   // ── 12 缩放滑杆（可选；连线页不传 zoom） ────────────────────
@@ -374,6 +381,52 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   onAudioPrefChange(paintNudge)
   onLocaleChange(paintNudge)
 
+  // ── Ctrl 单独按一下 = 循环切换跳转步长 ─────────────────────
+  // 只认「没带任何其它按键的 Ctrl」：Ctrl+K / Ctrl+D 等组合中其余按键的
+  // keydown 会先清掉标记，keyup 时不再切换；输入框聚焦时也不切（打字安全）。
+  // 档位不走 0~12 逐秒：常用档循环更快，设置 ▾ 滑杆仍可精确到每一秒。
+  const NUDGE_LADDER = [0, 1, 2, 3, 5, 8, 10, 12]
+  const cycleNudge = (): void => {
+    const cur = getNudgeSec()
+    const idx = NUDGE_LADDER.findIndex((s) => s > cur)
+    const next = idx === -1 ? NUDGE_LADDER[0]! : NUDGE_LADDER[idx]!
+    setNudgeSec(next)
+    showToast(next > 0 ? t('player.nudgeSet', { n: next }) : t('player.nudgeOff'))
+  }
+  let ctrlOnly = false
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.repeat) return
+      if (e.key === 'Control') {
+        ctrlOnly = !e.altKey && !e.metaKey && !e.shiftKey && !isTextEntry(e.target)
+      } else if (e.key !== 'Shift' && e.key !== 'Alt' && e.key !== 'Meta') {
+        ctrlOnly = false
+      }
+    },
+    true,
+  )
+  window.addEventListener('keyup', (e) => {
+    if (e.key !== 'Control' || !ctrlOnly) return
+    ctrlOnly = false
+    cycleNudge()
+  })
+
+  // 播放快捷键：仅在有播放条的页面注册；步骤间是整页跳转，模块状态会重置，
+  // 不会残留旧页面的命令闭包，因此这里不需要手动 dispose。
+  registerCommands('playerbar', [
+    { id: 'pb.toggle', title: () => t('cmd.playPause'), keys: 'space', group: 'playback', run: () => { void opts.togglePlay() } },
+    { id: 'pb.toggle.k', title: () => t('cmd.playPause'), keys: 'k', group: 'playback', run: () => { void opts.togglePlay() } },
+    { id: 'pb.back', title: () => t('cmd.seekBack'), keys: 'j', group: 'playback', run: () => seekBy(-getNudgeSec()) },
+    { id: 'pb.fwd', title: () => t('cmd.seekFwd'), keys: 'l', group: 'playback', run: () => seekBy(getNudgeSec()) },
+    { id: 'pb.seekLeft', title: () => t('cmd.seekLeft'), keys: 'arrowleft', group: 'playback', run: () => seekBy(-getNudgeSec()) },
+    { id: 'pb.seekRight', title: () => t('cmd.seekRight'), keys: 'arrowright', group: 'playback', run: () => seekBy(getNudgeSec()) },
+    { id: 'pb.nudgeCycle', title: () => t('cmd.nudgeCycle'), noKey: true, group: 'playback', run: cycleNudge },
+    { id: 'pb.mute', title: () => t('cmd.mute'), keys: 'm', group: 'playback', run: () => volBtn.click() },
+    { id: 'pb.speedDown', title: () => t('cmd.speedDown'), keys: '[', group: 'playback', run: () => cycleSpeed(-1) },
+    { id: 'pb.speedUp', title: () => t('cmd.speedUp'), keys: ']', group: 'playback', run: () => cycleSpeed(1) },
+  ])
+
   // 时间：常态显当前，悬停气泡显 当前/总时长
   bindTip(timeEl, () => `${fmtTime(curTime)} / ${fmtTime(totalTime)}`)
 
@@ -401,7 +454,7 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
 
   const isWrapped = (): boolean => {
     // 竖屏是停靠底栏、超宽是贴左下的裸控件条，两者都不算「折行悬浮窗」
-    if (portraitMq.matches || ultraMq.matches) return false
+    if (portraitMq.matches || getEffectiveLayout() === 'rail') return false
     return midMq.matches || win.root.classList.contains('is-wrapped')
   }
 
@@ -457,7 +510,7 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   let inRail = false
   const placeAction = (): void => {
     if (!opts.action) return
-    const wantRail = ultraMq.matches
+    const wantRail = getEffectiveLayout() === 'rail'
     if (wantRail === inRail) return
     const group = document.querySelector<HTMLElement>('.sh-topbar-group')
     if (wantRail) {
@@ -476,11 +529,12 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
   }
   relayout()
   window.addEventListener('resize', relayout)
+  window.addEventListener('lumi:layout-mode', relayout)
   for (const mq of [midMq, portraitMq, ultraMq]) mq.addEventListener('change', relayout)
 
   // 宽屏双击六点把手 = 手动折行/还原；中窄屏折行是强制的，不给切回单行
   win.grip.addEventListener('dblclick', () => {
-    if (midMq.matches || portraitMq.matches || ultraMq.matches) return
+    if (midMq.matches || portraitMq.matches || getEffectiveLayout() === 'rail') return
     win.root.classList.toggle('is-wrapped')
     applyWrappedWidth()
   })
@@ -565,7 +619,11 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
     setProgress(cur, dur) {
       curTime = cur
       totalTime = dur
-      timeEl.textContent = fmtTime(cur)
+      const progressText = fmtTime(cur)
+      if (progressText !== lastProgressText) {
+        timeEl.textContent = progressText
+        lastProgressText = progressText
+      }
       // 顶栏那枚可编辑秒数跟着走：正在输入时不抢光标，且只在整数秒变了才写
       if (miniTime && document.activeElement !== miniTime) {
         const sec = Math.floor(cur)
@@ -574,7 +632,13 @@ export function createPlayerBar(opts: PlayerBarOptions): PlayerBarHandle {
           miniTime.value = String(sec)
         }
       }
-      if (!seeking) seek.value = String(dur > 0 ? Math.round((cur / dur) * 1000) : 0)
+      if (!seeking) {
+        const progressValue = dur > 0 ? Math.round((cur / dur) * 1000) : 0
+        if (progressValue !== lastProgressValue) {
+          seek.value = String(progressValue)
+          lastProgressValue = progressValue
+        }
+      }
     },
     setPlaying(next) {
       playing = next

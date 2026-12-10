@@ -1,25 +1,27 @@
-// 顶栏「音轨」下拉的共享面板（2D / 3D 两页一致）。
+// 顶栏「音轨」下拉的共享面板（2D / 连线 / 3D 三页一致）。
 //
 // 按「总轨」分组（两级结构）：
 //   · 一级 = 总轨：钢琴1 / 钢琴2 / 小提琴…——同乐器多总轨时按轨名里的
 //     序号（「钢琴2 右手」→ 钢琴2）或出现顺序编号；单总轨只显示乐器名；
 //   · 二级 = 总轨内的分谱：右手 / 左手 / 和弦 等，折叠挂在总轨下
 //     （单轨总轨不可展开）；
-//   · 一级行挂「音色」下拉（自动三级兜底 / 本地钢琴采样 / 合成器 /
-//     GM 128 在线音色）与音源状态点：在线下载中显示进度条，兜底到
-//     合成器时可点 ↻ 手动重新下载。二级行不加音色（跟随总轨）。
+//   · 每条子项挂「音色」下拉（自动三级兜底 / 本地钢琴采样 / 合成器 /
+//     已下载的 GM 128 在线音色）。下载一律走资源管理，面板不再显示
+//     下载状态点 / 进度 / 重下按钮。二级行不加音色（跟随总轨）。
 // 组行的静音/音量统管组内所有轨；展开后每子轨可单独静音/音量/（3D）点亮颜色。
+// 单轨大类行与子项名支持双击重命名（存音轨偏好，跨页/随工程包）。
 
 import { t, onLocaleChange, getLocale } from './i18n'
 import { bindTip, bindRangeTip } from './tooltip'
-import type { MideePlayer, MidiTrack, SoundTarget } from '../3dpreview/player'
+import type { ScorePlayer, MidiTrack, SoundTarget } from '../3dpreview/player'
 import { INSTRUMENT_NAMES, GM_CHINESE_NAMES, GM_FAMILY_NAMES, type InstrumentId } from '../3dpreview/instruments'
 import { GM_PROGRAM_NAMES } from '../3dpreview/smplr-soundfont'
 import { listDownloaded, subscribe as subscribeRes } from '../shared/resource-manager'
+import { patchTrackPref, readTrackPrefs, type TrackPrefs } from '../shared/track-prefs'
 import { bringToFront } from './layer'
 
 export interface TrackPanelOptions {
-  getPlayer(): MideePlayer | null
+  getPlayer(): ScorePlayer | null
   /** 显示每轨颜色选择器（仅 3D） */
   showColor?: boolean
   getColor?(index: number): number
@@ -36,7 +38,7 @@ export interface TrackPanelHandle {
   refresh(): void
 }
 
-const EXPAND_KEY = 'midee.tracks.groupsExpanded'
+const EXPAND_KEY = 'lumiscore.tracks.groupsExpanded'
 
 function readExpanded(): Set<string> {
   try {
@@ -131,14 +133,24 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
   emptyEl.className = 'sh-tracks__empty'
   box.append(emptyEl)
 
-  // MideePlayer 不暴露静音读取，面板自己记一份
-  const mutedIds = new Set<string>()
+  // 静音回显一律读播放器真实状态（换谱/重建后不再与发声脱节）
   // 各组展开状态（默认全部折叠）
   const expandedGroups = readExpanded()
   // 首次构建是否已应用过「含 和弦/指法谱/主谱 的大类自动展开」（只应用一次，之后尊重用户折叠）
   let defaultExpandApplied = false
-  // 组音源 UI 更新器（局部刷新，避免整树重建打断 select 交互）
-  const groupUIs = new Map<string, { update: () => void }>()
+  // 音轨偏好快照（自定义名）：每次 refresh 重读，rename 后就地更新
+  let prefCache: TrackPrefs = readTrackPrefs(scoreName())
+
+  function scoreName(): string {
+    try {
+      return sessionStorage.getItem('lumiscore.name') ?? 'score'
+    } catch {
+      return 'score'
+    }
+  }
+  function prefName(tr: MidiTrack): string | undefined {
+    return prefCache[`t${tr.channel}`]?.name
+  }
 
   function trackList(): MidiTrack[] {
     return opts.getPlayer()?.tracks ?? []
@@ -187,9 +199,9 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
     return groups
   }
 
-  /** 子项显示名：分谱名（右手/左手/指法谱/和弦/主谱）优先，否则原名或组名+序号 */
+  /** 子项显示名：面板自定义名 → 第三页路径名 → 分谱名（右手/左手…）→ 原名/组名+序号 */
   function subLabel(group: TrackGroup, tr: MidiTrack, i: number): string {
-    const custom = opts.getTrackName?.(tr.channel)
+    const custom = prefName(tr) ?? opts.getTrackName?.(tr.channel)
     if (custom?.trim()) return custom
     if (group.tracks.length >= 2) {
       const v = voiceOf(tr)
@@ -206,8 +218,6 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
   }
 
   function setMuted(id: string, muted: boolean): void {
-    if (muted) mutedIds.add(id)
-    else mutedIds.delete(id)
     opts.getPlayer()?.setTrackMute(id, muted)
   }
 
@@ -243,10 +253,47 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
 
   /** 组内是否全部静音（勾选组复选框） */
   function groupMuted(g: TrackGroup): boolean {
-    return g.tracks.length > 0 && g.tracks.every((tr) => mutedIds.has(tr.id))
+    const p = opts.getPlayer()
+    return !!p && g.tracks.length > 0 && g.tracks.every((tr) => p.getTrackMute(tr.id))
   }
 
-  // ── 音色下拉 + 音源状态（每条子项独立；单选大类挂大类行） ──
+  /** 双击重命名：就地换成输入框，回车/失焦保存，Esc 取消；空名 = 清除自定义名 */
+  function bindRename(el: HTMLElement, tr: MidiTrack, current: () => string): void {
+    bindTip(el, () => t('tracks.rename'))
+    el.addEventListener('dblclick', (e) => {
+      e.stopPropagation()
+      const input = document.createElement('input')
+      input.type = 'text'
+      input.className = 'sh-tracks__rename'
+      input.value = current()
+      input.maxLength = 60
+      input.setAttribute('aria-label', t('tracks.rename'))
+      el.replaceWith(input)
+      input.focus()
+      input.select()
+      let done = false
+      const commit = (save: boolean): void => {
+        if (done) return
+        done = true
+        if (save) {
+          const name = input.value.trim()
+          patchTrackPref(scoreName(), tr.channel, { name })
+          prefCache = readTrackPrefs(scoreName())
+        }
+        refresh()
+      }
+      input.addEventListener('keydown', (ev) => {
+        ev.stopPropagation()
+        if (ev.key === 'Enter') commit(true)
+        else if (ev.key === 'Escape') commit(false)
+      })
+      input.addEventListener('blur', () => commit(true))
+      input.addEventListener('click', (ev) => ev.stopPropagation())
+      input.addEventListener('dblclick', (ev) => ev.stopPropagation())
+    })
+  }
+
+  // ── 音色下拉（每条子项独立；单选大类挂大类行） ──
   /** 当前下拉应显值：由该轨 target 推导 */
   function selectValueOf(tr: MidiTrack): string {
     const st = opts.getPlayer()?.getTrackSoundState(tr.id)
@@ -339,7 +386,6 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
             opts.onOpenCache?.()
           } else {
             opts.getPlayer()?.setTrackSound([tr.id], targetOfValue(v))
-            groupUIs.get(tr.id)?.update()
           }
           paint()
           close()
@@ -375,9 +421,34 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
       document.body.append(dd)
       bringToFront(dd)
       const r = btn.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const margin = 8
+      const naturalH = dd.offsetHeight
+      const belowSpace = vh - r.bottom - margin
+      const aboveSpace = r.top - margin
+      const below = belowSpace >= Math.min(240, naturalH) || belowSpace >= aboveSpace
+      let room = Math.min(naturalH, vh - margin * 2, below ? belowSpace : aboveSpace)
+      let useFullHeight = false
+      // 极矮窗口两边都放不下时，直接使用整个视口高度并贴顶，避免 top 为负、
+      // 列表头部无法滚动到。
+      if (room < 120) {
+        room = Math.min(naturalH, Math.max(0, vh - margin * 2))
+        useFullHeight = true
+      }
       dd.style.position = 'fixed'
-      dd.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 268))}px`
-      dd.style.top = `${Math.min(r.bottom + 4, window.innerHeight - 340)}px`
+      dd.style.maxHeight = `${Math.max(0, Math.floor(room))}px`
+      dd.style.overflowY = 'auto'
+      dd.style.overscrollBehavior = 'contain'
+      const ddW = dd.offsetWidth
+      dd.style.left = `${Math.max(margin, Math.min(r.left, Math.max(margin, vw - ddW - margin)))}px`
+      let top = useFullHeight
+        ? margin
+        : below
+          ? r.bottom + 4
+          : r.top - 4 - dd.offsetHeight
+      top = Math.max(margin, Math.min(top, Math.max(margin, vh - dd.offsetHeight - margin)))
+      dd.style.top = `${top}px`
       openDd = { el: dd, btn }
       btn.classList.add('is-open')
     }
@@ -391,63 +462,6 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
     return { wrap }
   }
 
-  /**
-   * 音源状态区：下载进度条 / 生效音源点 / 兜底到合成器时的手动下载按钮。
-   * update() 只改本行 DOM，进度高频回调下不重建子项行。
-   */
-  function buildSoundStatus(tr: MidiTrack): { wrap: HTMLElement; update: () => void } {
-    const wrap = document.createElement('span')
-    wrap.className = 'sh-tracks__status'
-    const update = (): void => {
-      const p = opts.getPlayer()
-      const st = p?.getTrackSoundState(tr.id) ?? null
-      wrap.textContent = ''
-      if (!st || !p) return
-      if (st.source === 'loading') {
-        if (st.progress != null) {
-          const bar = document.createElement('span')
-          bar.className = 'sh-tracks__prog'
-          const fill = document.createElement('i')
-          fill.style.width = `${Math.round(st.progress * 100)}%`
-          bar.append(fill)
-          bindTip(bar, () => `${t('tracks.sound.loading')} ${Math.round((st.progress ?? 0) * 100)}%`)
-          wrap.append(bar)
-        } else {
-          const dot = document.createElement('span')
-          dot.className = 'sh-tracks__src sh-tracks__src--loading'
-          dot.textContent = '…'
-          bindTip(dot, () => t('tracks.sound.loading'))
-          wrap.append(dot)
-        }
-        return
-      }
-      const dot = document.createElement('span')
-      dot.className = `sh-tracks__src sh-tracks__src--${st.source}`
-      dot.textContent = '●'
-      bindTip(dot, () => t(`tracks.sound.src.${st.source}`))
-      wrap.append(dot)
-      // 兜底到合成器（用户未主动选合成器）→ 给手动重新下载按钮
-      if (st.source === 'synth' && st.target.kind !== 'synth') {
-        const btn = document.createElement('button')
-        btn.type = 'button'
-        btn.className = 'sh-tracks__dl'
-        btn.textContent = '↻'
-        bindTip(btn, () => t('tracks.sound.download'))
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation()
-          const tg = p.getTrackSoundState(tr.id)?.target
-          const sf = tg?.kind === 'online' ? tg.sfName : tr.sfName
-          if (!sf) return
-          p.setTrackSound([tr.id], { kind: 'online', sfName: sf })
-          update()
-        })
-        wrap.append(btn)
-      }
-    }
-    update()
-    return { wrap, update }
-  }
-
   function buildGroup(g: TrackGroup): HTMLElement {
     const wrap = document.createElement('div')
     wrap.className = 'sh-tracks__group'
@@ -456,7 +470,7 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
     const ids = g.tracks.map((tr) => tr.id)
 
     // ── 大类行：▸ + 名称 + 聚合静音 + 聚合音量 ──
-    // 音色/音源状态已下移到各子项（独立可调），大类行不再放组级音色。
+    // 音色已下移到各子项（独立可调），大类行不再放组级音色。
     const row = document.createElement('div')
     row.className = 'sh-tracks__row sh-tracks__row--group'
 
@@ -477,8 +491,9 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
 
     const nameEl = document.createElement('span')
     nameEl.className = 'sh-tracks__name'
-    // 单轨大类：若第三页给该路径设了自定义名，用它替换乐器名显示
-    const soloCustom = g.tracks.length === 1 ? opts.getTrackName?.(g.tracks[0]!.channel) : undefined
+    // 单轨大类：面板自定义名 → 第三页路径名 → 乐器名
+    const solo = g.tracks.length === 1 ? g.tracks[0]! : null
+    const soloCustom = solo ? (prefName(solo) ?? opts.getTrackName?.(solo.channel)) : undefined
     nameEl.textContent = soloCustom?.trim() || g.label
     nameEl.title = INSTRUMENT_NAMES[instOf(g.tracks[0]!)]
 
@@ -487,13 +502,11 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
     mute.classList.add('sh-tracks__mute--group')
     const vol = makeVol(ids)
 
-    // 单选大类：无子项可展开，音色下拉/状态直接内联在大类行（保持既有形态）
-    if (!multi) {
-      const solo = g.tracks[0]!
+    // 单选大类：无子项可展开，音色下拉直接内联在大类行（保持既有形态）
+    if (!multi && solo) {
       const soundPick = buildSoundPick(solo)
-      const soundSt = buildSoundStatus(solo)
-      groupUIs.set(solo.id, { update: soundSt.update })
-      row.append(expandBtn, nameEl, soundPick.wrap, soundSt.wrap, mute, vol)
+      bindRename(nameEl, solo, () => nameEl.textContent ?? '')
+      row.append(expandBtn, nameEl, soundPick.wrap, mute, vol)
       wrap.append(row)
       return wrap
     }
@@ -516,16 +529,15 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
         const nm = document.createElement('span')
         nm.className = 'sh-tracks__name sh-tracks__name--sub'
         nm.textContent = subLabel(g, tr, i)
+        bindRename(nm, tr, () => nm.textContent ?? '')
 
         const soundPick = buildSoundPick(tr)
-        const soundSt = buildSoundStatus(tr)
-        groupUIs.set(tr.id, { update: soundSt.update })
 
         const m = makeMute([tr.id], () => t('tracks.mute'))
-        m.checked = mutedIds.has(tr.id)
+        m.checked = opts.getPlayer()?.getTrackMute(tr.id) ?? false
         const v = makeVol([tr.id])
 
-        r.append(spacer, nm, soundPick.wrap, soundSt.wrap, m, v)
+        r.append(spacer, nm, soundPick.wrap, m, v)
 
         if (opts.showColor) {
           const color = document.createElement('input')
@@ -547,7 +559,7 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
 
   function refresh(): void {
     const tracks = trackList()
-    groupUIs.clear()
+    prefCache = readTrackPrefs(scoreName())
     // 重建面板时收起开着的自绘下拉（按钮已被重建）
     if (openDd) {
       openDd.el.remove()
@@ -568,21 +580,8 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
       writeExpanded(expandedGroups)
     }
     // 保留 emptyEl，重建其余组节点
-    Array.from(box.querySelectorAll('.sh-tracks__group')).forEach((n) => n.remove())
+    Array.from(box.querySelectorAll('.sh-tracks__group')).forEach((n) => { n.remove() })
     for (const g of groupTracks(tracks)) box.append(buildGroup(g))
-    hookSound()
-  }
-
-  // 音源状态/进度变化 → 按 trackId 局部更新对应子项行（不重建面板，不打断 select）。
-  // player 是延迟创建/可能换实例的：每次 refresh 校验，换了就重新订阅。
-  let hookedPlayer: MideePlayer | null = null
-  function hookSound(): void {
-    const p = opts.getPlayer()
-    if (!p || p === hookedPlayer) return
-    hookedPlayer = p
-    p.onTrackSound((ids) => {
-      for (const id of ids) groupUIs.get(id)?.update()
-    })
   }
 
   // 资源管理器变化（下载/删除音色）→ 仅当已下载音色集合变化时重建下拉，

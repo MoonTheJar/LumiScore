@@ -4,6 +4,7 @@
 //
 // 本地完成，文件不上传。推荐导入 MusicXML；也支持 MIDI（仅播放保留原声）。
 
+import '../shared/preference-profiles'
 import { unzipSync } from 'fflate'
 import { applyI18n, onLocaleChange, t } from '../shell/i18n'
 import { goStep, mountShell } from '../shell/shell'
@@ -11,15 +12,30 @@ import { openImportProcess } from '../shared/import-modal'
 import { createRenderProgress } from '../shared/render-progress'
 import { runImportPipeline, stageNames } from '../shared/import-pipeline'
 import type { Fmt } from '../shared/import-pipeline'
-import { tryImportProjectZip, type ProjectImportResult } from '../shell/project-import'
-import { PUB_ROOT } from '../shared/pub-root'
+import { getStored } from '../shared/resource-manager'
+import { getDevicePolicy } from '../shared/device-capabilities'
+import { storeScoreFile } from '../shared/score-library'
+import { applyInspectedProject, inspectProjectZip } from '../shell/project-import'
+import { openProjectImportModal } from '../shell/project-import-modal'
+import { AV_KEY, CAM_KEY, SURF_KEY } from '../shell/project-state'
+import {
+  activatePreferenceProfile,
+  clearImportedProfiles,
+  createImportedProfile,
+  shouldAutoClearImported,
+} from '../shared/preference-profiles'
+import { PUB_ROOT, pubRootReady } from '../shared/pub-root'
 
 const statusEl = document.getElementById('status')!
 const drop = document.getElementById('drop')!
 const fileInput = document.getElementById('file')! as HTMLInputElement
 const pickBtn = document.getElementById('pickBtn')!
 
-const shell = mountShell({ step: 1 })
+const shell = mountShell({
+  step: 1,
+  // 导入首页不在顶栏放「下一步」：导入成功会自动进入第 2 步；从后续步骤退回时，
+  // 顶栏的步骤胶囊 / 页码菜单仍可跳回，避免首页出现多余出口。
+})
 
 // 取消后后台流水线仍会跑完（转换/校验是异步的），其 setStatus 不该再覆盖
 // 「已取消导入」。这个闸门只拦后续消息，取消当口的提示用 writeStatus 直写。
@@ -68,6 +84,9 @@ let warming: Promise<WmsModule> | null = null
 function getWmscore(onStage?: StageFn): Promise<WmsModule> {
   if (!warming) {
     warming = (async () => {
+      // MSCORE_SCRIPT_URL 一旦写入就被 helper.js 的 locateFile 快照使用，必须等
+      // pub-root 探针（无尾斜杠宿主会纠正基准）结束后再定，否则预热把错误根定死。
+      await pubRootReady
       ;(window as unknown as { MSCORE_SCRIPT_URL?: string }).MSCORE_SCRIPT_URL = `${PUB_ROOT}webmscore/`
       onStage?.(0.1, t('p1.prog.dlEngine'))
       const mod = (await import('webmscore/src/index.js')).default as unknown as WmsModule
@@ -86,10 +105,15 @@ function getWmscore(onStage?: StageFn): Promise<WmsModule> {
 // 首次进入：进门就把预热进度摊开显示（小进度卡 pointer-events:none，不挡操作）。
 // 导入区全程可用——真到导入时引擎通常已就绪，还没好也能继续等它报阶段。
 const prog = createRenderProgress()
-prog.show(t('p1.prog.prepEngine'))
-getWmscore((frac, msg) => prog.set(frac, msg))
-  .then(() => prog.done(t('p1.prog.ready')))
-  .catch(() => prog.done(t('p1.prog.warmupLate')))
+const warmupPolicy = getDevicePolicy()
+const startWarmup = (): void => {
+  prog.show(t('p1.prog.prepEngine'))
+  getWmscore((frac, msg) => prog.set(frac, msg))
+    .then(() => prog.done(t('p1.prog.ready')))
+    .catch(() => prog.done(t('p1.prog.warmupLate')))
+}
+if (warmupPolicy.warmup === 'immediate') startWarmup()
+else if (warmupPolicy.warmup === 'idle') window.setTimeout(startWarmup, 1200)
 const WMS_LOAD_FMT: Record<string, string> = {
   mscz: 'mscz', mscx: 'mscx', mxl: 'mxl',
   gp: 'gp', gp3: 'gp3', gp4: 'gp4', gp5: 'gp5', gpx: 'gpx', gtp: 'gtp', ptb: 'ptb',
@@ -127,22 +151,41 @@ const externalConverter = {
   },
 }
 
-async function handleFile(f: File, displayName?: string): Promise<void> {
+async function handleFile(f: File, displayName?: string, sourceId?: string): Promise<void> {
   // 工程 zip（含 project.json）：直接还原工程并跳回导出步骤，不走单文件导入流水线。
   // 仅对 zip 容器（PK 头）尝试；不是工程包则交回流水线（mxl/mscz/gpx 同为 zip）。
   const head = new Uint8Array(await f.slice(0, 2).arrayBuffer())
   if (head[0] === 0x50 && head[1] === 0x4b) {
-    let restored: ProjectImportResult | null
+    let inspection: Awaited<ReturnType<typeof inspectProjectZip>> = null
     try {
-      restored = tryImportProjectZip(new Uint8Array(await f.arrayBuffer()))
+      inspection = await inspectProjectZip(new Uint8Array(await f.arrayBuffer()))
     } catch (err) {
       setStatus(t('p1.status.projectFail', { err: String(err) }), 'err')
       return
     }
-    if (restored) {
-      setStatus(t('p1.status.projectRestored', { name: restored.name }), 'ok')
-      const target = restored.step
-      setTimeout(() => goStep(target as 1 | 2 | 3 | 4 | 5), 350)
+    if (inspection) {
+      openProjectImportModal(inspection, ({ usePreferences, allowUnboundSvg }) => {
+        void (async () => {
+          if (usePreferences && inspection.hasPreferences) {
+            try {
+              const values: Record<string, string> = { ...inspection.state.prefs }
+              if (inspection.state.surf) values[SURF_KEY] = JSON.stringify(inspection.state.surf)
+              if (inspection.state.cam) values[CAM_KEY] = JSON.stringify(inspection.state.cam)
+              if (inspection.state.time?.avOffsetSec !== undefined)
+                values[AV_KEY] = String(inspection.state.time.avOffsetSec)
+              const profile = await createImportedProfile('', values)
+              await activatePreferenceProfile(profile.id)
+            } catch (err) {
+              console.warn('导入偏好创建失败，保留当前偏好配置', err)
+            }
+          }
+          const target = applyInspectedProject(inspection, { allowUnboundSvg })
+          setStatus(t('p1.status.projectRestored', { name: inspection.state.name }), 'ok')
+          setTimeout(() => goStep(target as 1 | 2 | 3 | 4 | 5), 350)
+        })().catch((err) => {
+          setStatus(t('p1.status.projectFail', { err: String(err) }), 'err')
+        })
+      })
       return
     }
   }
@@ -154,9 +197,15 @@ async function handleFile(f: File, displayName?: string): Promise<void> {
   })
   const goNext = (): void => {
     setStatus(t('p1.status.done'), 'ok')
-    setTimeout(() => {
-      goStep(2)
-    }, 200)
+    if (shouldAutoClearImported())
+      void clearImportedProfiles().catch(() => { /* 清理失败不阻断新谱导入 */ })
+    void storeScoreFile(f, sourceId).then((id) => {
+      sessionStorage.setItem('lumiscore.scoreSource', id)
+    }).catch(() => {
+      // 资源库写入失败不阻断本次会话导入，后续仍可重试。
+    }).finally(() => {
+      setTimeout(() => goStep(2), 200)
+    })
   }
   try {
     const result = await runImportPipeline(f, modal, externalConverter, goNext, displayName)
@@ -193,8 +242,14 @@ drop.addEventListener('keydown', (e) => {
 })
 // 「或试试网络乐谱」：打开下载资源窗口并定位到「乐谱」分类。
 // 注意别接到下方三张卡片上——那是内置示例乐谱，不是网络乐谱。
-pickBtn.addEventListener('click', () => {
+// 该按钮在新版导入卡内部，事件必须拦在卡片（#drop）的打开文件框之前。
+pickBtn.addEventListener('click', (e) => {
+  e.stopPropagation()
   shell.openCache('score')
+})
+pickBtn.addEventListener('keydown', (e) => {
+  // Enter/Space 不冒泡给 #drop 的键盘处理，否则会同时弹文件框
+  e.stopPropagation()
 })
 // 三个示例卡片：数据包为 samples/<id>.md（内容是 MusicXML 文本，绕开 .mid/.xml 后缀限制）
 const SAMPLE_TITLE_KEYS: Record<string, string> = {
@@ -240,29 +295,41 @@ fileInput.addEventListener('change', () => {
 applyI18n(document.body)
 onLocaleChange(() => applyI18n(document.body))
 
-// 从下载资源页「使用」乐谱后跳回本页：还原待导入文件并走同一导入流程
-// （与示例卡片 loadPackedSample 相同：构造 File → handleFile；其内部已完成 goStep(2)）。
-{
-  const raw = sessionStorage.getItem('midee.pendingImport')
+// 资源管理「使用」：优先按 IndexedDB 资源引用还原 File；兼容旧版 pendingImport.base64。
+// 只有明确的「使用这首」入口才自动往下走；本页不做「有谱就自动跳第 2 步」，
+// 否则从第 2/3/5 步回退到本页、或在地址栏输入本页 URL 时都会被弹走。
+void (async () => {
+  const raw = sessionStorage.getItem('lumiscore.pendingImport')
   if (raw) {
-    sessionStorage.removeItem('midee.pendingImport')
+    sessionStorage.removeItem('lumiscore.pendingImport')
     try {
-      const { name, fileName, mime, b64 } = JSON.parse(raw) as {
+      const pending = JSON.parse(raw) as {
         name: string
         fileName?: string
-        mime: string
-        b64: string
+        mime?: string
+        id?: string
+        b64?: string
       }
-      const bin = atob(b64)
-      const bytes = new Uint8Array(bin.length)
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-      const f = new File([bytes], fileName || name, { type: mime })
-      void handleFile(f, name)
+      let bytes: ArrayBuffer | null = null
+      if (pending.id) {
+        const stored = await getStored(pending.id)
+        if (stored instanceof ArrayBuffer) bytes = stored
+      } else if (pending.b64) {
+        const bin = atob(pending.b64)
+        const copied = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) copied[i] = bin.charCodeAt(i)
+        bytes = copied.buffer
+      }
+      if (bytes) {
+        const file = new File([bytes], pending.fileName || pending.name, { type: pending.mime ?? 'application/octet-stream' })
+        await handleFile(file, pending.name, pending.id)
+        return
+      }
     } catch {
       /* 无效的待导入数据：忽略 */
     }
   }
-}
+})()
 
 // 装配完成上报：模块顶层求值到此全部走完。中途抛错时这两行不会执行，
 // index.html 里的内联看门狗据此把「本页控件没装上」显式报出来（横幅 + 修复页签自检项），

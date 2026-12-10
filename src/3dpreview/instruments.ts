@@ -379,16 +379,14 @@ function synthFallback(id: InstrumentId): InstrumentRuntime {
 }
 
 /**
- * 创建音色（三级兜底链）：在线 soundfont（整包/逐音竞速）→ 本地钢琴采样
+ * 创建音色（三级兜底链）：在线 soundfont（经资源管理器统一下载）→ 本地钢琴采样
  * （仅钢琴类：真实采样，绝不退合成器）→ 本地合成器。可选 force 跳过在线。
- * pitches = 本轨实际音高（MIDI 0-127），逐音方案只下载这些音。
  * 本函数【永不抛错】：任何环节失败都保证返回一个能出声的 runtime，
  * 因为这是可视化工具，播放不能被音色阻断。
  */
 export async function createInstrument(
   id: InstrumentId,
   sfName?: string | null,
-  pitches: Iterable<number> = [],
   opts?: CreateInstrumentOptions,
 ): Promise<InstrumentRuntime> {
   const { force, onProgress, onSource } = opts ?? {}
@@ -422,7 +420,7 @@ export async function createInstrument(
   const want = sfName ?? ID_TO_SF[id] ?? null
   if (want && (force === 'online' || getAutoSoundfont())) {
     try {
-      const rt = await createSoundfontRuntime(want, pitches, onProgress)
+      const rt = await createSoundfontRuntime(want, onProgress)
       onSource?.('online')
       return rt
     } catch (err) {

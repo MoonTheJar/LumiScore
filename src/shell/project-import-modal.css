@@ -1,0 +1,22 @@
+.project-import-modal .pim-card {
+  width: min(620px, 100%);
+  max-height: calc(100svh - var(--sh-dock-top, var(--sh-topbar-h, 0px)) - var(--sh-dock-bottom, 0px) - 24px);
+}
+.pim-body { display: flex; flex-direction: column; gap: 12px; }
+.pim-name { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.pim-summary { display: flex; flex-direction: column; gap: 7px; }
+.pim-line { display: flex; align-items: flex-start; gap: 8px; line-height: 1.5; }
+.pim-line__mark { flex: none; width: 18px; text-align: center; font-weight: 700; }
+.pim-line--ok .pim-line__mark { color: var(--sh-ok); }
+.pim-line--warn .pim-line__mark { color: var(--sh-accent); }
+.pim-line--error .pim-line__mark { color: var(--sh-danger); }
+.pim-list { display: flex; flex-direction: column; gap: 5px; max-height: 180px; overflow: auto; padding: 9px 11px; border-radius: 8px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.pim-list--error { background: color-mix(in srgb, var(--sh-danger) 10%, transparent); color: var(--sh-danger); }
+.pim-list--warn { background: var(--sh-accent-soft); color: var(--sh-text); }
+.pim-pref { display: flex; align-items: flex-start; gap: 9px; padding: 10px 11px; border: 1px solid var(--sh-border); border-radius: 9px; background: var(--sh-surface-2); cursor: pointer; }
+.pim-pref input { flex: none; margin-top: 3px; accent-color: var(--sh-accent); }
+.pim-pref--warn { border-color: color-mix(in srgb, var(--sh-accent) 45%, var(--sh-border)); }
+@media (max-width: 520px) {
+  .project-import-modal { padding: 8px; }
+  .pim-list { max-height: 140px; }
+}

@@ -20,12 +20,16 @@ import {
 } from "../shared/resource-manager";
 import { ATLAS_IDS } from "../shared/theme-atlas";
 import { createFloatingWindow } from "../shell/floating";
+import { canvasRect } from "../shell/dock";
+import { openDeviceCenter } from "../shell/device-center";
+import { getDevicePolicy } from "../shared/device-capabilities";
 import { onLocaleChange, t } from "../shell/i18n";
 import { bringToFront } from "../shell/layer";
 import { createSelect } from "../shell/select";
 import type { ShellHandle } from "../shell/shell";
 import { setupSlider } from "../shell/slider";
 import { createColorPicker } from "./colorPicker";
+import { createFpsControl, type FpsControlHandle } from "./fps-float";
 import {
 	type AnyPreset,
 	baseColorOf,
@@ -100,6 +104,13 @@ export interface FxSettings {
 
 /** 与 main.ts 共用的第 5 页外观状态（材质 / 环境 / 运动） */
 export interface SurfSettings {
+	/** 正常 3D / 三渲二；旧配置缺省为 normal */
+	renderMode?: "normal" | "toon";
+	/** 正常 3D 的投影方式；三渲二始终锁定 orthographic */
+	projection?: "perspective" | "orthographic";
+	outlineColor?: number;
+	outlineWidth?: number;
+	toonLevels?: number;
 	viewRadius: number;
 	/** 边缘过渡带宽度（×viewRadius）：地面在这段里淡到 0，终点正好是元素硬裁剪线 */
 	viewFeather: number;
@@ -142,11 +153,8 @@ export interface SurfSettings {
 	bloomRadius: number; // bloom 光晕半径（辉光扩散范围）
 	ballLightIntensity: number; // 小球作为点光源的亮度
 	// ── 运动 · 拖尾 ──
-	trailFollowBall: boolean;
-	trailColor: number; // 不跟随小球时的自定义拖尾色
-	trailAlpha: number; // 拖尾透明度 0-1
+	// 仅保留长度；颜色、亮度、透明度与材质全部跟随所属小球。
 	trailPct: number;
-	trailIntensity: number;
 	// ── 运动 · 点亮 ──
 	litEnabled: boolean; // 音符点亮总开关（false = 不点亮任何音符）
 	/** 点亮色跟随小球/路径色（默认开）：开着时下面的点亮颜色设置项隐藏 */
@@ -201,6 +209,7 @@ export interface SettingsPanelHandle {
 	syncDerived(): void;
 	/** 实时渲染帧率（≤4Hz 更新），不触发整页重绘 */
 	syncPerf(fps: number): void;
+	setPerfVisible(visible: boolean): void;
 }
 
 /**
@@ -403,12 +412,6 @@ function note(text: string): HTMLElement {
 	n.textContent = text;
 	return n;
 }
-function riskNote(text: string): HTMLElement {
-	const n = document.createElement("div");
-	n.className = "sp-note sp-rtrisk";
-	n.textContent = text;
-	return n;
-}
 
 /** 正等轴测正方体：折叠气泡与顶栏图标共用同一枚，两处看着就是同一个东西 */
 const CUBE_ICON = `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" draggable="false"><path d="M12 2 21 7 12 12 3 7Z" fill="currentColor" opacity="1"/><path d="M3 7 12 12 12 22 3 17Z" fill="currentColor" opacity="0.48"/><path d="M21 7 12 12 12 22 21 17Z" fill="currentColor" opacity="0.72"/></svg>`;
@@ -446,7 +449,7 @@ export function createSettingsPanel(
 	host.className = "sp-host sp-host--wide";
 
 	const win = createFloatingWindow({
-		storageKey: "midee.float.surf3d",
+		storageKey: "lumiscore.float.surf3d",
 		host,
 		ariaLabel: t("sp.windowAria"),
 		// 折叠气泡悬停/读屏用本窗自己的名字（3D 设置），不能落到外壳默认的「播放器」
@@ -530,8 +533,8 @@ export function createSettingsPanel(
 		resetTip.hidden = true;
 		onResetPage?.(activePage, envTab, motionTab);
 	});
-	// 注释收纳开关（?）：持久化 midee.spNotes，'1' 显示 / '0' 隐藏（默认）
-	const SP_NOTES_KEY = "midee.spNotes";
+	// 注释收纳开关（?）：持久化 lumiscore.spNotes，'1' 显示 / '0' 隐藏（默认）
+	const SP_NOTES_KEY = "lumiscore.spNotes";
 	const notesToggle = document.createElement("button");
 	notesToggle.type = "button";
 	notesToggle.className = "sp-notes-toggle";
@@ -574,7 +577,6 @@ export function createSettingsPanel(
 		{ id: "fx", labelKey: "sp.nav.fx" },
 		{ id: "path", labelKey: "sp.nav.path" },
 		{ id: "env", labelKey: "sp.nav.env" },
-		{ id: "general", labelKey: "sp.nav.general" },
 	];
 	const navBtns: Record<string, HTMLButtonElement> = {};
 	for (const it of NAV_ITEMS) {
@@ -592,7 +594,11 @@ export function createSettingsPanel(
 	content.className = "sp-content";
 
 	split.append(nav, content);
-	host.append(head, split);
+	const fpsControl: FpsControlHandle = createFpsControl({
+		isVisible: () => settings.showFps,
+		onOpenPerformance: () => openDeviceCenter(),
+	});
+	host.append(head, split, fpsControl.root);
 
 	// ── 悬浮弹层（材质下拉 / 颜色下拉窗共用：fixed 挂在 body，避免被滚动区裁剪） ──
 	let popEl: HTMLElement | null = null;
@@ -607,13 +613,14 @@ export function createSettingsPanel(
 		closePop();
 		document.body.append(pop);
 		const r = anchor.getBoundingClientRect();
-		// 用弹窗真实宽度定位：取色面板比锚点宽，按锚点宽算会被视口右边缘裁掉
-		const w = Math.max(240, r.width, pop.offsetWidth);
-		const spaceBelow = window.innerHeight - r.bottom - 16;
-		const openUp = spaceBelow < 240 && r.top > spaceBelow;
-		pop.style.minWidth = `${w}px`;
-		pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - w - 8))}px`;
-		pop.style.maxHeight = `${Math.max(160, Math.min(360, openUp ? r.top - 16 : spaceBelow))}px`;
+		const area = canvasRect();
+		const w = Math.min(Math.max(200, r.width, pop.offsetWidth), Math.max(120, area.w - 16));
+		const spaceBelow = Math.max(0, area.bottom - r.bottom - 8);
+		const spaceAbove = Math.max(0, r.top - area.top - 8);
+		const openUp = spaceBelow < 200 && spaceAbove > spaceBelow;
+		pop.style.minWidth = `${Math.round(w)}px`;
+		pop.style.left = `${Math.max(area.left + 8, Math.min(r.left, area.right - w - 8))}px`;
+		pop.style.maxHeight = `${Math.max(0, Math.min(360, openUp ? spaceAbove : spaceBelow))}px`;
 		if (openUp) pop.style.bottom = `${window.innerHeight - r.top + 4}px`;
 		else pop.style.top = `${r.bottom + 4}px`;
 		const onDown = (e: PointerEvent): void => {
@@ -1033,26 +1040,25 @@ export function createSettingsPanel(
 	// ── 页面切换 ──
 	// 默认页要落在 NAV_ITEMS 里真实存在的项上：原来初始化成 "material"，
 	// 而导航里没有这一项 → renderPage 走 else 分支显示「通用」，但六个 tab 一个都不高亮。
-	let activePage = "general";
+	let activePage = "score";
 	// main.ts 会派生出「生效值」的两项（自动阈值 / 钳到 [0,1] 的光晕半径）：
 	// 记下控件句柄，派生后单独回填，不整页重绘（重绘会打断正在拖的滑轨）
 	let bloomThrCtl: SlideCtl | null = null;
 	let bloomRadCtl: SlideCtl | null = null;
-	let fpsValueEl: HTMLSpanElement | null = null;
 	let envTab: "sky" | "ground" | "ambient" = "sky";
 	// 光源开关是用 keyIntensity 表达的（关 = 写 0），所以「关」这个动作本身会把
 	// 用户设定的强度抹掉，重开时只能凭一个写死的数还原。这里记住最后一次有效强度。
 	let keyOnIntensity = 1.2;
-	let motionTab: "ball" | "trail" | "lit" | "track" = "ball";
+	let motionTab: "ball" | "lit" | "track" = "ball";
 	function showPage(id: string): void {
-		activePage = id;
+		// 旧入口/旧存档的 trail 统一落到小球页内的拖尾分组。
+		activePage = id === "trail" ? "ball" : id;
 		renderPage();
 	}
 	function renderPage(): void {
 		closePop();
 		bloomThrCtl = null;
 		bloomRadCtl = null;
-		fpsValueEl = null;
 		for (const k of Object.keys(navBtns))
 			navBtns[k]!.classList.toggle("sp-nav__btn--on", k === activePage);
 		content.textContent = "";
@@ -1060,9 +1066,9 @@ export function createSettingsPanel(
 		else if (activePage === "ball") renderMotionPage(content, "ball");
 		else if (activePage === "lit") renderMotionPage(content, "lit");
 		else if (activePage === "fx") renderFxPage(content);
-		else if (activePage === "path") renderMotionPage(content, "traj");
+		else if (activePage === "path") renderMotionPage(content, "track");
 		else if (activePage === "env") renderEnvPage(content);
-		else renderGeneral(content);
+		else renderScorePage(content);
 	}
 
 	/** 顶部一排子 tabs（环境：通用/光照/水面/雾效；运动：小球/拖尾/点亮/轨迹线） */
@@ -1529,6 +1535,34 @@ export function createSettingsPanel(
 			root.append(
 				subhead(t("sp.env.sky")),
 				row(
+					t("sp.themePreset"),
+					selectOf(
+						[
+							{ v: "auto", l: t("sp.theme.auto") },
+							...ATLAS_IDS.map((id) => ({ v: id, l: t(`sp.theme.${id}`) })),
+						],
+						settings.theme,
+						(v) => {
+							onChange({ theme: v });
+							renderPage();
+						},
+					),
+				),
+				row(
+					t("sp.sceneThemePreset"),
+					selectOf(
+						[
+							{ v: "auto", l: t("sp.theme.auto") },
+							...ATLAS_IDS.map((id) => ({ v: id, l: t(`sp.theme.${id}`) })),
+						],
+						settings.sceneTheme,
+						(v) => {
+							onChange({ sceneTheme: v });
+							renderPage();
+						},
+					),
+				),
+				row(
 					t("sp.skyBright"),
 					slider(0, 1, 0.01, settings.brightSky, (v) =>
 						onChange({ brightSky: v }),
@@ -1592,6 +1626,13 @@ export function createSettingsPanel(
 			const groundCfg = settings.mat.ground;
 			const patchGround = (over: Partial<ObjMatConfig>): void =>
 				onChange({ mat: { ...settings.mat, ground: { ...groundCfg, ...over } } });
+			const patchGroundTune = (over: Partial<MatTune>): void =>
+				onChange({
+					matTune: {
+						...settings.matTune,
+						ground: { ...settings.matTune.ground, ...over },
+					},
+				});
 			const rerender = (): void => renderPage();
 			const widthCtl = slider(2, Math.max(200, settings.groundWidth), 1, settings.groundWidth, (v) =>
 				onChange({ groundWidth: v, groundWidthAuto: false }),
@@ -1616,6 +1657,18 @@ export function createSettingsPanel(
 					buildMatDropdown("ground", groundCfg, rerender),
 				),
 				row(
+					t("sp.rough"),
+					slider(0, 1, 0.01, settings.matTune.ground.rough, (v) => patchGroundTune({ rough: v })),
+				),
+				row(
+					t("sp.metal"),
+					slider(0, 1, 0.01, settings.matTune.ground.metal, (v) => patchGroundTune({ metal: v })),
+				),
+				row(
+					t("sp.opacity"),
+					slider(0, 1, 0.01, settings.matTune.ground.trans, (v) => patchGroundTune({ trans: v })),
+				),
+				row(
 					t("sp.groundBright"),
 					slider(0, 1, 0.01, settings.brightGround, (v) =>
 						onChange({ brightGround: v }),
@@ -1626,6 +1679,13 @@ export function createSettingsPanel(
 					slider(0, 1, 0.01, settings.glowGround, (v) =>
 						onChange({ glowGround: v }),
 					),
+				),
+				row(
+					t("sp.groundWidthAuto"),
+					checkbox(settings.groundWidthAuto, (checked) => {
+						onChange({ groundWidthAuto: checked });
+						renderPage();
+					}),
 				),
 				row(t("sp.groundWidth"), widthCtl),
 				...(settings.groundWidthAuto ? [note(t("sp.groundWidthAutoNote"))] : []),
@@ -1668,137 +1728,6 @@ export function createSettingsPanel(
 				note(t("sp.ambientNote")),
 			);
 		}
-	}
-
-	function renderGeneral(root: HTMLElement): void {
-		root.append(
-			row(
-				t("sp.themePreset"),
-				selectOf(
-					[
-						{ v: "auto", l: t("sp.theme.auto") },
-						...ATLAS_IDS.map((id) => ({ v: id, l: t(`sp.theme.${id}`) })),
-					],
-					settings.theme,
-					(v) => {
-						onChange({ theme: v });
-						renderPage();
-					},
-				),
-			),
-			row(
-				t("sp.sceneThemePreset"),
-				selectOf(
-					[
-						{ v: "auto", l: t("sp.theme.auto") },
-						...ATLAS_IDS.map((id) => ({ v: id, l: t(`sp.theme.${id}`) })),
-					],
-					settings.sceneTheme,
-					(v) => {
-						onChange({ sceneTheme: v });
-						renderPage();
-					},
-				),
-			),
-		);
-		root.append(
-			row(
-				t("sp.viewRadius"),
-				slider(2, 40, 0.5, settings.viewRadius, (v) =>
-					onChange({ viewRadius: v }),
-				),
-			),
-		);
-		root.append(note(t("sp.viewRadiusNote")));
-		// 过渡带终点 = 元素硬裁剪线：0 = 地面也在裁剪线上直接断掉（会看到一道边）
-		root.append(
-			row(
-				t("sp.viewFeather"),
-				slider(0, 3, 0.05, settings.viewFeather, (v) =>
-					onChange({ viewFeather: v }),
-				),
-			),
-		);
-		root.append(note(t("sp.viewFeatherNote")));
-
-		// 设备：切换会重建渲染器
-		root.append(
-			row(
-				t("sp.device"),
-				selectOf(
-					[
-						{ v: "auto", l: t("sp.device.auto") },
-						{ v: "gpu", l: t("sp.device.gpu") },
-						{ v: "cpu", l: t("sp.device.cpu") },
-					],
-					settings.device,
-					(v) => {
-						onChange({ device: v as DeviceMode });
-						renderPage();
-					},
-				),
-			),
-		);
-		root.append(note(t("sp.deviceNote")));
-
-		root.append(
-			row(
-				t("sp.fpsLimit"),
-				selectOf(
-					[
-						{ v: "0", l: t("sp.fpsUnlimited") },
-						{ v: "30", l: "30 FPS" },
-						{ v: "60", l: "60 FPS" },
-						{ v: "90", l: "90 FPS" },
-						{ v: "120", l: "120 FPS" },
-					],
-					String(settings.fpsLimit),
-					(v) => onChange({ fpsLimit: Number(v) }),
-				),
-			),
-			row(
-				t("sp.showFps"),
-				checkbox(settings.showFps, (c) => {
-					onChange({ showFps: c });
-					renderPage();
-				}),
-			),
-		);
-		if (settings.showFps) {
-			fpsValueEl = document.createElement("span");
-			fpsValueEl.className = "sp-fps";
-			fpsValueEl.textContent = "-- FPS";
-			root.append(row(t("sp.fps"), fpsValueEl));
-		}
-
-		// 光线追踪（实验）：实时阴影
-		root.append(
-			row(
-				t("sp.rt"),
-				checkbox(settings.rt, (c) => {
-					onChange({ rt: c });
-					renderPage();
-				}),
-			),
-		);
-		root.append(riskNote(t("sp.rtNote")));
-
-		// 凸起高度：显示 ×100（世界单位），可拖动/可输入；点「确认重建」才应用
-		// （凸起变化 = 全量重建 3584+ 个 mesh，实时拖动会卡）
-		root.append(
-			confirmAdjust(t("sp.rise"), {
-				min: 0.1,
-				max: 3,
-				step: 0.1,
-				value: Math.round(settings.rise * 100 * 10) / 10,
-				commit: (v) => {
-					onChange({ rise: v / 100 });
-					renderPage();
-				},
-				hint: t("sp.riseHint"),
-			}),
-		);
-
 	}
 
 	/** 可拖动 + 可输入 + 确认按钮（重建类设置用：改完点确认才应用，避免高频全量重建） */
@@ -1869,8 +1798,39 @@ export function createSettingsPanel(
 					}),
 				),
 			),
-			// 凸起高度不在这里：它 = 全量重建 3584+ 个 mesh，只能「改值 + 点确认重建」，
-			// 已收编到「环境 → 通用」的 confirmAdjust（那边显示 ×100 世界单位）。
+			row(
+				t("sp.metal"),
+				slider(0, 1, 0.01, settings.matTune.score.metal, (v) =>
+					onChange({
+						matTune: {
+							...settings.matTune,
+							score: { ...settings.matTune.score, metal: v },
+						},
+					}),
+				),
+			),
+			row(
+				t("sp.opacity"),
+				slider(0, 1, 0.01, settings.matTune.score.trans, (v) =>
+					onChange({
+						matTune: {
+							...settings.matTune,
+							score: { ...settings.matTune.score, trans: v },
+						},
+					}),
+				),
+			),
+			confirmAdjust(t("sp.rise"), {
+				min: 0.1,
+				max: 3,
+				step: 0.1,
+				value: Math.round(settings.rise * 100 * 10) / 10,
+				commit: (v) => {
+					onChange({ rise: v / 100 });
+					renderPage();
+				},
+				hint: t("sp.riseHint"),
+			}),
 			subhead(t("sp.glow")),
 			row(
 				t("sp.selfGlow"),
@@ -1894,7 +1854,6 @@ export function createSettingsPanel(
 				root,
 				[
 					{ id: "ball", label: t("sp.nav.ball") },
-					{ id: "trail", label: t("sp.motion.trail") },
 					{ id: "lit", label: t("sp.nav.lit") },
 					{ id: "track", label: t("sp.motion.track") },
 				],
@@ -1906,7 +1865,6 @@ export function createSettingsPanel(
 			);
 		}
 		if (motionTab === "ball") renderBall(root);
-		else if (motionTab === "trail") renderTrail(root);
 		else if (motionTab === "lit") renderLit(root);
 		else renderTrack(root);
 	}
@@ -1915,20 +1873,21 @@ export function createSettingsPanel(
 	 *  强度 / 自动阈值 / 亮度阈值 / 光晕半径 + 说明。阈值在 auto 时禁用但显示当前自动值。 */
 	function bloomControls(): HTMLElement[] {
 		const out: HTMLElement[] = [];
+		const bloomAllowed = getDevicePolicy().bloom && settings.renderMode !== "toon";
+		if (settings.renderMode === "toon") out.push(note(t("render.toonNote")));
+		const autoCtl = checkbox(settings.bloomAutoThreshold, (c) => {
+			onChange({ bloomAutoThreshold: c });
+			renderPage();
+		});
+		autoCtl.disabled = !bloomAllowed;
+		const strengthCtl = slider(0, 3, 0.05, settings.bloomStrength, (v) =>
+			onChange({ bloomStrength: v }),
+		);
+		strengthCtl.range.disabled = !bloomAllowed;
+		strengthCtl.num.disabled = !bloomAllowed;
 		out.push(
-			row(
-				t("sp.bloomStrength"),
-				slider(0, 3, 0.05, settings.bloomStrength, (v) =>
-					onChange({ bloomStrength: v }),
-				),
-			),
-			row(
-				t("sp.bloomAuto"),
-				checkbox(settings.bloomAutoThreshold, (c) => {
-					onChange({ bloomAutoThreshold: c });
-					renderPage();
-				}),
-			),
+			row(t("sp.bloomStrength"), strengthCtl),
+			row(t("sp.bloomAuto"), autoCtl),
 		);
 		const thr = slider(0, 1, 0.01, settings.bloomThreshold, (v) => {
 			// 手动拖阈值 = 用户明确接管：自动模式当场关掉，否则下一次 applySurf
@@ -1938,7 +1897,7 @@ export function createSettingsPanel(
 		thr.range.addEventListener("pointerup", () => renderPage());
 		thr.num.addEventListener("change", () => renderPage());
 		bloomThrCtl = thr;
-		if (settings.bloomAutoThreshold) {
+		if (settings.bloomAutoThreshold || !bloomAllowed) {
 			// 禁用但正常显示数值位置：自动值由 syncBloomThreshold 算出后
 			// 通过 syncDerived 回填到这里，滑块位置反映真实生效阈值
 			thr.range.disabled = true;
@@ -1951,8 +1910,11 @@ export function createSettingsPanel(
 		const rad = slider(0, 1, 0.05, settings.bloomRadius, (v) =>
 			onChange({ bloomRadius: v }),
 		);
+		rad.range.disabled = !bloomAllowed;
+		rad.num.disabled = !bloomAllowed;
 		bloomRadCtl = rad;
 		out.push(row(t("sp.bloomRadius"), rad));
+		if (!bloomAllowed) out.push(note(t("sp.policyBloomOff")));
 		out.push(note(t("sp.bloomNote")));
 		return out;
 	}
@@ -1976,14 +1938,21 @@ export function createSettingsPanel(
 			]),
 			pathSlider(t("sp.rough"), "ballRough", 0, 1, 0.01),
 			pathSlider(t("sp.metal"), "ballMetal", 0, 1, 0.01),
+			row(
+				t("sp.opacity"),
+				slider(0, 1, 0.01, settings.matTune.ball.trans, (v) =>
+					onChange({
+						matTune: {
+							...settings.matTune,
+							ball: { ...settings.matTune.ball, trans: v },
+						},
+					}),
+				),
+			),
 		);
 		root.append(
 			subhead(t("sp.size")),
 			pathSlider(t("sp.ballSize"), "ballSize", 0.1, 2, 0.01),
-		);
-		root.append(
-			subhead(t("sp.trailGlow")),
-			pathSlider(t("sp.trailLen"), "trailPct", 0, 200, 5),
 		);
 		root.append(
 			subhead(t("sp.emission")),
@@ -1997,51 +1966,21 @@ export function createSettingsPanel(
 			pathSlider(t("sp.ballLight"), "ballLightIntensity", 0, 5, 0.1),
 		);
 		root.append(note(t("sp.fallNote")));
+		// 拖尾已并入小球：颜色、透明度、长度和宽度不再有独立页签。
+		root.append(subhead(t("sp.motion.trail")));
+		renderTrail(root);
 	}
 
 	function renderTrail(root: HTMLElement): void {
-		// meshline 丝带拖尾：宽度随「强度」、透明度随「透明度」
-		root.append(
-			row(
-				t("sp.trailIntensity"),
-				slider(0, 2, 0.05, settings.trailIntensity, (v) =>
-					onChange({ trailIntensity: v }),
-				),
-			),
-		);
-		root.append(
-			row(
-				t("sp.opacity"),
-				slider(0, 1, 0.05, settings.trailAlpha, (v) =>
-					onChange({ trailAlpha: v }),
-				),
-			),
-		);
-		root.append(
-			row(
-				t("sp.trailPct"),
-				slider(0, 200, 5, settings.trailPct, (v) => onChange({ trailPct: v })),
-			),
-		);
-		root.append(
-			row(
-				t("sp.followBall"),
-				checkbox(settings.trailFollowBall, (c) => {
-					onChange({ trailFollowBall: c });
-					renderPage();
-				}),
-			),
-		);
-		if (!settings.trailFollowBall) {
-			root.append(
-				colorRow(t("sp.trailColor"), {
-					value: settings.trailColor,
-					busId: "trail",
-					busName: "sp.bus.trail",
-					defaultColor: 0xffffff,
-					onChange: (v) => onChange({ trailColor: v }),
-				}),
-			);
+		const policy = getDevicePolicy();
+		if (policy.trailPct <= 0) {
+			root.append(note(t("sp.policyTrailOff")));
+		} else {
+			const bar = pathBar();
+			if (bar) root.append(bar);
+			root.append(pathSlider(t("sp.trailLen"), "trailPct", 0, 500, 5));
+			if (policy.trailPct < 500)
+				root.append(note(t("sp.policyTrailCap", { max: policy.trailPct })));
 		}
 		root.append(note(t("sp.trailNote")));
 	}
@@ -2050,6 +1989,13 @@ export function createSettingsPanel(
 		// ── 顶部全局区（路径栏上方）：都是天生无法逐路径的全局项，始终可调 ──
 		root.append(
 			subhead(t("sp.global")),
+			row(
+				t("sp.litEnabled"),
+				checkbox(settings.litEnabled, (checked) => {
+					onChange({ litEnabled: checked });
+					renderPage();
+				}),
+			),
 			// 跟随小球 = 总开关：开着时点亮整套沿用小球的色/亮度/光效，分轨区隐藏
 			row(
 				t("sp.followBall"),
@@ -2102,6 +2048,9 @@ export function createSettingsPanel(
 	}
 
 	function renderFxPage(root: HTMLElement): void {
+		const policy = getDevicePolicy();
+		const toon = settings.renderMode === "toon";
+		const particlesAllowed = policy.particles > 0 && !toon;
 		const patchFx = (over: Partial<FxSettings>): void =>
 			onChange({ fx: { ...settings.fx, ...over } });
 		const setSlideEnabled = (ctl: SlideCtl, enabled: boolean): void => {
@@ -2129,16 +2078,15 @@ export function createSettingsPanel(
 		const ringSoftCtl = slider(1, 6, 0.1, settings.fx.ringSoft, (v) => patchFx({ ringSoft: v }));
 		const ringWaveCtl = slider(0, 1, 0.05, settings.fx.ringWave, (v) => patchFx({ ringWave: v }));
 		for (const ctl of [ringCtl, ringSpreadCtl, ringDurCtl, ringWidthCtl, ringSoftCtl, ringWaveCtl])
-			setSlideEnabled(ctl, settings.fx.ringEnabled);
+			setSlideEnabled(ctl, settings.fx.ringEnabled && particlesAllowed);
+		const ringToggle = checkbox(settings.fx.ringEnabled, (c) => {
+			patchFx({ ringEnabled: c });
+			renderPage();
+		});
+		ringToggle.disabled = !particlesAllowed;
 		root.append(
 			subhead(t("sp.fxRingGroup")),
-			row(
-				t("sp.fx.ring"),
-				checkbox(settings.fx.ringEnabled, (c) => {
-					patchFx({ ringEnabled: c });
-					renderPage();
-				}),
-			),
+			row(t("sp.fx.ring"), ringToggle),
 			row(t("sp.fx.strength"), ringCtl),
 			row(t("sp.fx.ringSpread"), ringSpreadCtl),
 			row(t("sp.fx.ringDur"), ringDurCtl),
@@ -2151,26 +2099,24 @@ export function createSettingsPanel(
 		const sparkSpeedCtl = slider(0, 3, 0.05, settings.fx.sparkSpeed, (v) => patchFx({ sparkSpeed: v }));
 		const sparkSizeCtl = slider(0.02, 0.2, 0.005, settings.fx.sparkSize, (v) => patchFx({ sparkSize: v }));
 		for (const ctl of [sparkCountCtl, sparkSpeedCtl, sparkSizeCtl])
-			setSlideEnabled(ctl, settings.fx.sparkEnabled);
+			setSlideEnabled(ctl, settings.fx.sparkEnabled && particlesAllowed);
+		const sparkToggle = checkbox(settings.fx.sparkEnabled, (c) => {
+			patchFx({ sparkEnabled: c });
+			renderPage();
+		});
+		sparkToggle.disabled = !particlesAllowed;
 		root.append(
 			subhead(t("sp.fxSparkGroup")),
-			row(
-				t("sp.fxSparkGroup"),
-				checkbox(settings.fx.sparkEnabled, (c) => {
-					patchFx({ sparkEnabled: c });
-					renderPage();
-				}),
-			),
+			row(t("sp.fxSparkGroup"), sparkToggle),
 			row(t("sp.fx.sparkCount"), sparkCountCtl),
 			row(t("sp.fx.sparkSpeed"), sparkSpeedCtl),
 			row(t("sp.fx.sparkSize"), sparkSizeCtl),
 		);
-		root.append(
-			row(
-				t("sp.selectiveBloom"),
-				checkbox(settings.selectiveBloom, (c) => onChange({ selectiveBloom: c })),
-			),
-		);
+		const selectiveToggle = checkbox(settings.selectiveBloom, (c) => onChange({ selectiveBloom: c }));
+		selectiveToggle.disabled = !policy.bloom || toon;
+		root.append(row(t("sp.selectiveBloom"), selectiveToggle));
+		if (toon) root.append(note(t("render.toonNote")));
+		else if (!policy.particles) root.append(note(t("sp.policyParticlesOff")));
 		root.append(note(t("sp.fx.note")));
 	}
 
@@ -2264,6 +2210,13 @@ export function createSettingsPanel(
 				}),
 			),
 			row(
+				t("sp.followTrack"),
+				checkbox(!!g.followTrack, (checked) => {
+					onChange({ trackLine: { ...g, followTrack: checked } });
+					renderPage();
+				}),
+			),
+			row(
 				t("sp.color"),
 				colorChip({
 					value: g.color,
@@ -2295,7 +2248,7 @@ export function createSettingsPanel(
 
 	// 开机页要与 renderPage 实际渲染的那一页一致：写死 "material" 时导航里没有这一项，
 	// 内容走 else 分支显示「通用」，六个 tab 却一个都不高亮。
-	showPage("general");
+	showPage("score");
 
 	// 这是非模态悬浮窗，语言可以在它开着时从顶栏切换。标题 / 导航 / aria 都是建窗时
 	// 一次性写进去的，refresh 只重画右栏，所以这三处得跟着一起重译。
@@ -2327,7 +2280,10 @@ export function createSettingsPanel(
 			if (bloomRadCtl) bloomRadCtl.sync(settings.bloomRadius);
 		},
 		syncPerf(fps) {
-			if (fpsValueEl) fpsValueEl.textContent = `${fps.toFixed(1)} FPS`;
+			fpsControl.setFps(fps);
+		},
+		setPerfVisible(visible) {
+			fpsControl.setVisible(visible);
 		},
 	};
 }

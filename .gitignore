@@ -34,6 +34,10 @@ yarn-error.log*
 .npm-cache-tmp/
 __edge_profile/
 coverage/
+test-results/
+playwright-report/
+blob-report/
+.trae-html-share-packages/
 
 # dev backups & scratch
 *-backup-*/
@@ -97,3 +101,47 @@ shell-test-dist/
 public/webmscore/webmscore.lib.js.mem
 lumiscore-legacy/
 shell-test-orig/
+
+# ── 发布包边界：只发布源码 + 运行时资源 + 法定文档 ──────────────────
+# AI / 浏览器调试产物
+.trae/
+.qoder-*
+
+# 材质预设实验台（不属于五步主流程，见 README「目录」）
+src/preset-lab/
+vite.preset-lab.config.ts
+tsconfig.preset-lab.json
+dist-preset-lab/
+
+# 开发期一次性探针 / 诊断 / 线上核对脚本（scripts/ 下，不参与任何 npm 脚本）
+scripts/probe-*.cjs
+scripts/check-*.cjs
+scripts/verify-*.cjs
+scripts/fetch-official-*.cjs
+scripts/diag-toy-ui.cjs
+scripts/real-iframe-shot.cjs
+scripts/repro-old-kernel.cjs
+scripts/shot-cover.cjs
+scripts/oldkernel-*.css
+scripts/preview-*.js
+scripts/preview-*.css
+scripts/gen-symbols.mjs
+
+# 开发期测例台与一次性探针（根目录）
+test/
+test-bed/
+
+# 经典钢琴卷帘应用遗留的静态资源（README「目录」未列入，五步主流程不引用）
+public/soundfont/
+public/test-trail.html
+public/content.css
+public/manifest.webmanifest
+public/samples/README.md
+public/samples/*.mid
+public/icons/moonscore-logo.svg
+/icons/
+
+# 开发文档目录：只保留 CHANGES-0.1.8.md 与 README 引用的 images/
+/docs/*
+!/docs/CHANGES-0.1.8.md
+!/docs/images/

@@ -3,6 +3,8 @@
 // range，键盘 / 触屏 / 读屏 / 自定义样式失效时都回退到原生行为，不会拖不动。
 // 除播放条外，拖动滑轨时临时隐藏其它悬浮窗与下拉，只保留滑轨自身所在容器（拖动条仍显现）。
 
+import { getControlUiMode } from './ui-mode'
+
 export interface SliderPairOpts {
 	/** 数字框显示格式，默认 String(v) */
 	fmt?: (v: number) => string;
@@ -42,6 +44,12 @@ export function setupSlider(
 ): () => void {
 	const existing = sliderSetup.get(range);
 	if (existing) return existing;
+	if (getControlUiMode('slider') === 'native') {
+		range.classList.remove('sh-slider');
+		const noop = (): void => {};
+		sliderSetup.set(range, noop);
+		return noop;
+	}
 	range.classList.add("sh-slider");
 	const updateFill = (): void => {
 		const min = Number(range.min);

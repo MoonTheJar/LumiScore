@@ -18,6 +18,8 @@ import {
   verifyWithVerovio,
 } from './score-preprocess'
 import type { ImportLogs, ImportModalHandle } from './import-modal'
+import { acceptGateReview, applyGateAction, validateGate } from './score-gate'
+import type { GateLocation } from './score-gate'
 import { t } from '../shell/i18n'
 
 export type Fmt =
@@ -195,6 +197,83 @@ export async function runImportPipeline(
   for (const m of ac.auto) push('auto', m)
   for (const m of ac.ok) push('ok', m)
   xml = ac.xml
+
+  // ── 阶段 3 补充：时值校验闸门（ScoreGate 内核，逐条经用户确认）──
+  // 结构校验与 autocorrect 已完成（note id / type / dot 已就位），这里用纯校验模式
+  // （autoSafeFixes/assignNoteIds 关闭，避免与上面重复劳动与重复日志）。
+  // blocked 但带修复动作、或 needs-consent 的每一项，都逐条弹给用户确认：
+  // 同意才应用（内核每次返回完整重校验的新报告），拒绝即中止导入、不落盘。
+  const gateAutoSnapshot = logs.auto.length
+  const gateLocText = (loc: Partial<GateLocation>): string => {
+    const bits: string[] = []
+    if (loc.partIndex !== undefined) bits.push(t('imp.gate.loc.part', { n: loc.partIndex + 1 }))
+    if (loc.measureNumber) bits.push(t('imp.gate.loc.measure', { n: loc.measureNumber }))
+    if (loc.voice) bits.push(t('imp.gate.loc.voice', { n: loc.voice }))
+    return bits.length ? `（${bits.join(' · ')}）` : ''
+  }
+  const abortGate = (): PipelineResult => {
+    setStage(2, 'error')
+    modal.finish('fatal')
+    return finish('fatal')
+  }
+  let gateReport = await validateGate(xml, {
+    autoSafeFixes: false,
+    assignNoteIds: false,
+    expandRepeats: false,
+  })
+  for (let guard = 0; gateReport.status !== 'ready' && guard < 64; guard++) {
+    if (modal.isClosed()) return finish('fatal')
+    const action = gateReport.actions[0]
+    if (action) {
+      const agreed = await modal.requestConsent({
+        title: t(`imp.gate.kind.${action.kind}`),
+        detail: action.description + gateLocText(action.location),
+      })
+      if (!agreed || modal.isClosed()) {
+        push('fatal', t('imp.gate.declined'))
+        return abortGate()
+      }
+      try {
+        gateReport = await applyGateAction(gateReport, action.id)
+      } catch (err) {
+        push('fatal', t('imp.gate.applyFail', { err: String(err).slice(0, 160) }))
+        return abortGate()
+      }
+      push('auto', t('imp.gate.applied', { label: t(`imp.gate.kind.${action.kind}`) }))
+      continue
+    }
+    const review = gateReport.reviews[0]
+    if (review) {
+      const agreed = await modal.requestConsent({
+        title: review.message,
+        detail: t('imp.gate.reviewHint') + gateLocText(review),
+      })
+      if (!agreed || modal.isClosed()) {
+        push('fatal', t('imp.gate.declined'))
+        return abortGate()
+      }
+      gateReport = acceptGateReview(gateReport, review.code)
+      push('ok', t('imp.gate.reviewAccepted', { label: review.message }))
+      continue
+    }
+    break // 没有任何可处理项：交给下面的 blocked 分支
+  }
+  if (gateReport.status !== 'ready') {
+    for (const b of gateReport.blockers) push('fatal', b.message)
+    return abortGate()
+  }
+  {
+    // gate 输出经 DOM 序列化（无 XML 声明头）；只有内容真被改过才采用，
+    // 干净谱保持原字符串，后续日志计数与存储字节都最小化变动。
+    const stripDecl = (s: string): string => s.replace(/^<\?xml[^>]*\?>\s*/, '')
+    if (stripDecl(gateReport.xml) !== stripDecl(xml)) {
+      xml = gateReport.xml
+      // gate 修复动作（如补休止）产生的新音符没有 id；静默重打一次，
+      // 不重复入日志（id 唯一性是第三页按 id 绑 MIDI 时间的前提）。
+      const reid = autocorrectXml(xml)
+      if (!reid.fatal.length) xml = reid.xml
+    }
+  }
   setStage(2, 'done')
 
   // ── 阶段 4：反复展开 ──
@@ -206,8 +285,19 @@ export async function runImportPipeline(
   if (ep.repeat.length) {
     // expandRepeats 克隆小节会复制音符 id，第三页按 id 绑 MIDI 时间时，重复段的音符会
     // 拿到错误时间、圆滑线/连音线点亮错乱；展开后重打一次 id，保证全局唯一。
-    xml = autocorrectXml(xml).xml
+    const reidentified = autocorrectXml(xml)
+    if (reidentified.fatal.length) {
+      for (const e of reidentified.fatal) push('fatal', e)
+      setStage(3, 'error')
+      modal.finish('fatal')
+      return finish('fatal')
+    }
+    for (const m of reidentified.auto) push('auto', m)
+    // 第二次 ok 日志使用展开后的实际音符数，避免沿用展开前计数。
+    for (const m of reidentified.ok) push('ok', m)
+    xml = reidentified.xml
   }
+
   setStage(3, 'done')
 
   // ── Verovio 终检（渲染闸门） ──
@@ -265,15 +355,15 @@ export async function runImportPipeline(
     const midiB64 = toB64(stdMidi)
     const origB64 = midiOrig ? toB64(midiOrig) : null
     try {
-      sessionStorage.setItem('midee.name', name)
-      sessionStorage.setItem('midee.xml', xml)
-      sessionStorage.setItem('midee.midi', midiB64)
-      if (origB64) sessionStorage.setItem('midee.midiOrig', origB64)
-      else sessionStorage.removeItem('midee.midiOrig')
+      sessionStorage.setItem('lumiscore.name', name)
+      sessionStorage.setItem('lumiscore.xml', xml)
+      sessionStorage.setItem('lumiscore.midi', midiB64)
+      if (origB64) sessionStorage.setItem('lumiscore.midiOrig', origB64)
+      else sessionStorage.removeItem('lumiscore.midiOrig')
     } catch (err) {
       // 大谱常见：sessionStorage 一般只有 5MB，超了会抛 QuotaExceededError。
       // 写一半 = 给下游留下「新 XML 配旧 MIDI」的错配谱面，整套撤掉重头来更安全。
-      for (const k of ['midee.name', 'midee.xml', 'midee.midi', 'midee.midiOrig']) {
+      for (const k of ['lumiscore.name', 'lumiscore.xml', 'lumiscore.midi', 'lumiscore.midiOrig']) {
         try {
           sessionStorage.removeItem(k)
         } catch {
@@ -289,14 +379,17 @@ export async function runImportPipeline(
       return
     }
     // 新谱：清掉旧谱的视觉修改 / 排版 / 连线 / 冻结 path 谱面（防跳页读到旧谱）
-    sessionStorage.removeItem('midee.symbolEdits')
-    sessionStorage.removeItem('midee.layout')
-    sessionStorage.removeItem('midee.links')
-    sessionStorage.removeItem('midee.pathSvg')
+    sessionStorage.removeItem('lumiscore.symbolEdits')
+    sessionStorage.removeItem('lumiscore.layout')
+    sessionStorage.removeItem('lumiscore.links')
+    sessionStorage.removeItem('lumiscore.pathSvg')
     onApproved()
   }
 
-  const hasChanges = logs.auto.length > 0 || logs.repeat.length > 0
+  // gate 逐条修复已由用户单独确认过，不再触发整批 confirm：
+  // hasChanges 只统计 gate 之外（结构自动矫正 + 反复展开）的改动。
+  const gateAutoCount = Math.max(0, logs.auto.length - gateAutoSnapshot)
+  const hasChanges = logs.auto.length - gateAutoCount > 0 || logs.repeat.length > 0
   modal.finish(hasChanges ? 'confirm' : 'perfect', { onContinue: commit })
   return finish(hasChanges ? 'confirm' : 'perfect')
 }

@@ -156,7 +156,7 @@ function tagNoteIds(xml: string, autoLog: string[], okLog: string[]): string {
   return new XMLSerializer().serializeToString(doc)
 }
 
-// ── 反复展开（移植自 3dtest-copy） ───────────────────────────
+// ── 反复展开 ──────────────────────────────────────────────────
 const MAX_EXPAND = 2000
 function expandRepeats(xml: string, log: string[]): string {
   const doc = new DOMParser().parseFromString(xml, 'application/xml')
@@ -253,7 +253,12 @@ function expandRepeats(xml: string, log: string[]): string {
       if (!jumped && m.fwd !== null && !stack.some((r) => r.start === m.fwd)) stack.push({ start: m.fwd, times: 2, count: 1 })
       i++
     }
-    if (!order.length || order.length === measures.length) continue
+    // 只有“长度相同且顺序恒等”才是没有展开/跳转。长度相同但顺序可能是
+    // [0,3,0,1]：跳过 ending 与 D.C./Coda 跳转产生的重复恰好抵消，旧判据会
+    // 误跳过克隆与反复标记清理，最终把未线性化的 XML 交给下游。
+    const identity = order.length === measures.length
+      && order.every((idx, k) => idx === k)
+    if (!order.length || identity) continue
     expanded = true
     log.push(t('imp.rep.expand', { a: measures.length, b: order.length }))
     const frag = doc.createDocumentFragment()
@@ -284,16 +289,43 @@ function expandRepeats(xml: string, log: string[]): string {
   return new XMLSerializer().serializeToString(doc).replace(/<!--[\s\S]*?-->/g, '')
 }
 
-/** 结构初检：合法 XML + 有 part + 有音符；返回 fatal 原因列表（空数组=通过） */
+/**
+ * 结构初检：只查与小节时值算法无关的基本合法性。
+ * 不在这里判断每小节总时值、voice/backup 是否填满，避免与正在调整的时值方案冲突。
+ */
 export function checkXmlStructure(rawXml: string): string[] {
   const probe = new DOMParser().parseFromString(rawXml, 'application/xml')
   const parseErr = probe.getElementsByTagName('parsererror')[0]
   if (parseErr) return [t('imp.struct.notXml', { err: (parseErr.textContent ?? '').slice(0, 160) })]
   const parts = Array.from(probe.getElementsByTagName('part'))
   if (!parts.length) return [t('imp.struct.noPart')]
-  const noteCount = parts.reduce((n, p) => n + p.getElementsByTagName('note').length, 0)
-  if (!noteCount) return [t('imp.struct.noNote')]
-  return []
+  const errors: string[] = []
+  let noteCount = 0
+  parts.forEach((part, pi) => {
+    const measures = part.getElementsByTagName('measure')
+    if (!measures.length) errors.push(t('imp.struct.noMeasureInPart', { part: pi + 1 }))
+    const notes = Array.from(part.getElementsByTagName('note'))
+    noteCount += notes.length
+    // 有声部整段没有 <note> 不一定非法（可能是隐式休止），只有全谱无音符才阻断。
+    for (const note of notes) {
+      if (!note.getElementsByTagName('pitch').length
+        && !note.getElementsByTagName('rest').length
+        && !note.getElementsByTagName('unpitched').length) {
+        errors.push(t('imp.struct.noteWithoutPitch', { part: pi + 1 }))
+        break
+      }
+    }
+  })
+  if (!noteCount) errors.push(t('imp.struct.noNote'))
+  for (const div of Array.from(probe.getElementsByTagName('divisions'))) {
+    const text = div.textContent?.trim() ?? ''
+    const value = Number(text)
+    if (!/^\d+$/.test(text) || !Number.isInteger(value) || value <= 0) {
+      errors.push(t('imp.struct.badDivisions', { value: text || '∅' }))
+      break
+    }
+  }
+  return errors
 }
 
 /** 自动矫正：补 <type>、装饰音补 0 时长、注入音符 id */
@@ -343,7 +375,14 @@ export function preprocessScore(rawXml: string, tk: VerovioLike): PreprocessResu
   repeat.push(...ep.repeat)
   // expandRepeats 克隆小节会复制音符 id，第三页按 id 绑 MIDI 时间时，重复段的音符会
   // 拿到错误时间、圆滑线/连音线点亮错乱；有展开时重打一次 id，保证全局唯一。
-  const finalXml = ep.repeat.length ? autocorrectXml(ep.xml).xml : ep.xml
+  let finalXml = ep.xml
+  if (ep.repeat.length) {
+    const reidentified = autocorrectXml(ep.xml)
+    fatal.push(...reidentified.fatal)
+    auto.push(...reidentified.auto)
+    ok.push(...reidentified.ok)
+    finalXml = reidentified.xml
+  }
   const err = verovioProbe(tk, finalXml)
   if (err) fatal.push(err)
   else ok.push(t('imp.vrv.ok'))

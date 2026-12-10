@@ -18,7 +18,7 @@ import {
 const SCORE_API = 'https://api.github.com/repos/musetrainer/library/contents/scores?ref=master'
 const SCORE_RAW_BASE = 'https://raw.githubusercontent.com/musetrainer/library/master/'
 const SCORE_CDN_BASE = 'https://cdn.jsdelivr.net/gh/musetrainer/library@master/'
-const CATALOG_KEY = 'midee.scoreCatalog'
+const CATALOG_KEY = 'lumiscore.scoreCatalog'
 const CATALOG_TTL = 24 * 60 * 60 * 1000 // 24h
 const GROUP = '公版乐谱'
 const CUSTOM_PREFIX = 'custom-'
@@ -252,7 +252,7 @@ const scoreDriver: CategoryDriver = {
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
   },
   inUse: (id) => {
-    try { return sessionStorage.getItem('midee.scoreSource') === id } catch { return false }
+    try { return sessionStorage.getItem('lumiscore.scoreSource') === id } catch { return false }
   },
 }
 
@@ -262,41 +262,23 @@ export function registerScoreLibrary(): void {
   void ensureScoreCatalog().then((c) => setCatalog('score', c))
 }
 
-/** ArrayBuffer → base64（分块 btoa，避免大文件展开实参栈溢出） */
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf)
-  let bin = ''
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
-  }
-  return btoa(bin)
-}
-
-/** 当前会话是否已加载乐谱（决定切换是否需要确认） */
-function hasLoadedScore(): boolean {
-  try { return sessionStorage.getItem('midee.xml') !== null } catch { return false }
-}
-
-/** 写待导入载荷并跳回导入页（切谱确认已在调用前完成，跳过离开守卫避免双重弹窗） */
-function commitImport(name: string, fileName: string, b64: string, sourceId: string): void {
+/** 写待导入资源引用并跳回导入页；原始字节留在 IndexedDB，避免 sessionStorage 配额限制。 */
+function commitImport(name: string, fileName: string, sourceId: string): void {
   try {
-    sessionStorage.setItem('midee.pendingImport', JSON.stringify({
+    sessionStorage.setItem('lumiscore.pendingImport', JSON.stringify({
       name,
       fileName,
       mime: mimeForFile(fileName),
-      b64,
+      id: sourceId,
     }))
-    sessionStorage.setItem('midee.scoreSource', sourceId)
     goStepDirect(1)
   } catch (err) {
     showToast(t('cache.toast.importFailed', { err: String(err) }), 'err')
   }
 }
 
-/** 已加载谱时先弹「切换乐谱」确认；取消返回 false 中止 */
+/** 每次使用已存乐谱都先确认，再回首页走完整矫正/导入流程。 */
 async function confirmSwitch(): Promise<boolean> {
-  if (!hasLoadedScore()) return true
   try {
     return await confirmDialog({
       title: t('switch.title'),
@@ -305,30 +287,32 @@ async function confirmSwitch(): Promise<boolean> {
       cancelText: t('switch.cancel'),
     })
   } catch {
-    return true
+    return false
   }
 }
 
-/** 使用某个已下载乐谱：取 bytes → base64 → 写 pendingImport → 回导入页 */
+/** 使用某个已下载乐谱：确认 → 写资源引用 → 回导入页。 */
 export async function useScore(id: string): Promise<void> {
   if (!(await confirmSwitch())) return
   const stored = await getStored(id)
-  const bytes = stored instanceof ArrayBuffer ? stored : null
-  if (!bytes) return
+  if (!(stored instanceof ArrayBuffer)) return
   const state = getState(id)
   const file = id.split('/').pop() ?? id
   const fallback = state?.name ?? humanize(file)
   const name = getLocale() === 'zh-CN'
     ? state?.label ?? titleZhFor(file) ?? fallback
     : fallback
-  commitImport(name, file, arrayBufferToBase64(bytes), id)
+  commitImport(name, file, id)
 }
 
-/** 导入本地谱子：落库（进入资源显示）→ 写 pendingImport → 回导入页 */
-export async function importCustomScore(file: File): Promise<void> {
-  if (!(await confirmSwitch())) return
+/** 自定义文件只入资源库，不矫正、不确认、不跳页；数量受 IndexedDB 容量而非代码限制。 */
+export async function storeScoreFile(file: File, id?: string): Promise<string> {
   const bytes = await file.arrayBuffer()
-  const id = `${CUSTOM_PREFIX}${Date.now().toString(36)}-${file.name}`
-  await storeCustomResource(id, 'score', file.name, bytes, bytes.byteLength)
-  commitImport(file.name, file.name, arrayBufferToBase64(bytes), id)
+  const key = id ?? `${CUSTOM_PREFIX}${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}-${file.name}`
+  await storeCustomResource(key, 'score', file.name, bytes, bytes.byteLength)
+  return key
+}
+
+export async function importCustomScore(file: File): Promise<void> {
+  await storeScoreFile(file)
 }

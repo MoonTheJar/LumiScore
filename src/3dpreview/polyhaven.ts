@@ -7,8 +7,6 @@
 // 纹理 URL 规律：https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/{id}/{id}_{map}_1k.jpg
 //   map ∈ { diff, nor_gl, rough, disp, ao, ... }
 
-import { registerCache } from '../shared/cache-registry'
-
 export interface PHAsset {
   id: string
   name: string
@@ -24,8 +22,6 @@ const API = 'https://api.polyhaven.com'
 const DL = 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k'
 
 let cache: PHAsset[] | null = null
-/** 列表接口原始 JSON 的字节数（统计用） */
-let listBytes = 0
 const infoCache = new Map<string, { description: string; categories: string[]; tags: string[] }>()
 
 /** 拉全部纹理资源列表（按名称排序）。
@@ -40,7 +36,6 @@ export async function fetchTextureList(): Promise<PHAsset[]> {
       const r = await fetch(`${API}/assets?type=textures`)
       if (!r.ok) throw new Error(`polyhaven ${r.status}`)
       const raw = await r.text()
-      listBytes = new TextEncoder().encode(raw).length
       // 注意：Poly Haven 返回的是 { [id]: { name, ... } } 映射，id 是外层 key，
       // value 对象本身不含 id 字段（直接读 a.id 会得到 undefined，导致贴图 URL 全 404）。
       const json = JSON.parse(raw) as Record<string, {
@@ -83,18 +78,3 @@ export async function fetchAssetInfo(id: string): Promise<{ description: string;
 export function mapUrl(id: string, kind: 'diff' | 'nor_gl' | 'rough' | 'ao'): string {
   return `${DL}/${id}/${id}_${kind}_1k.jpg`
 }
-
-// 登记到「设置 → 缓存设置」：这里只清「贴图索引」，图片本体由浏览器 HTTP 缓存管理
-registerCache({
-  id: 'texIndex',
-  labelKey: 'cache.texIndex',
-  descKey: 'cache.texIndex.desc',
-  stats: () => ({ count: cache ? 1 + infoCache.size : 0, bytes: cache ? listBytes : 0 }),
-  clear: () => {
-    const n = cache ? 1 : 0
-    cache = null
-    listBytes = 0
-    infoCache.clear()
-    return n
-  },
-})

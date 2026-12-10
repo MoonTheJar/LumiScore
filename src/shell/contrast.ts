@@ -6,6 +6,8 @@
 // WebGL 画布默认 preserveDrawingBuffer: false，别的时机读出来是空帧，
 // 因此这里不做定时轮询，只暴露一个 sample() 让页面在 render 之后同帧调用。
 
+import { getEffectiveLayout } from './layout-mode'
+
 const mqUltra = /* @__PURE__ */ matchMedia('(min-aspect-ratio: 2/1)')
 
 /** 平均亮度低于这个值就算「暗底」，前景用浅色 */
@@ -15,7 +17,7 @@ const DARK_THRESHOLD = 0.5
 const GRID_W = 6
 const GRID_H = 3
 
-type Slot = 'title' | 'player'
+type Slot = 'title' | 'player' | 'fps'
 
 export interface ContrastProbe {
   /** 页面在 renderer.render() 之后同一同步任务里调用 */
@@ -30,81 +32,114 @@ export function createContrastProbe(getCanvas: () => HTMLCanvasElement | null): 
   scratch.height = GRID_H
   const ctx = scratch.getContext('2d', { willReadFrequently: true })
   const root = document.documentElement
-  const applied: Record<Slot, string> = { title: '?', player: '?' }
+  const applied: Record<Slot, string> = { title: '?', player: '?', fps: '?' }
 
   /** 元素背后那块画布的平均亮度（0~1）；量不到返回 null */
-  function luminance(el: HTMLElement | null): number | null {
+  async function luminance(el: HTMLElement | null): Promise<number | null> {
     const src = getCanvas()
-    if (!el || !src || !ctx) return null
+    if (!el || !src || !ctx || typeof createImageBitmap !== 'function') return null
     const r = el.getBoundingClientRect()
     const c = src.getBoundingClientRect()
     if (r.width < 2 || r.height < 2 || c.width < 2 || src.width < 2) return null
-    // CSS 像素 → 画布像素（画布按 DPR 放大过）
     const k = src.width / c.width
     const x = Math.max(0, Math.min(src.width - 1, (r.left - c.left) * k))
     const y = Math.max(0, Math.min(src.height - 1, (r.top - c.top) * k))
     const w = Math.max(1, Math.min(src.width - x, r.width * k))
     const h = Math.max(1, Math.min(src.height - y, r.height * k))
+    let bitmap: ImageBitmap
     try {
-      ctx.drawImage(src, x, y, w, h, 0, 0, GRID_W, GRID_H)
+      bitmap = await createImageBitmap(src, x, y, w, h, {
+        resizeWidth: GRID_W,
+        resizeHeight: GRID_H,
+        resizeQuality: 'high',
+      })
     } catch {
-      return null // 画布尺寸还没定，下一帧再来
+      return null
     }
-    const d = ctx.getImageData(0, 0, GRID_W, GRID_H).data
-    let sum = 0
-    for (let i = 0; i < d.length; i += 4) {
-      sum += (0.2126 * d[i]! + 0.7152 * d[i + 1]! + 0.0722 * d[i + 2]!) / 255
+    try {
+      ctx.drawImage(bitmap, 0, 0)
+      const d = ctx.getImageData(0, 0, GRID_W, GRID_H).data
+      let sum = 0
+      for (let i = 0; i < d.length; i += 4) {
+        sum += (0.2126 * d[i]! + 0.7152 * d[i + 1]! + 0.0722 * d[i + 2]!) / 255
+      }
+      return sum / (d.length / 4)
+    } finally {
+      bitmap.close()
     }
-    return sum / (d.length / 4)
   }
 
   function put(slot: Slot, on: 'light' | 'dark' | ''): void {
     if (applied[slot] === on) return
     applied[slot] = on
-    const name = slot === 'title' ? 'ultraTitleFg' : 'ultraPlayerFg'
+    const name = slot === 'title' ? 'ultraTitleFg' : slot === 'player' ? 'ultraPlayerFg' : 'ultraFpsFg'
     if (on) root.dataset[name] = on
     else delete root.dataset[name]
   }
 
   function reset(): void {
+    sampleGeneration++
+    lastRead = -1e9
     put('title', '')
     put('player', '')
+    put('fps', '')
   }
 
-  let cached: { title: HTMLElement | null; player: HTMLElement | null; at: number } = {
+  let cached: { title: HTMLElement | null; player: HTMLElement | null; fps: HTMLElement | null; at: number } = {
     title: null,
     player: null,
+    fps: null,
     at: -1e9,
   }
 
-  // 上次真正读回画布亮度的时间。drawImage + getImageData 会把 GPU 强制同步，
-  // 超宽屏下每帧读一次是卡顿主凶之一；节流到 ≥300ms 读一次，期间沿用上次结果。
+  // 同帧发起异步快照并缩成 6×3，避免直接同步读回大画布；≥300ms 才采样一次。
   let lastRead = -1e9
+  let sampleGeneration = 0
+  let reading = false
 
   function sample(): void {
-    if (!mqUltra.matches) {
-      reset()
-      lastRead = -1e9 // 媒介切走后重置计时，回来首帧立即测
+    const rail = getEffectiveLayout() === 'rail'
+    if (!rail) {
+      put('title', '')
+      put('player', '')
+    }
+    if (!rail && !document.querySelector('.fps-float')) {
+      put('fps', '')
       return
     }
     const now = performance.now()
-    // 距上次读回不足 300ms 直接沿用上次结果（首帧 lastRead=-1e9 必走测量）
-    if (now - lastRead < 300) return
+    if (reading || now - lastRead < 300) return
     lastRead = now
-    // 元素每帧查一次太浪费，300ms 缓存一轮足够（折叠/换段都会过期重查）
-    if (now - cached.at > 300 || !cached.title || !cached.player) {
+    if (now - cached.at > 300 || !cached.title || !cached.player || !cached.fps) {
       cached = {
         title: document.querySelector<HTMLElement>('.sh-title'),
         player: document.querySelector<HTMLElement>('.sh-float:has(> .sh-pb) .sh-pb'),
+        fps: document.querySelector<HTMLElement>('.fps-float'),
         at: now,
       }
     }
-    const lt = luminance(cached.title)
-    put('title', lt === null ? '' : lt < DARK_THRESHOLD ? 'light' : 'dark')
-    const lp = luminance(cached.player)
-    put('player', lp === null ? '' : lp < DARK_THRESHOLD ? 'light' : 'dark')
+    const generation = ++sampleGeneration
+    reading = true
+    void (async () => {
+      try {
+        const [lt, lp, lf] = await Promise.all([
+          rail ? luminance(cached.title) : Promise.resolve(null),
+          rail ? luminance(cached.player) : Promise.resolve(null),
+          luminance(cached.fps),
+        ])
+        if (generation !== sampleGeneration) return
+        if (rail) {
+          put('title', lt === null ? '' : lt < DARK_THRESHOLD ? 'light' : 'dark')
+          put('player', lp === null ? '' : lp < DARK_THRESHOLD ? 'light' : 'dark')
+        }
+        put('fps', lf === null ? '' : lf < DARK_THRESHOLD ? 'light' : 'dark')
+      } finally {
+        reading = false
+      }
+    })()
   }
 
   mqUltra.addEventListener('change', reset)
+  window.addEventListener('lumi:layout-mode', reset)
   return { sample, reset }
 }

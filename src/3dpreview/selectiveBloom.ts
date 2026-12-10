@@ -14,6 +14,7 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { FXAAShader } from "three/examples/jsm/shaders/FXAAShader.js";
+import type { FrameGraph } from "../engine/frame/frame-graph";
 
 /** 发光层：只有该层上的物体参与 bloom pass */
 export const BLOOM_LAYER = 1;
@@ -57,6 +58,8 @@ export interface SelectiveBloom {
 	/** 发光缓冲里本帧最亮源的亮度（高通着色器同一口径）。
 	 *  阈值高于它 = bloom 整层输出纯黑，strength/radius 全成空转——自动阈值靠这个数判定。 */
 	peakLuma: () => number;
+	/** 把 composer/pass 纳入统一 RenderTarget 与 pass 生命周期 */
+	registerFrameGraph: (graph: FrameGraph) => void;
 	/** 释放两个 composer 的渲染目标；renderer 被重建（切换设备）后必须调用 */
 	dispose: () => void;
 }
@@ -107,9 +110,31 @@ export function createSelectiveBloom(opts: {
 		sky: 0,
 	};
 	let selective = true;
+	let graph: FrameGraph | null = null;
+	const renderComposer = (
+		composer: EffectComposer,
+		pass: { renderToScreen: boolean },
+		reads: THREE.Texture[] = [],
+	): void => {
+		if (!graph) {
+			composer.render();
+			return;
+		}
+		graph.beginPass(pass);
+		for (const texture of reads) graph.bindRead(texture);
+		try {
+			graph.assertNoFeedback(composer.writeBuffer);
+			composer.render();
+		} finally {
+			for (const texture of reads) graph.unbindRead(texture);
+			graph.endPass(pass);
+		}
+	};
 
-	// 相机同时看普通层与发光层
-	camera.layers.enable(BLOOM_LAYER);
+	// 主相机只看普通层；Bloom 离屏渲染前会临时切到发光层。
+	// 不能长期同时启用两层：球晕、圆晕等只用于发光缓冲，一旦进入主场景，
+	// 就会在符头/地面上形成不应存在的白色贴片。
+	camera.layers.set(0);
 
 	// 发光缓冲按 renderScale 降分辨率渲染（合成时自然上采样），主 composer 保持全尺寸
 	const bloomW = Math.max(1, Math.round(opts.width * renderScale));
@@ -241,55 +266,69 @@ export function createSelectiveBloom(opts: {
 
 	function renderFrame(): void {
 		const prevMask = camera.layers.mask;
-		if (bloomPass.strength <= 0) {
-			camera.layers.mask = 1;
-			renderer.render(scene, camera);
-			camera.layers.mask = prevMask;
-			return;
-		}
 		const prevBg = scene.background;
-		if (!selective) {
-			bloomRenderPass.clearColor = prevBg instanceof THREE.Color ? prevBg : blackColor;
-			camera.layers.mask = prevMask;
-			bloomComposer.render();
-			tBloom.value = bloomComposer.renderTarget2.texture;
+		const prevClearColor = bloomRenderPass.clearColor;
+		let shots: GlowShot[] | null = null;
+		try {
+			if (bloomPass.strength <= 0) {
+				camera.layers.mask = 1;
+				renderer.render(scene, camera);
+				return
+			}
+			if (!selective) {
+				bloomRenderPass.clearColor = prevBg instanceof THREE.Color ? prevBg : blackColor;
+				camera.layers.mask = prevMask;
+				renderComposer(bloomComposer, bloomRenderPass)
+				tBloom.value = bloomComposer.readBuffer.texture
+				camera.layers.mask = 1
+				renderComposer(composer, mixPass, [bloomComposer.readBuffer.texture, composer.readBuffer.texture])
+				return
+			}
+			// 主场景 composer 必须先回到普通层，避免继承上一帧的 BLOOM_LAYER
+			// 把仅用于发光缓冲的对象再次画进底色，造成白斑和重影。
 			camera.layers.mask = 1;
-			composer.render();
-			camera.layers.mask = prevMask;
-			return;
+			const boosted = boostBloomColors()
+			shots = boosted.shots
+			if (boosted.active === 0 && glow.sky <= 0) {
+				camera.layers.mask = 1
+				renderer.render(scene, camera)
+				return
+			}
+			// 天空：开了光效才把背景色当发光缓冲的底色，否则一律黑底
+			if (glow.sky > 0 && prevBg instanceof THREE.Color) {
+				bloomClearColor.copy(prevBg).multiplyScalar(glow.sky * GLOW_GAIN)
+				bloomRenderPass.clearColor = bloomClearColor
+			} else {
+				bloomRenderPass.clearColor = blackColor
+			}
+			scene.background = null
+			camera.layers.mask = 1 << BLOOM_LAYER
+			renderComposer(bloomComposer, bloomRenderPass)
+			camera.layers.mask = 1
+			tBloom.value = bloomComposer.readBuffer.texture
+			renderComposer(composer, mixPass, [bloomComposer.readBuffer.texture, composer.readBuffer.texture])
+		} finally {
+			if (shots) restoreBloomColors(shots)
+			scene.background = prevBg
+			bloomRenderPass.clearColor = prevClearColor
+			camera.layers.mask = prevMask
 		}
-		const { shots, active } = boostBloomColors();
-		if (active === 0 && glow.sky <= 0) {
-			restoreBloomColors(shots);
-			scene.background = prevBg;
-			camera.layers.mask = 1;
-			renderer.render(scene, camera);
-			camera.layers.mask = prevMask;
-			return;
-		}
-		// 天空：开了光效才把背景色当发光缓冲的底色，否则一律黑底
-		if (glow.sky > 0 && prevBg instanceof THREE.Color) {
-			bloomClearColor.copy(prevBg).multiplyScalar(glow.sky * GLOW_GAIN);
-			bloomRenderPass.clearColor = bloomClearColor;
-		} else {
-			bloomRenderPass.clearColor = blackColor;
-		}
-		scene.background = null; // 否则 three 会用背景色清屏，盖掉上面的 clearColor
-		camera.layers.mask = 1 << BLOOM_LAYER;
-		bloomComposer.render();
-
-		restoreBloomColors(shots);
-		scene.background = prevBg;
-		camera.layers.mask = 1;
-		tBloom.value = bloomComposer.renderTarget2.texture;
-		composer.render();
-		camera.layers.mask = prevMask;
 	}
 
 	return {
 		glow,
 		get selective() { return selective; },
 		set selective(v: boolean) { selective = v; },
+		registerFrameGraph(next: FrameGraph): void {
+			graph = next
+			graph.registerTarget('bloom.read', bloomComposer.renderTarget1, renderScale)
+			graph.registerTarget('bloom.write', bloomComposer.renderTarget2, renderScale)
+			graph.registerTarget('scene.read', composer.renderTarget1)
+			graph.registerTarget('scene.write', composer.renderTarget2)
+			graph.registerPass(bloomRenderPass)
+			graph.registerPass(mixPass)
+			graph.registerPass(fxaaPass)
+		},
 		renderFrame,
 		setSize: (w, h) => {
 			const dpr = renderer.getPixelRatio();

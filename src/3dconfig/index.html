@@ -3,10 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <script>
+    // 一次性旧偏好迁移：midee.* → lumiscore.*（新键优先，随后删除旧键）。
+    try{(function(){for(const st of [localStorage,sessionStorage]){for(let i=st.length-1;i>=0;i--){const k=st.key(i);if(k&&k.startsWith('midee.')){const nk='lumiscore.'+k.slice(6);if(st.getItem(nk)===null){const v=st.getItem(k);if(v!==null)st.setItem(nk,v)}st.removeItem(k)}}}})()}catch(e){}
+  </script>
   <title>星跃谱 LumiScore · 轨迹形状</title>
   <meta name="color-scheme" content="light dark" />
   <link rel="icon" type="image/svg+xml" href="../../icons/lumiscore-favicon.svg" />
   <link rel="stylesheet" href="../../shell-theme.css" />
+  <script src="../../runtime-notice.js"></script>
   <!-- 首屏这几件事必须内联（外链脚本和模块都要等整张依赖图下载求值完才执行）：
        ① 主题/动效偏好：原来要等 JS 才写 data-theme，暗色用户必然先白闪一下再转暗；
        ② data-boot='1'：让 public/shell-theme.css 里的令牌副本先顶着首帧，
@@ -21,12 +26,19 @@
       var root = document.documentElement
       root.dataset.boot = '1'
       try {
-        var tm = localStorage.getItem('midee.theme') || 'system'
+        var tm = localStorage.getItem('lumiscore.theme') || 'system'
         root.dataset.theme =
           tm === 'dark' || (tm === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
             ? 'dark'
             : 'light'
-        root.dataset.motion = localStorage.getItem('midee.motion') === 'reduced' ? 'reduced' : 'full'
+        var accent = localStorage.getItem('lumiscore.accent')
+        var accentMap = { blue: 'dailan', purple: 'jinzi', green: 'zhuqing', orange: 'hupo', rose: 'yanzhi', cyan: 'canglang' }
+        if (accent && !/^(zhusha|hupo|qiuxiang|zhuqing|canglang|dailan|jinzi|yanzhi|xuanmo)$/.test(accent)) {
+          accent = accentMap[accent] || 'dailan'
+          localStorage.setItem('lumiscore.accent', accent)
+        }
+        root.dataset.accent = accent || 'dailan'
+        root.dataset.motion = localStorage.getItem('lumiscore.motion') === 'reduced' ? 'reduced' : 'full'
       } catch (e) {
         /* 隐私模式读不到 localStorage：按默认亮色 */
       }
@@ -37,7 +49,7 @@
       // 所以约定模块顶层走完要调 __lumiReady()。没调到 = 初始化被中断。
       var zh = true
       try {
-        var saved = localStorage.getItem('midee.locale')
+        var saved = localStorage.getItem('lumiscore.locale')
         zh = saved ? saved.indexOf('zh') === 0 : (navigator.language || '').indexOf('zh') === 0
       } catch (e) {
         /* 默认中文 */
@@ -54,53 +66,26 @@
         return !!(e && e.message && (!e.target || e.target === window))
       }
       function show(reason) {
-        if (box || root.dataset.topbar === 'expanded') return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail'
-        box.setAttribute('role', 'alert')
-        box.textContent = L.head + (reason ? L.sep + reason : '') + L.tail
-        var btn = document.createElement('button')
-        btn.type = 'button'
-        btn.textContent = L.retry
-        btn.addEventListener('click', function () {
-          location.reload()
+        if (box || root.dataset.topbar === 'expanded' || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.head + (reason ? L.sep + reason : '') + L.tail,
+          actions: [{ label: L.retry, primary: true, onClick: function () { location.reload() } }],
         })
-        box.appendChild(btn)
-        document.body.appendChild(box)
       }
       // 装配中断专用：不看 topbar，把错误原文摊开，给「重新加载」和「暂不处理」两个出口
       function showAsm() {
-        if (asm.ready || asm.hushed || box) return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail lumi-bootfail--asm'
-        box.setAttribute('role', 'alert')
-        var p = document.createElement('div')
-        p.textContent = L.asm
-        box.appendChild(p)
-        if (asm.err) {
-          var d = document.createElement('div')
-          d.className = 'lumi-bootfail__err'
-          d.textContent = asm.err
-          box.appendChild(d)
-        }
-        var r = document.createElement('button')
-        r.type = 'button'
-        r.textContent = L.retry
-        r.addEventListener('click', function () {
-          location.reload()
+        if (asm.ready || asm.hushed || box || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.asm,
+          detail: asm.err,
+          tone: 'warning',
+          actions: [
+            { label: L.retry, primary: true, onClick: function () { location.reload() } },
+            { label: L.ignore, onClick: function () { asm.hushed = true; box = null } },
+          ],
         })
-        var x = document.createElement('button')
-        x.type = 'button'
-        x.className = 'lumi-bootfail__x'
-        x.textContent = L.ignore
-        x.addEventListener('click', function () {
-          // 记下「暂不处理」：15s 那条兜底定时器不能再把横幅弹回来
-          asm.hushed = true
-          box.remove()
-          box = null
-        })
-        box.append(r, x)
-        document.body.appendChild(box)
       }
       // 报错先宽限 1.5s：无关资源 404 不该抢先把人吓一跳，外壳正常挂上就一笔勾销；
       // 装配未完成时的脚本错误就是真凶，不等。
@@ -187,7 +172,7 @@
     }
     .p3-opt:hover { border-color: var(--sh-accent); }
     .p3-opt[aria-pressed='true'] {
-      border-color: var(--sh-accent);
+      border-color: var(--sh-accent-on-soft);
       background: var(--sh-accent-soft);
     }
     .p3-opt__name { font-size: 13px; font-weight: 600; }
@@ -216,25 +201,6 @@
     }
     .p3-soon__t { font-size: 14px; font-weight: 650; color: var(--sh-text); }
     .p3-soon__d { margin-top: 6px; font-size: 12.5px; line-height: 1.7; color: var(--sh-muted); }
-    .p3-soon__bar {
-      margin: 14px auto 0;
-      width: 180px;
-      height: 4px;
-      border-radius: 2px;
-      background: var(--sh-surface-2);
-      overflow: hidden;
-    }
-    .p3-soon__bar > i {
-      display: block;
-      height: 100%;
-      width: 100%;
-      background: var(--sh-accent);
-      transform-origin: left center;
-      animation: p3-countdown 2.5s linear forwards;
-    }
-    @keyframes p3-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
-    @media (prefers-reduced-motion: reduce) { .p3-soon__bar > i { animation: none; } }
-
     .p3-warn {
       margin-top: 14px;
       padding: 9px 12px;
@@ -267,7 +233,6 @@
       <div class="p3-soon">
         <div class="p3-soon__t" data-i18n="p3.soon.t"></div>
         <div class="p3-soon__d" data-i18n="p3.soon.d"></div>
-        <div class="p3-soon__bar"><i></i></div>
       </div>
 
       <div class="sh-foot">

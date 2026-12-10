@@ -4,6 +4,7 @@
 // 键盘可达：按钮上 ArrowDown/Up/Enter/Space 展开，列表内方向键/Home/End 移动、Enter 选中、
 // Esc 关闭并把焦点还给按钮（role=listbox/option + aria-expanded）。
 import { bringToFront } from './layer'
+import { getControlUiMode } from './ui-mode'
 
 export interface SelectOption {
   v: string
@@ -57,6 +58,52 @@ export function createSelect(opts: {
 }): SelectHandle {
   let list = opts.options;
   let cur = opts.value;
+
+  if (getControlUiMode('select') === 'native') {
+    const select = document.createElement('select');
+    select.className = 'sh-select sh-select-native' + (opts.className ? ' ' + opts.className : '');
+    if (opts.ariaLabel) select.setAttribute('aria-label', opts.ariaLabel);
+    const rebuild = (): void => {
+      select.replaceChildren();
+      let group: HTMLOptGroupElement | null = null;
+      for (const option of list) {
+        if (option.grp && option.grp !== group?.label) {
+          group = document.createElement('optgroup');
+          group.label = option.grp;
+          select.append(group);
+        } else if (!option.grp) {
+          group = null;
+        }
+        const item = document.createElement('option');
+        item.value = option.v;
+        item.textContent = option.l;
+        ;(group ?? select).append(item);
+      }
+      select.value = cur;
+    };
+    select.addEventListener('change', () => {
+      cur = select.value;
+      opts.onChange(cur);
+    });
+    rebuild();
+    return {
+      el: select,
+      value: () => cur,
+      setValue(v: string): void {
+        cur = v;
+        select.value = v;
+      },
+      setOptions(next: SelectOption[]): void {
+        list = next;
+        if (!list.some((x) => x.v === cur)) cur = list[0]?.v ?? '';
+        rebuild();
+      },
+      setDisabled(b: boolean): void {
+        select.disabled = b;
+        select.classList.toggle('is-disabled', b);
+      },
+    };
+  }
 
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -145,23 +192,31 @@ export function createSelect(opts: {
         closeOpen();
       }
     });
-    document.body.append(dd);
+    ;(btn.closest('dialog[open]') ?? document.body).append(dd);
     const r = btn.getBoundingClientRect();
-    const w = dd.offsetWidth || 252;
+    const cs = getComputedStyle(document.documentElement);
+    const px = (name: string, fallback = 0): number => {
+      const value = Number.parseFloat(cs.getPropertyValue(name));
+      return Number.isFinite(value) ? value : fallback;
+    };
+    const area = {
+      left: px('--sh-dock-left'),
+      right: window.innerWidth - px('--sh-side-inset') - px('--sh-dock-right'),
+      top: px('--sh-canvas-top', px('--sh-dock-top', 54)),
+      bottom: window.innerHeight - px('--sh-dock-bottom'),
+      w: Math.max(0, window.innerWidth - px('--sh-side-inset') - px('--sh-dock-right') - px('--sh-dock-left')),
+    };
+    const w = Math.min(dd.offsetWidth || 252, Math.max(120, area.w - 16));
     const full = dd.offsetHeight || 120;
     dd.style.position = 'fixed';
-    dd.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - w - 8))}px`;
-    // 优先向下展开：下方空间不够时**压缩列表高度**（内部滚动），而不是把整块弹到
-    // 按钮上方——悬浮窗里的下拉弹上去会被窗口上沿裁掉一截，看着像"被挤到窗下面"。
-    const below = window.innerHeight - r.bottom - 12;
-    const above = r.top - 12;
-    if (below >= 96 || below >= above) {
-      dd.style.maxHeight = `${Math.max(64, Math.min(full, below))}px`;
-      dd.style.top = `${r.bottom + 4}px`;
-    } else {
-      dd.style.maxHeight = `${Math.max(64, Math.min(full, above))}px`;
-      dd.style.top = `${Math.max(8, r.top - dd.offsetHeight - 4)}px`;
-    }
+    dd.style.width = `${Math.round(w)}px`;
+    dd.style.left = `${Math.max(area.left + 8, Math.min(r.left, area.right - w - 8))}px`;
+    const below = Math.max(0, area.bottom - r.bottom - 8);
+    const above = Math.max(0, r.top - area.top - 8);
+    const room = below >= 96 || below >= above ? below : above;
+    dd.style.maxHeight = `${Math.max(0, Math.min(full, room))}px`;
+    if (below >= 96 || below >= above) dd.style.top = `${r.bottom + 4}px`;
+    else dd.style.top = `${Math.max(area.top + 8, r.top - dd.offsetHeight - 4)}px`;
     openDd = { el: dd, btn };
     btn.classList.add('is-open');
     btn.setAttribute('aria-expanded', 'true');

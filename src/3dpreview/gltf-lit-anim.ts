@@ -84,7 +84,7 @@ export function injectLitAnimation(
 	const extraStart = bin.length + binPad;
 	const extraBytes = new Uint8Array(floats.length * 4);
 	const dv = new DataView(extraBytes.buffer);
-	floats.forEach((f, i) => dv.setFloat32(i * 4, f, true));
+	floats.forEach((f, i) => { dv.setFloat32(i * 4, f, true) });
 	const newBin = new Uint8Array(extraStart + extraBytes.length);
 	newBin.set(bin, 0);
 	newBin.set(extraBytes, extraStart);

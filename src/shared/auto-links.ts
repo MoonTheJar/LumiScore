@@ -1,7 +1,6 @@
-// ── 自动连线纯函数核心（移植自 3dtest-copy r44，零 DOM 渲染依赖）──────────────
+// ── 自动连线纯函数核心（零 DOM 渲染依赖）──────────────────────────────────────
 // 六策略 = scope('voice' | 'voiceStable' | 'staff') × succ('onset' | 'release')。
 // 索引即节点 id：heads 数组下标（rest 占位但不参与成链，tieCont 延续音也剔除）。
-// 参考：3dtest-copy/自动连线策略移植清单.md
 
 export type AutoScope = 'voice' | 'voiceStable' | 'staff'
 export type AutoSucc = 'onset' | 'release'
@@ -210,6 +209,67 @@ export function parseXmlHeads(xml: string): XmlHead[] {
   return out
 }
 
+/**
+ * 两组端口的多对多配对（纯函数）。S/T 为符头在 hs 中的下标；返回实际节点对。
+ * 先按音高均匀映射，再分别补齐未覆盖的 source / target。
+ * 单独导出是为了让「数量不等 + 有端口未覆盖」的分支可直接回归。
+ */
+export function matchPortPairs(
+  S0: readonly number[],
+  T0: readonly number[],
+  guard: (s: number, t: number) => boolean,
+  pitchAt: (i: number) => number,
+): Array<[number, number]> {
+  const byP = (a: number, b: number): number => pitchAt(a) - pitchAt(b) || a - b
+  const S = [...new Set(S0)].sort(byP)
+  const T = [...new Set(T0)].sort(byP)
+  if (!S.length || !T.length) return []
+  const N = S.length, M = T.length
+  const pairs = new Set<string>()
+  const add = (si: number, ti: number): void => {
+    const s = S[si]!, t = T[ti]!
+    if (s === t || !guard(s, t)) return
+    pairs.add(`${si}>${ti}`)
+  }
+  for (let si = 0; si < N; si++) add(si, Math.min(M - 1, Math.floor(((2 * si + 1) * M) / (2 * N))))
+  for (let ti = 0; ti < M; ti++) add(Math.min(N - 1, Math.floor(((2 * ti + 1) * N) / (2 * M))), ti)
+  const cover = (dir: 's' | 't'): void => {
+    const A = dir === 's' ? N : M
+    const B = dir === 's' ? M : N
+    const ratio = B / A
+    const has = (a: number, b: number): boolean => (dir === 's' ? pairs.has(`${a}>${b}`) : pairs.has(`${b}>${a}`))
+    const ok = (a: number, b: number): boolean => {
+      // dir='t' 时 a 是 T 的下标、b 是 S 的下标；方向必须保持 S→T。
+      // 旧实现误取 T[b]/S[a]：b 可达 N-1（N≠M 时越界 → undefined），
+      // 且 guard 的端点顺序被颠倒，补边判断与实际写入的边不一致。
+      const s = dir === 's' ? S[a]! : S[b]!
+      const t = dir === 's' ? T[b]! : T[a]!
+      return s !== t && guard(s, t)
+    }
+    const put = (a: number, b: number): void => { if (dir === 's') pairs.add(`${a}>${b}`); else pairs.add(`${b}>${a}`) }
+    for (let a = 0; a < A; a++) {
+      let covered = false
+      for (let b = 0; b < B; b++) if (has(a, b)) { covered = true; break }
+      if (covered) continue
+      const ideal = (a + 0.5) * ratio - 0.5
+      let pick = -1, best = Infinity
+      for (let b2 = 0; b2 < B; b2++) {
+        if (!ok(a, b2)) continue
+        const d = Math.abs(b2 - ideal)
+        if (d < best) { best = d; pick = b2 }
+      }
+      if (pick >= 0) put(a, pick)
+    }
+  }
+  cover('s'); cover('t')
+  const out: Array<[number, number]> = []
+  pairs.forEach((k) => {
+    const [si, ti] = k.split('>').map(Number) as [number, number]
+    out.push([S[si]!, T[ti]!])
+  })
+  return out
+}
+
 // ── 自动图 ────────────────────────────────────────────────────
 export function computeAutoGraph(hs: (XmlHead | null)[], policy: AutoPolicy): AutoGraph {
   const edges: AutoEdge[] = []
@@ -252,47 +312,10 @@ export function computeAutoGraph(hs: (XmlHead | null)[], policy: AutoPolicy): Au
     guard: (s: number, t: number) => boolean,
     pitchAt: (i: number) => number = pitchOf,
   ): void => {
-    const byP = (a: number, b: number): number => pitchAt(a) - pitchAt(b) || a - b
-    const S = [...new Set(S0)].sort(byP)
-    const T = [...new Set(T0)].sort(byP)
-    if (!S.length || !T.length) return
-    const N = S.length, M = T.length
-    const pairs = new Set<string>()
-    const add = (si: number, ti: number): void => {
-      const s = S[si]!, t = T[ti]!
-      if (s === t || !guard(s, t)) return
-      pairs.add(`${si}>${ti}`)
-    }
-    for (let si = 0; si < N; si++) add(si, Math.min(M - 1, Math.floor(((2 * si + 1) * M) / (2 * N))))
-    for (let ti = 0; ti < M; ti++) add(Math.min(N - 1, Math.floor(((2 * ti + 1) * N) / (2 * M))), ti)
-    const cover = (dir: 's' | 't'): void => {
-      const A = dir === 's' ? N : M
-      const B = dir === 's' ? M : N
-      const ratio = B / A
-      const has = (a: number, b: number): boolean => (dir === 's' ? pairs.has(`${a}>${b}`) : pairs.has(`${b}>${a}`))
-      const ok = (a: number, b: number): boolean => {
-        const s = dir === 's' ? S[a]! : T[b]!
-        const t = dir === 's' ? T[b]! : S[a]!
-        return s !== t && guard(s, t)
-      }
-      const put = (a: number, b: number): void => { if (dir === 's') pairs.add(`${a}>${b}`); else pairs.add(`${b}>${a}`) }
-      for (let a = 0; a < A; a++) {
-        let covered = false
-        for (let b = 0; b < B; b++) if (has(a, b)) { covered = true; break }
-        if (covered) continue
-        const ideal = (a + 0.5) * ratio - 0.5
-        let pick = -1, best = Infinity
-        for (let b2 = 0; b2 < B; b2++) {
-          if (!ok(a, b2)) continue
-          const d = Math.abs(b2 - ideal)
-          if (d < best) { best = d; pick = b2 }
-        }
-        if (pick >= 0) put(a, pick)
-      }
-    }
-    cover('s'); cover('t')
+    const matched = matchPortPairs(S0, T0, guard, pitchAt)
+    if (!matched.length) return
     const usedS = new Set<number>(), usedT = new Set<number>()
-    pairs.forEach((k) => { const [si, ti] = k.split('>').map(Number) as [number, number]; usedS.add(si); usedT.add(ti) })
+    for (const [s, t] of matched) { usedS.add(s); usedT.add(t) }
     const why = (): string => {
       const n = usedS.size, m = usedT.size
       if (n === 1 && m > 1) return `${base}·拆分（1→${m} 条并行）`
@@ -301,10 +324,7 @@ export function computeAutoGraph(hs: (XmlHead | null)[], policy: AutoPolicy): Au
       return base
     }
     const w = why()
-    pairs.forEach((k) => {
-      const [si, ti] = k.split('>').map(Number) as [number, number]
-      push(S[si]!, T[ti]!, w, isChain)
-    })
+    for (const [s, t] of matched) push(s, t, w, isChain)
   }
 
   const docBefore = (s: number, t: number): boolean => {
@@ -582,7 +602,7 @@ export function computeAutoGraph(hs: (XmlHead | null)[], policy: AutoPolicy): Au
 
 // ── 策略持久化（按谱名） ────────────────────────────────────────
 export function policyStoreKey(scoreName: string): string {
-  return `midee.policy.${scoreName}`
+  return `lumiscore.policy.${scoreName}`
 }
 export function loadAutoPolicy(scoreName: string): AutoPolicy {
   try {

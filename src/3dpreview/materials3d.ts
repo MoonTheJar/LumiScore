@@ -72,7 +72,7 @@ export const GLASS_DEF: PresetDef = {
 export interface MatOverrides {
 	roughness?: number;
 	metalness?: number;
-	/** 玻璃/透明材质的不透明度 0-1（越大越不透明） */
+	/** 材质不透明度 0-1（越大越不透明）；任何预设均可显式使用 */
 	opacity?: number;
 	/** 底色着色（覆盖预设默认色）；undefined = 预设默认 */
 	color?: number;
@@ -82,7 +82,7 @@ export interface MatOverrides {
 export interface MatTune {
 	rough: number;
 	metal: number;
-	/** 玻璃材质的不透明度 0-1（越大越不透明）；非玻璃材质忽略 */
+	/** 材质不透明度 0-1（越大越不透明），所有预设均生效 */
 	trans: number;
 }
 
@@ -143,9 +143,9 @@ export function ensureEnvironment(
 
 /** 重置环境贴图（渲染器重建 / WebGL 上下文丢失后，旧 PMREM 与新上下文不兼容，
  * 必须清除后由 ensureEnvironment 重新烘焙） */
-export function resetEnvironment(scene: THREE.Scene): void {
+export function resetEnvironment(scene: THREE.Scene, dispose = true): void {
 	if (envTexture) {
-		envTexture.dispose();
+		if (dispose) envTexture.dispose();
 		envTexture = null;
 	}
 	scene.environment = null;
@@ -208,6 +208,8 @@ function standard(
 	const ov = opts.overrides ?? {};
 	const roughness = ov.roughness ?? p.roughness;
 	const metalness = ov.metalness ?? p.metalness;
+	const opacity = ov.opacity ?? opts.opacity ?? (p.glass ? 0.55 : 1);
+	const transparent = p.glass || opts.transparent === true || opacity < 1;
 	const m = p.glass
 		? new THREE.MeshPhysicalMaterial({
 				color,
@@ -217,7 +219,8 @@ function standard(
 				thickness: 0.06,
 				ior: 1.45,
 				transparent: true,
-				opacity: ov.opacity ?? opts.opacity ?? 0.55,
+				opacity,
+				depthWrite: opacity >= 1,
 				envMapIntensity: 1.2,
 				side: THREE.DoubleSide,
 			})
@@ -227,8 +230,9 @@ function standard(
 				metalness,
 				envMapIntensity: 0.9,
 				side: THREE.DoubleSide,
-				transparent: opts.transparent ?? false,
-				opacity: ov.opacity ?? opts.opacity ?? 1,
+				transparent,
+				opacity,
+				depthWrite: opacity >= 1,
 			});
 	if (opts.emissive !== undefined) {
 		m.emissive = new THREE.Color(opts.emissive);
@@ -277,18 +281,24 @@ export function makeBallMaterial(
 	overrides?: MatOverrides,
 ): THREE.MeshStandardMaterial | THREE.MeshBasicMaterial {
 	if (preset === "flat") {
-		// 测试页同款：纯色 + 自发光（bloom 发光靠颜色亮度，emissive 兜底照亮）
+		// 纯色也必须响应「不透明度」；transparent 仅在半透明时开启，
+		// 避免不透明物体进入透明排序队列后出现额外的深度/顺序问题。
 		const c = overrides?.color ?? colorHex;
+		const opacity = Math.max(0, Math.min(1, overrides?.opacity ?? 1));
 		return new THREE.MeshBasicMaterial({
 			color: c,
+			transparent: opacity < 1,
+			opacity,
+			depthWrite: opacity >= 1,
 		});
 	}
 	const d = defOf(preset);
+	const opacity = overrides?.opacity ?? (d.glass ? 0.7 : 1);
 	return standard(d, colorHex, {
 		emissive: colorHex,
 		emissiveIntensity: glow,
-		opacity: d.glass ? 0.7 : 1,
-		transparent: d.glass,
+		opacity,
+		transparent: d.glass || opacity < 1,
 		overrides,
 	});
 }

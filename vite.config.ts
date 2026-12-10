@@ -1,5 +1,5 @@
-/// <reference types="vitest" />
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig } from 'vitest/config'
+import type { Plugin } from 'vite'
 import apiPlugin from './vite-plugin-api'
 import solid from 'vite-plugin-solid'
 
@@ -44,18 +44,18 @@ export default defineConfig({
   build: {
     // 'hidden' emits .map files next to the .js bundles but omits the
     // `//# sourceMappingURL=` comment, so prod users never download maps and
-    // their stack traces stay opaque from devtools. The PostHog CLI
-    // (`scripts/upload-sourcemaps.mjs`) reads those .map files at upload
-    // time, injects a chunk-id, and ships them to PostHog where they're paired
-    // with caught errors at view time.
+    // their stack traces stay opaque from devtools. Maps stay in the local
+    // build output only; no upload step runs in this pipeline.
     sourcemap: 'hidden',
     rollupOptions: {
       input: {
-        main: 'index.html',
+        // 根 index.html 现在只是开发入口跳转，不作为构建入口；
+        // 旧经典应用 src/main.tsx 已删除，不能继续出现在 rollup input。
         '3dpreview': 'src/3dpreview/index.html',
         '2dpreview': 'src/2dpreview/index.html',
         '3dconfig': 'src/3dconfig/index.html',
         'import': 'src/import/index.html',
+        'link2d': 'src/link2d/index.html',
       },
       output: {
         // Force every pixi.js module into a single `pixi` chunk.

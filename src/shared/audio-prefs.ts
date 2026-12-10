@@ -5,10 +5,10 @@
 //   镜像源，失败即兜底，不再逐个尝试其余镜像。
 // 两者默认开启，有需要的用户可在导入审核窗或「下载资源 → 音色」关闭。
 
-const KEY_SF = 'midee.autoSoundfont'
-const KEY_POLL = 'midee.autoPoll'
-const KEY_MIRROR = 'midee.downloadMirror'
-const KEY_NUDGE = 'midee.nudgeSec'
+const KEY_SF = 'lumiscore.autoSoundfont'
+const KEY_POLL = 'lumiscore.autoPoll'
+const KEY_MIRROR = 'lumiscore.downloadMirror'
+const KEY_NUDGE = 'lumiscore.nudgeSec'
 
 function readBool(key: string, def: boolean): boolean {
   try {

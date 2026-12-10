@@ -2,7 +2,7 @@
 // 职责：
 //   ① 定义第二页视觉编辑的可编辑元素选择器（NOTE/BAR/EDIT/ALL/LOCKED），
 //      data-idx 分配算法与第二页 renderScore 完全一致（文档序打标），
-//      保证 midee.symbolEdits 按同一序号跨页生效；
+//      保证 lumiscore.symbolEdits 按同一序号跨页生效；
 //   ② applySymbolEdits：把第二页编辑（改字/删除/偏移/缩放/加粗/自由文字）
 //      原样应用到任意一次 Verovio 渲染产物上（第三页/第五页回退路径用）；
 //   ③ convertSvgTextsToPaths：把全部 <text> 原样转成 <path> 字形轮廓——
@@ -18,6 +18,7 @@
 
 import type * as opentype from 'opentype.js'
 import { fontCss, preloadOutlineFonts, webOutlineFont } from './webfont'
+import { PUB_ROOT } from './pub-root'
 
 // ── 选择器（与第二页 2dpreview/main.ts 保持同步） ──────────────────
 export const NOTE_SEL = 'g.note'
@@ -50,7 +51,7 @@ export const EDIT_SEL = [
 export const ALL_SEL = [NOTE_SEL, BAR_SEL, EDIT_SEL].join(',')
 export const LOCKED_SEL = [NOTE_SEL, BAR_SEL].join(',')
 
-// ── 编辑数据（midee.symbolEdits，形状与第二页一致） ────────────────
+// ── 编辑数据（lumiscore.symbolEdits，形状与第二页一致） ────────────────
 export interface SymPt {
   x: number
   y: number
@@ -81,7 +82,7 @@ export interface SymbolEdits {
 
 export function loadSymbolEdits(): SymbolEdits | null {
   try {
-    const raw = sessionStorage.getItem('midee.symbolEdits')
+    const raw = sessionStorage.getItem('lumiscore.symbolEdits')
     if (!raw) return null
     const p = JSON.parse(raw) as Partial<SymbolEdits>
     return {
@@ -266,7 +267,7 @@ let fontsLoading: Promise<PathFonts | null> | null = null
 
 async function loadOtf(url: string): Promise<opentype.Font | null> {
   try {
-    const resp = await fetch(new URL(url, document.baseURI).href)
+    const resp = await fetch(new URL(url, PUB_ROOT).href)
     if (!resp.ok) return null
     const mod = await import('opentype.js')
     // opentype.js v2 只导出 default（命名导出在运行时可能缺失）
@@ -282,9 +283,9 @@ export function ensurePathFonts(): Promise<PathFonts | null> {
   if (!fontsLoading) {
     fontsLoading = (async () => {
       const [latin, music, cjk] = await Promise.all([
-        loadOtf('../../fonts/Liberation.ttf'),
-        loadOtf('../../fonts/Bravura.ttf'),
-        loadOtf('../../fonts/noto-7000.ttf'),
+        loadOtf('fonts/Liberation.ttf'),
+        loadOtf('fonts/Bravura.ttf'),
+        loadOtf('fonts/noto-7000.ttf'),
       ])
       if (!latin || !music) return null
       cachedFonts = { latin, music, cjk }

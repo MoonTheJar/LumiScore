@@ -9,7 +9,7 @@
 //     同一条转 path 管线，第三页/第五页拿到的都是真轮廓。
 
 import type * as opentype from 'opentype.js'
-import { registerCache } from './cache-registry'
+import { PUB_ROOT } from './pub-root'
 
 export interface FontChoice {
   key: string
@@ -240,7 +240,7 @@ function loadWoff2Module(): Promise<Woff2Decoder | null> {
       const w = (mod as unknown as { woff2?: Woff2Decoder }).woff2
       if (!w) return null
       if (!w.isInited()) {
-        await w.init(new URL('../../fonts/woff2.wasm', document.baseURI).href)
+        await w.init(new URL('fonts/woff2.wasm', PUB_ROOT).href)
       }
       return w
     } catch (err) {
@@ -263,8 +263,8 @@ async function woff2ToSfnt(buf: ArrayBuffer): Promise<ArrayBuffer | null> {
 }
 
 // ── 分片字体缓存（LRU：CJK 分片单个可达数百 KB，不能无限堆） ──────
-// 上限可在「设置 → 缓存设置」里调（localStorage midee.fontCacheLimit）。
-const FONT_LIMIT_KEY = 'midee.fontCacheLimit'
+// 上限读 localStorage lumiscore.fontCacheLimit（默认 24，8–64）。
+const FONT_LIMIT_KEY = 'lumiscore.fontCacheLimit'
 const FONT_LIMIT_MIN = 8
 const FONT_LIMIT_MAX = 64
 const FONT_LIMIT_DEFAULT = 24
@@ -279,47 +279,21 @@ function readFontLimit(): number {
   return FONT_LIMIT_DEFAULT
 }
 
-let fontLimit = readFontLimit()
+const fontLimit = readFontLimit()
 const chunkFonts = new Map<string, opentype.Font | null>()
 const chunkLoading = new Map<string, Promise<opentype.Font | null>>()
-/** 每个分片下载到的字节数（统计用；与 chunkFonts 同步淘汰） */
-const chunkBytes = new Map<string, number>()
-
-export function getFontCacheLimit(): number {
-  return fontLimit
-}
-
-export function setFontCacheLimit(n: number): void {
-  fontLimit = Math.min(FONT_LIMIT_MAX, Math.max(FONT_LIMIT_MIN, Math.round(n)))
-  try {
-    localStorage.setItem(FONT_LIMIT_KEY, String(fontLimit))
-  } catch {
-    /* noop */
-  }
-  trimChunks()
-}
 
 function trimChunks(): void {
   while (chunkFonts.size > fontLimit) {
     const oldest = chunkFonts.keys().next().value
     if (oldest === undefined) break
     chunkFonts.delete(oldest)
-    chunkBytes.delete(oldest)
   }
 }
 
 function rememberChunk(url: string, font: opentype.Font | null): void {
   chunkFonts.set(url, font)
   trimChunks()
-}
-
-/** 卸载已解析的分片轮廓（DOM 里的 @font-face 保持不动，避免已渲染文字掉字） */
-function clearFontCache(): number {
-  const n = chunkFonts.size
-  chunkFonts.clear()
-  chunkLoading.clear()
-  chunkBytes.clear()
-  return n
 }
 
 async function loadChunkFont(url: string): Promise<opentype.Font | null> {
@@ -331,7 +305,6 @@ async function loadChunkFont(url: string): Promise<opentype.Font | null> {
         const res = await fetch(url)
         if (!res.ok) return null
         const buf = await res.arrayBuffer()
-        chunkBytes.set(url, buf.byteLength)
         const sfnt = await woff2ToSfnt(buf)
         if (!sfnt) return null
         const mod = await import('opentype.js')
@@ -379,25 +352,3 @@ export function webOutlineFont(key: string, ch: string): opentype.Font | null {
   const r = ruleForChar(rules, ch)
   return r ? (chunkFonts.get(r.url) ?? null) : null
 }
-
-// 登记到「设置 → 缓存设置」：可看统计、可卸载、可调分片上限
-registerCache({
-  id: 'webfont',
-  labelKey: 'cache.fonts',
-  descKey: 'cache.fonts.desc',
-  stats: () => {
-    let bytes = 0
-    for (const url of chunkFonts.keys()) bytes += chunkBytes.get(url) ?? 0
-    return { count: chunkFonts.size, bytes }
-  },
-  clear: clearFontCache,
-  adjust: {
-    labelKey: 'cache.fontLimit',
-    hintKey: 'cache.fontLimit.hint',
-    min: FONT_LIMIT_MIN,
-    max: FONT_LIMIT_MAX,
-    step: 4,
-    get: getFontCacheLimit,
-    set: setFontCacheLimit,
-  },
-})

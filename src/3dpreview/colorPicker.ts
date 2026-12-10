@@ -11,6 +11,7 @@ import {
 	rgbToHsv,
 } from "../shared/color-hsv";
 import { t } from "../shell/i18n";
+import { getControlUiMode } from "../shell/ui-mode";
 
 export interface PresetGroup {
 	label: string;
@@ -70,10 +71,31 @@ function el<K extends keyof HTMLElementTagNameMap>(
 export function createColorPicker(opts: {
 	value: number;
 	presets?: PresetGroup[];
+	/** 拖动/输入过程中持续回调；不传则保持第五页原行为（仅点确认时提交） */
+	onChange?: (v: number) => void;
 	onCommit: (v: number) => void;
+	/** 是否显示「确认」按钮；false 时选择即完成（用于第三页弹出的独立取色窗） */
+	showOk?: boolean;
 }): ColorPickerHandle {
+	if (getControlUiMode("color") === "native") {
+		const input = document.createElement("input");
+		input.type = "color";
+		input.className = "sp-cp-native";
+		input.value = hexString(opts.value);
+		input.setAttribute("aria-label", t("cp.hex"));
+		input.addEventListener("input", () => {
+			const v = parseHex(input.value) ?? opts.value;
+			opts.onChange?.(v);
+			opts.onCommit(v);
+		});
+		return {
+			el: input,
+			set(v: number): void { input.value = hexString(v); },
+		};
+	}
 	const hsv: HSV = hexToHsv(opts.value);
 	let hueOnly = false; // 重绘 SV 底图的唯一触发条件
+	let syncingExternal = false; // 外部 set() 只同步面板，不反向提交
 
 	const root = el("div", "sp-cp");
 	root.addEventListener("pointerdown", (e) => e.stopPropagation());
@@ -152,7 +174,7 @@ export function createColorPicker(opts: {
 		root.append(row);
 	}
 
-	// ── 确认 ──
+	// ── 确认（第三页即时预览模式可隐藏；选预设时仍会记录最近颜色） ──
 	const foot = el("div", "sp-cp__foot");
 	const ok = el("button", "sh-btn sh-btn--primary sp-cp__ok");
 	ok.type = "button";
@@ -162,7 +184,7 @@ export function createColorPicker(opts: {
 		opts.onCommit(hsvToHex(hsv));
 	});
 	foot.append(ok);
-	root.append(foot);
+	if (opts.showOk !== false) root.append(foot);
 
 	// ── 绘制与同步 ──
 	function drawSV(): void {
@@ -201,16 +223,25 @@ export function createColorPicker(opts: {
 		hueBar.style.setProperty("--cp-hue", `${hsv.h}`);
 	}
 
+	function emitLive(): void {
+		if (opts.showOk !== false || syncingExternal) return;
+		const v = hsvToHex(hsv);
+		opts.onChange?.(v);
+		opts.onCommit(v);
+	}
+
 	/** 直接指定 HSV（拖动/取色用，不动 RGB 输入） */
 	function adopt(next: number): void {
 		Object.assign(hsv, hexToHsv(next));
 		hueOnly = true;
 		refresh();
+		emitLive();
 	}
 	function adoptRgb(r: number, g: number, b: number): void {
 		Object.assign(hsv, rgbToHsv(r, g, b));
 		hueOnly = true;
 		refresh();
+		emitLive();
 	}
 
 	/** 在元素内拖动 → 归一化坐标 */
@@ -239,11 +270,13 @@ export function createColorPicker(opts: {
 		hsv.s = nx;
 		hsv.v = 1 - ny;
 		refresh();
+		emitLive();
 	});
 	drag(hueBar, (_nx, ny) => {
 		hsv.h = ny * 360;
 		hueOnly = true;
 		refresh();
+		emitLive();
 	});
 
 	svBox.addEventListener("keydown", (e) => {
@@ -255,6 +288,7 @@ export function createColorPicker(opts: {
 		else return;
 		e.preventDefault();
 		refresh();
+		emitLive();
 	});
 	hueBar.addEventListener("keydown", (e) => {
 		const step = e.shiftKey ? 15 : 3;
@@ -266,6 +300,7 @@ export function createColorPicker(opts: {
 		e.preventDefault();
 		hueOnly = true;
 		refresh();
+		emitLive();
 	});
 	hexIn.addEventListener("change", () => {
 		const v = parseHex(hexIn.value);
@@ -282,7 +317,8 @@ export function createColorPicker(opts: {
 	return {
 		el: root,
 		set(v: number): void {
-			adopt(v);
+			syncingExternal = true;
+			try { adopt(v); } finally { syncingExternal = false; }
 		},
 	};
 }

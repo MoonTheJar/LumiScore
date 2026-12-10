@@ -2,18 +2,19 @@
 // Verovio 渲染 MusicXML（内置 Bravura 音乐字体）
 //
 // 数据契约：
-//   midee.xml      乐谱本体（MusicXML），本页只读，不修改
-//   midee.midi     播放用 MIDI（base64），导入页生成，本页不改
-//   midee.layout   排版偏好 { spacingLinear, spacingSystem, spacingStaff }
+//   lumiscore.xml      乐谱本体（MusicXML），本页只读，不修改
+//   lumiscore.midi     播放用 MIDI（base64），导入页生成，本页不改
+//   lumiscore.layout   排版偏好 { spacingLinear, spacingSystem, spacingStaff }
 //                    · 乐谱宽度：spacingLinear（音符水平间距）
 //                    · 总高间距：spacingSystem（系统行间距）
 //                    · 谱表间距：spacingStaff（同系统内上下谱表间距）
-//   midee.symbolEdits  视觉编辑 { o:偏移, h:删除, x:文字改写 }，全部只影响显示
-//   midee.scoreMeta   标题覆盖 { title?, author? }
+//   lumiscore.symbolEdits  视觉编辑 { o:偏移, h:删除, x:文字改写 }，全部只影响显示
+//   lumiscore.scoreMeta   标题覆盖 { title?, author? }
 //
 // 本页不提供「改音高」：所有编辑只动 SVG 显示，不写入 XML / MIDI。
 
-import { MideePlayer, playbackMidiB64 } from '../3dpreview/player'
+import '../shared/preference-profiles'
+import { ScorePlayer, playbackMidiB64 } from '../3dpreview/player'
 import createVerovioModule from 'verovio/wasm'
 import { VerovioToolkit } from 'verovio/esm'
 import { createPlayerBar, type PlayerBarHandle } from '../shell/playerbar'
@@ -23,6 +24,7 @@ import { applyI18n, onLocaleChange, t } from '../shell/i18n'
 import { bindRangeTip, bindTip } from '../shell/tooltip'
 import { bringToFront } from '../shell/layer'
 import { confirmDialog, goStep, mountShell, paintDark2d } from '../shell/shell'
+import { getDevicePolicy } from '../shared/device-capabilities'
 import { openProjectExportDialog } from '../shell/project-export'
 import { createSelect, isSelectUI } from '../shell/select'
 import { bindSliderPair } from '../shell/slider'
@@ -39,6 +41,7 @@ import {
 } from '../shared/symbol-text'
 import { FONT_CHOICES, ensureFontReady } from '../shared/webfont'
 import { createRenderProgress } from '../shared/render-progress'
+import { createRevealController } from '../shared/reveal-controller'
 
 interface TimemapRow {
   on?: string[]
@@ -72,7 +75,7 @@ const renderProg = createRenderProgress()
 paintDark2d()
 
 // ── 排版状态 ────────────────────────────────────────────────────
-const LAYOUT_KEY = 'midee.layout'
+const LAYOUT_KEY = 'lumiscore.layout'
 /** 本页是否有未保存（相对磁盘工程包）的改动：任何一次 save* 都会置真 */
 let dirty = false
 const SCALE_REF = 45 // Verovio 固定渲染字号
@@ -134,7 +137,7 @@ function saveLayout(): void {
 let layout: Layout = loadLayout()
 
 // ── 视觉编辑（偏移 / 删除 / 文字，均只影响显示） ─────────────────
-const EDITS_KEY = 'midee.symbolEdits'
+const EDITS_KEY = 'lumiscore.symbolEdits'
 interface Pt {
   x: number
   y: number
@@ -284,10 +287,20 @@ let totalBars = 0
 let totalEditable = 0
 let revealGen = 0
 let pumpQueued = false
-const INITIAL_MEASURES = 6 // 首屏同步铺出的小节数
-const MEASURES_PER_FRAME = 2 // 之后每帧补挂的小节数
-const REVEAL_CHUNK = 4 // 滚动/播放追赶时一次补挂数
-const REVEAL_GUARD = 24 // 单次追赶最多补挂的小节数（防止 seek 到结尾时一帧卡死）
+const renderPolicy = getDevicePolicy()
+const INITIAL_MEASURES = renderPolicy.tier <= 2 ? 2 : 6
+const MEASURES_PER_FRAME = renderPolicy.scoreBatch
+const REVEAL_CHUNK = Math.max(1, renderPolicy.scoreBatch * 2)
+const REVEAL_GUARD = Math.max(4, renderPolicy.scoreBatch * 6)
+/** 阻断「补挂 → 光标几何刷新 → 再次补挂」的同步递归；剩余小节交给帧泵 */
+const revealController = createRevealController({
+  chunk: REVEAL_CHUNK,
+  guard: REVEAL_GUARD,
+  hasPending: () => measureQueue.length > 0,
+  frontierX: mountedFrontierX,
+  mount: (max) => mountMeasures(max, revealGen),
+  schedulePump: () => queuePump(revealGen),
+})
 
 function groupIdx(g: Element): number {
   const n = Number(g.getAttribute('data-idx'))
@@ -302,32 +315,89 @@ function measureTranslateX(m: Element): number {
 // 换谱后同序号是别的元素，旧偏移会让它直接飞出视口（"乱跳/消失"根因之一）
 let editsScoreHash = 0
 function checkScoreFingerprint(): void {
-  const xml = sessionStorage.getItem('midee.xml') ?? ''
+  const xml = sessionStorage.getItem('lumiscore.xml') ?? ''
   let h = 0
   for (let i = 0; i < xml.length; i++) h = (h * 31 + xml.charCodeAt(i)) | 0
   if (editsScoreHash !== 0 && editsScoreHash !== h) {
     edits = emptyEdits()
-    svgEl()?.querySelectorAll('g.md-freetext').forEach((g) => g.remove())
+    svgEl()?.querySelectorAll('g.md-freetext').forEach((g) => { g.remove() })
     saveEdits()
   }
   editsScoreHash = h
 }
 
-function renderScore(): void {
+function failScoreRender(detail: string): void {
+  scoreRenderedOk = false
+  revealGen++
+  measureQueue = []
+  measureParent = null
+  pumpQueued = false
+  renderProg.done()
+  setStatus(t('p2.renderInvalid', { detail }), true)
+  let box = document.getElementById('renderError')
+  if (!box) {
+    box = document.createElement('div')
+    box.id = 'renderError'
+    box.className = 'md-render-error'
+    const hint = document.createElement('p')
+    hint.textContent = t('p2.renderInvalidHint')
+    const back = document.createElement('button')
+    back.type = 'button'
+    back.className = 'sh-btn'
+    back.textContent = t('p2.backToImport')
+    back.addEventListener('click', () => goStep(1))
+    box.append(hint, back)
+    document.body.append(box)
+  }
+  box.hidden = false
+}
+
+function renderScore(): boolean {
   checkScoreFingerprint()
   const tool = tk
-  if (!tool || !xmlDoc) return
+  if (!tool || !xmlDoc) return false
   const gen = ++revealGen
   groupMap.clear()
+  lockedSet.clear()
+  selection.clear()
+  clearSelection()
   pumpQueued = false
-
-  tool.loadData(new XMLSerializer().serializeToString(xmlDoc))
-  const markup = tool.renderToSVG(1)
+  const xmlText = new XMLSerializer().serializeToString(xmlDoc)
+  let loaded = false
+  try {
+    loaded = tool.loadData(xmlText)
+  } catch (err) {
+    failScoreRender(String(err))
+    return false
+  }
+  if (!loaded) {
+    failScoreRender(t('p2.loadDataFalse'))
+    return false
+  }
+  let markup = ''
+  try {
+    markup = tool.renderToSVG(1)
+  } catch (err) {
+    failScoreRender(String(err))
+    return false
+  }
+  if (!markup || !/<svg[\s>]/i.test(markup)) {
+    failScoreRender(t('p2.noSvgRoot'))
+    return false
+  }
   timemapRows = tool.renderToTimemap()
 
   // 在脱离文档的解析文档里完成 DOM 解析（不触发绘制），再逐小节搬进活文档
   const parsed = new DOMParser().parseFromString(markup, 'image/svg+xml')
+  if (parsed.querySelector('parsererror')) {
+    failScoreRender(t('p2.svgParseError'))
+    return false
+  }
   const srcSvg = parsed.documentElement as unknown as SVGSVGElement
+  if (srcSvg.tagName.toLowerCase() !== 'svg' || !srcSvg.querySelector('g.measure')) {
+    failScoreRender(t('p2.noMeasure'))
+    return false
+  }
   const allSrc = Array.from(srcSvg.querySelectorAll<SVGGElement>(ALL_SEL))
   allSrc.forEach((g, i) => {
     g.dataset.idx = String(i)
@@ -361,6 +431,10 @@ function renderScore(): void {
   updateCursorGeometry()
   // 进入页面自动把播放光标（起始位置）居中到视野
   requestAnimationFrame(() => requestAnimationFrame(() => centerCursor()))
+  scoreRenderedOk = true
+  const oldError = document.getElementById('renderError')
+  if (oldError) oldError.hidden = true
+  return true
 }
 
 function initSkeleton(svg: SVGSVGElement): void {
@@ -390,11 +464,16 @@ function decorateMeasure(m: SVGGElement): void {
       // 结构锚点：锁样式 + 清掉历史编辑数据（旧版本可能拖过/删过 → 映射错位源）
       lockedSet.add(i)
       g.classList.add('md-lock')
+      g.classList.remove('md-drag')
       if (edits.o[i]) edits.o[i] = null
       const hi = edits.h.indexOf(i)
       if (hi >= 0) edits.h.splice(hi, 1)
       g.classList.remove('md-hidden')
     } else {
+      // data-idx 是每次渲染按当前 SVG 重新编号的：同序号在新谱可能已不是锚点。
+      // 必须按当前 DOM 重新计算，不能只 add 不 delete。
+      lockedSet.delete(i)
+      g.classList.remove('md-lock')
       g.classList.add('md-drag')
     }
     if (g.matches(EDIT_SEL)) g.classList.add('md-edit')
@@ -402,6 +481,11 @@ function decorateMeasure(m: SVGGElement): void {
     if (edits.h.includes(i)) g.classList.add('md-hidden')
     const txt = edits.x[String(i)]
     if (txt !== undefined) applyText(i, txt)
+    else if (edits.bw.includes(i)) {
+      // 只加粗未改字的符号：刷新/重排后也要重放（applyText 只在有改字时走）
+      const t = g.querySelector('text')
+      if (t) t.style.fontWeight = '700'
+    }
     const face = edits.fb[String(i)]
     if (face) {
       applySymbolFont(g, face)
@@ -417,12 +501,24 @@ function decorateStandalone(svg: SVGSVGElement): void {
     const i = groupIdx(g)
     if (i < 0) continue
     groupMap.set(i, g)
-    if (!lockedSet.has(i)) g.classList.add('md-drag')
+    if (g.matches(LOCKED_SEL)) {
+      lockedSet.add(i)
+      g.classList.add('md-lock')
+      g.classList.remove('md-drag')
+    } else {
+      lockedSet.delete(i)
+      g.classList.remove('md-lock')
+      g.classList.add('md-drag')
+    }
     if (g.matches(EDIT_SEL)) g.classList.add('md-edit')
     applyTransform(i)
     if (edits.h.includes(i)) g.classList.add('md-hidden')
     const txt = edits.x[String(i)]
     if (txt !== undefined) applyText(i, txt)
+    else if (edits.bw.includes(i)) {
+      const t = g.querySelector('text')
+      if (t) t.style.fontWeight = '700'
+    }
     const face = edits.fb[String(i)]
     if (face) {
       applySymbolFont(g, face)
@@ -431,8 +527,8 @@ function decorateStandalone(svg: SVGSVGElement): void {
   }
 }
 
-/** 从队列头部补挂若干小节并刷新与这些小节相关的状态 */
-function revealMeasures(max: number, gen: number): number {
+/** 实际从队列头部补挂若干小节并刷新相关状态；只由 revealController 调用 */
+function mountMeasures(max: number, gen: number): number {
   if (gen !== revealGen || !measureParent) return 0
   let n = 0
   while (measureQueue.length && n < max) {
@@ -445,6 +541,8 @@ function revealMeasures(max: number, gen: number): number {
   if (n) {
     renderSelection()
     buildAnchors()
+    // 这里会经 moveCursor → ensureRevealToUserX 再次请求补挂；控制器会识别
+    // 为重入并排帧泵，避免「前沿前移 → 目标再前移」的同步递归。
     updateCursorGeometry()
     reportRevealProgress()
   }
@@ -453,6 +551,11 @@ function revealMeasures(max: number, gen: number): number {
     renderProg.set(1)
   }
   return n
+}
+
+function revealMeasures(max: number, gen: number): number {
+  if (gen !== revealGen) return 0
+  return revealController.reveal(max)
 }
 
 function pump(): void {
@@ -484,17 +587,15 @@ function mountedFrontierX(): number {
 
 /** 保证小节铺到指定用户坐标（滚动/播放追赶用），有次数上限，其余交给帧泵 */
 function ensureRevealToUserX(targetX: number): void {
-  let guard = 0
-  while (measureQueue.length && mountedFrontierX() < targetX && guard < REVEAL_GUARD) {
-    revealMeasures(REVEAL_CHUNK, revealGen)
-    guard++
-  }
-  if (measureQueue.length) queuePump(revealGen)
+  revealController.ensureToX(targetX)
 }
 
 /** 把剩余小节全部同步挂完（导出 SVG 用） */
 function revealAllNow(): void {
-  while (measureQueue.length) revealMeasures(REVEAL_GUARD, revealGen)
+  while (measureQueue.length) {
+    const n = revealMeasures(REVEAL_GUARD, revealGen)
+    if (!n) break
+  }
 }
 
 function svgPxPerUnit(): { px: number; r: DOMRect } | null {
@@ -568,6 +669,12 @@ function zoomAt(clientX: number, clientY: number, factor: number): void {
   updateCursorGeometry()
   scoreEl.scrollLeft = ax * factor - (clientX - sr.left)
   scoreEl.scrollTop = ay * factor - (clientY - sr.top)
+  // 缩放是显式视野调整：保留默认中线；若用户此前已定过锚点，则维持该屏幕位置。
+  explicitNavUntil = performance.now() + 100
+  autoFollowLeft = null
+  manualNavHoldUntil = 0
+  if (followAnchorCustom && followAnchorX !== null) followAnchorX = clampFollowX(followAnchorX)
+  else followAnchorX = defaultFollowX()
 }
 
 scoreEl.addEventListener(
@@ -688,7 +795,7 @@ interface SymDrag {
    * 用鼠标的 2px 判定会把每一次轻点都误判成「拖动」，结果就是点不中元素 */
   touch: boolean
   /** 多选批量拖动：选区内每个成员的起始偏移（整组同 delta） */
-  group: { i: number; base: Pt; baseTf: string }[]
+  group: { i: number; base: Pt; hadOffset: boolean; baseTf: string }[]
 }
 let drag: SymDrag | null = null
 
@@ -703,6 +810,26 @@ interface Marquee {
   moved: boolean
 }
 let marquee: Marquee | null = null
+/** 触屏工具栏的单次模式；鼠标右键行为保持不变 */
+let touchTool: 'text' | 'marquee' | null = null
+const editToolsEl = document.getElementById('editTools')
+const toolButtons = {
+  text: editToolsEl?.querySelector<HTMLButtonElement>('[data-tool="text"]'),
+  marquee: editToolsEl?.querySelector<HTMLButtonElement>('[data-tool="marquee"]'),
+}
+function setTouchTool(tool: 'text' | 'marquee' | null): void {
+  touchTool = tool
+  for (const [key, btn] of Object.entries(toolButtons))
+    btn?.setAttribute('aria-pressed', String(key === tool))
+  innerEl.classList.toggle('md-marquee-mode', tool === 'marquee')
+  if (tool === 'text') setStatus(t('p2.tool.textHint'))
+  else if (tool === 'marquee') setStatus(t('p2.tool.marqueeHint'))
+}
+for (const [key, btn] of Object.entries(toolButtons)) {
+  btn?.addEventListener('click', () => {
+    setTouchTool(touchTool === key ? null : key as 'text' | 'marquee')
+  })
+}
 
 // 谱面内屏蔽浏览器右键菜单（右键 = 框选 / 空白右键 = 添加文字）
 innerEl.addEventListener('contextmenu', (e) => e.preventDefault())
@@ -723,13 +850,26 @@ innerEl.addEventListener('pointerdown', (e) => {
   // 嵌套时最深的可编辑元素优先（音符里的歌词/演奏法）
   const g = (editG ?? noteG ?? barG) as SVGGElement | null
   const svg = svgEl()
-  if (!g || !svg) {
+  if (!svg) return
+  // 触屏工具模式优先于命中元素：框选可以从符号上起手，文字模式也不会误拖元素。
+  if (touchTool === 'marquee' && e.button === 0) {
+    startMarquee(e, e.ctrlKey || e.metaKey)
+    e.preventDefault()
+    return
+  }
+  if (touchTool === 'text' && e.button === 0) {
+    startFreeText(e.clientX, e.clientY)
+    setTouchTool(null)
+    e.preventDefault()
+    return
+  }
+  if (!g) {
     if (e.button === 2) {
       // 右键空白：拖动 = 框选；原地点击 = 添加自由文字
       startMarquee(e, e.ctrlKey || e.metaKey)
       return
     }
-    clearSelection()
+    if (e.button === 0) clearSelection()
     return
   }
   if (e.button !== 0) return // 命中元素时仅左键可拖
@@ -779,6 +919,7 @@ innerEl.addEventListener('pointerdown', (e) => {
       base: isFreeIdx(i)
         ? { x: edits.f[freeOf(i)]?.dx ?? 0, y: edits.f[freeOf(i)]?.dy ?? 0 }
         : edits.o[i] ?? { x: 0, y: 0 },
+      hadOffset: isFreeIdx(i) || edits.o[i] != null,
       baseTf: groupMap.get(i)?.dataset.baseTf ?? '',
     })),
   }
@@ -860,15 +1001,49 @@ window.addEventListener('pointerup', (e) => {
 
 // 手势被系统判成平移/中断（pointercancel），或第二根手指进入捏合：必须清掉
 // drag/marquee，否则状态卡在上一笔上，之后每一次轻点都落在残留里——选不中，也拖不动。
+function restoreDragGroup(d: SymDrag): void {
+  for (const m of d.group) {
+    if (isFreeIdx(m.i)) {
+      const ft = edits.f[freeOf(m.i)]
+      if (ft) {
+        ft.dx = m.base.x
+        ft.dy = m.base.y
+        const g = groupMap.get(m.i)
+        g?.setAttribute('transform', `translate(${r3(ft.x + ft.dx)} ${r3(ft.y + ft.dy)})`)
+      }
+    } else {
+      // 原本没有偏移时恢复 null，而不是写回 {0,0}，避免把取消的拖动留在存档里。
+      edits.o[m.i] = m.hadOffset ? m.base : null
+      applyTransform(m.i)
+    }
+    groupMap.get(m.i)?.classList.remove('is-dragging')
+  }
+}
+
 function abortPointerDrags(): void {
   if (drag) {
-    for (const m of drag.group) groupMap.get(m.i)?.classList.remove('is-dragging')
+    // pointercancel / 第二指捏合都不是用户确认：实时写入的数据与 DOM 一并回滚，
+    // 之后即使执行 unrelated saveEdits() 也不会把取消位置带进工程。
+    restoreDragGroup(drag)
     drag = null
   }
   if (marquee) {
+    for (const g of groupMap.values()) g.classList.remove('md-marquee-hit')
     marquee.el.remove()
     marquee = null
   }
+  if (scaleDrag) {
+    const i = scaleDrag.idx
+    if (isFreeIdx(i)) {
+      const ft = edits.f[freeOf(i)]
+      if (ft) { ft.sc = scaleDrag.base; renderFreeTexts() }
+    } else {
+      edits.s[String(i)] = scaleDrag.base
+      applyTransform(i)
+    }
+    scaleDrag = null
+  }
+  if (touchTool) setTouchTool(null)
 }
 window.addEventListener('pointercancel', (e) => {
   // 只是另一根手指（捏合的辅助指）被判成平移时，别打断正在进行的拖拽
@@ -885,6 +1060,7 @@ function startMarquee(e: PointerEvent, additive: boolean): void {
   el.className = 'md-marquee'
   document.body.appendChild(el)
   marquee = { pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, el, additive, moved: false }
+  try { innerEl.setPointerCapture?.(e.pointerId) } catch { /* 合成事件无活动指针 */ }
   updateMarquee(e)
 }
 function updateMarquee(e: PointerEvent): void {
@@ -905,6 +1081,12 @@ function updateMarquee(e: PointerEvent): void {
   // 模式由拖动方向决定（下→上 = 包含）
   const contain = e.clientY < marquee.y0
   marquee.el.classList.toggle('md-marquee--contain', contain)
+  // 框选可能拖到尚未挂载的右侧小节：先按屏幕矩形覆盖的谱面用户坐标补挂。
+  const info = svgPxPerUnit()
+  if (info) {
+    const rightUser = (x + w - info.r.left) / info.px
+    ensureRevealToUserX(rightUser + 80)
+  }
   const rect = { l: x, t: y, r: x + w, b: y + h }
   groupMap.forEach((g, i) => {
     if (lockedSet.has(i) || edits.h.includes(i)) return
@@ -916,8 +1098,9 @@ function updateMarquee(e: PointerEvent): void {
     g.classList.toggle('md-marquee-hit', hit)
   })
 }
-function finishMarquee(_e: PointerEvent): void {
+function finishMarquee(e: PointerEvent): void {
   if (!marquee) return
+  if (marquee.moved) updateMarquee(e) // 最后一帧可能只有 pointerup，没有 pointermove
   const m = marquee
   marquee = null
   const hits: number[] = []
@@ -929,8 +1112,10 @@ function finishMarquee(_e: PointerEvent): void {
   })
   m.el.remove()
   if (!m.moved) {
-    // 原地右键空白 = 添加自由文字（在按下点）
-    startFreeText(m.x0, m.y0)
+    // 鼠标右键原地点击 = 添加自由文字；触屏框选模式中的轻点只清除选择。
+    if (touchTool !== 'marquee') startFreeText(m.x0, m.y0)
+    else clearSelection()
+    setTouchTool(null)
     return
   }
   if (m.additive) for (const i of hits) selection.add(i)
@@ -940,6 +1125,7 @@ function finishMarquee(_e: PointerEvent): void {
   }
   renderSelection()
   if (hits.length) setStatus(t('p2.selected', { n: hits.length }))
+  if (touchTool === 'marquee') setTouchTool(null)
 }
 
 // ── 自由文字（右键空白原地添加）：edits.f[i] ↔ data-idx = FREE_BASE + i ──
@@ -996,11 +1182,13 @@ function startFreeText(clientX: number, clientY: number): void {
   })
 }
 
-/** 确保「曲名标题」存在：首进谱面时把 midee.name 生成为左上角自由文字（与乐器名同行同字号），
+/** 确保「曲名标题」存在：首进谱面时把 lumiscore.name 生成为左上角自由文字（与乐器名同行同字号），
  * 用户可拖/删/改（删了就不再自动出现——尊重用户编辑） */
 function ensureTitleText(): void {
   if (edits.f.some((x) => x.isTitle)) return
-  const name = sessionStorage.getItem('midee.name')?.trim()
+  const name = meta.title !== undefined
+    ? meta.title.trim()
+    : (sessionStorage.getItem('lumiscore.name') ?? xmlTitle()).trim()
   if (!name) return
   // 位置：与乐器名 label 同一基线（label 一般在首行上方）；字号与 label 相同（405）
   const svg0 = innerScoreSvg()
@@ -1051,7 +1239,7 @@ function renderFreeTexts(): void {
   const svg = innerScoreSvg()
   if (!svg) return
   const SVG_NS = 'http://www.w3.org/2000/svg'
-  svg.querySelectorAll('g.md-freetext').forEach((g) => g.remove())
+  svg.querySelectorAll('g.md-freetext').forEach((g) => { g.remove() })
   edits.f.forEach((ft, i) => {
     const idx = freeIdx(i)
     if (ft.hidden) {
@@ -1285,13 +1473,13 @@ function selectOnly(index: number): void {
   selection.add(index)
 }
 function clearSelection(): void {
-  groupMap.forEach((g) => g.classList.remove('md-marquee-hit'))
+  groupMap.forEach((g) => { g.classList.remove('md-marquee-hit') })
   if (!selection.size) return
   selection.clear()
   renderSelection()
 }
 function renderSelection(): void {
-  groupMap.forEach((g, i) => g.classList.toggle('md-sel', selection.has(i)))
+  groupMap.forEach((g, i) => { g.classList.toggle('md-sel', selection.has(i)) })
 }
 function deleteSelected(): void {
   const targets = actionTargets()
@@ -1337,31 +1525,32 @@ document.addEventListener('keydown', (e) => {
     ArrowUp: [0, -1],
     ArrowDown: [0, 1],
   }
-  const dir = arrowMap[e.key]
-  if (dir) {
-    // Alt+方向键：微调选中符号（SVG 用户单位；Shift=×10 加速）——不抢占纯方向键的滚动
-    if (e.altKey && selection.size) {
-      e.preventDefault()
-      const step = e.shiftKey ? 10 : 1
-      while (edits.o.length < totalGroups) edits.o.push(null)
-      for (const i of actionTargets()) {
-        if (isFreeIdx(i)) {
-          const ft = edits.f[freeOf(i)]
-          if (ft) { ft.dx += dir[0] * step; ft.dy += dir[1] * step }
-        } else {
-          const base = edits.o[i] ?? { x: 0, y: 0 }
-          edits.o[i] = { x: base.x + dir[0] * step, y: base.y + dir[1] * step }
-          applyTransform(i)
-        }
-      }
-      renderFreeTexts()
-      saveEdits()
-      return
-    }
+  if (!arrowMap[e.key]) return
+  const [dx, dy] = arrowMap[e.key]!
+  // Alt+方向键：微调选中符号（SVG 用户单位；Shift=×10 加速）
+  if (e.altKey && selection.size) {
     e.preventDefault()
-    const k = e.shiftKey ? 0.5 : 1 / 12
-    scoreEl.scrollBy({ left: dir[0] * scoreEl.clientWidth * k, top: dir[1] * scoreEl.clientHeight * k })
+    const step = e.shiftKey ? 10 : 1
+    while (edits.o.length < totalGroups) edits.o.push(null)
+    for (const i of actionTargets()) {
+      if (isFreeIdx(i)) {
+        const ft = edits.f[freeOf(i)]
+        if (ft) { ft.dx += dx * step; ft.dy += dy * step }
+      } else {
+        const base = edits.o[i] ?? { x: 0, y: 0 }
+        edits.o[i] = { x: base.x + dx * step, y: base.y + dy * step }
+        applyTransform(i)
+      }
+    }
+    renderFreeTexts()
+    saveEdits()
+    return
   }
+  // 纯方向键只做垂直滚动；←/→ 不再抢——交给播放条快捷键快进退
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+  e.preventDefault()
+  const k = e.shiftKey ? 0.5 : 1 / 12
+  scoreEl.scrollBy({ top: arrowMap[e.key]![1] * scoreEl.clientHeight * k })
 })
 
 // 悬停可调整元素 → 小工具条延时出现
@@ -1423,8 +1612,28 @@ function startTextEdit(g: SVGGElement, idx: number): void {
       const v = inp.value.trim()
       if (isFreeIdx(idx)) {
         const ft = edits.f[freeOf(idx)]
-        if (ft && v) ft.txt = v
+        if (ft) {
+          if (!v) {
+            // 与工具条删除一致采用隐藏软删除：不 splice，避免后续 freeIdx 全部变化。
+            ft.hidden = true
+            if (ft.isTitle) {
+              meta.title = ''
+              saveMeta()
+              syncTitlePanel()
+            }
+            selection.delete(idx)
+            setStatus(t('p2.clearTextDelete'))
+          } else {
+            ft.txt = v
+            if (ft.isTitle) {
+              meta.title = v
+              saveMeta()
+              syncTitlePanel()
+            }
+          }
+        }
         renderFreeTexts()
+        renderSelection()
       } else {
         if (v) edits.x[String(idx)] = v
         else delete edits.x[String(idx)]
@@ -1537,7 +1746,7 @@ function updatePopover(): void {
 }
 
 // ── 标题（乐谱上一行靠左：名称 —— 作者；工具栏可添加） ──────────
-const META_KEY = 'midee.scoreMeta'
+const META_KEY = 'lumiscore.scoreMeta'
 interface ScoreMeta {
   title?: string
   author?: string
@@ -1581,9 +1790,18 @@ function renderScoreTitle(): void {
   scoreTitleEl.hidden = true
 }
 
+let titleInputs: { title: HTMLInputElement; author: HTMLInputElement } | null = null
+
+function syncTitlePanel(): void {
+  if (!titleInputs) return
+  titleInputs.title.value = meta.title !== undefined ? meta.title : xmlTitle()
+  titleInputs.author.value = meta.author !== undefined ? meta.author : xmlAuthor()
+}
+
 function buildTitlePanel(): HTMLElement {
   const box = document.createElement('div')
   box.className = 'sh-titleform'
+  const inputs = {} as { title: HTMLInputElement; author: HTMLInputElement }
   const mk = (key: 'title' | 'author', labelKey: string, phKey: string): void => {
     const lab = document.createElement('label')
     const k = document.createElement('span')
@@ -1591,25 +1809,34 @@ function buildTitlePanel(): HTMLElement {
     k.textContent = t(labelKey)
     const inp = document.createElement('input')
     inp.type = 'text'
-    inp.value = meta[key] ?? (key === 'title' ? xmlTitle() : xmlAuthor())
+    inp.value = meta[key] !== undefined ? meta[key]! : (key === 'title' ? xmlTitle() : xmlAuthor())
     inp.placeholder = t(phKey)
+    inputs[key] = inp
     inp.addEventListener('input', () => {
+      // 空字符串是用户明确清空标题/作者；保留空覆盖，避免回退到 XML 原标题。
       meta[key] = inp.value
       saveMeta()
       renderScoreTitle()
       // 曲名那条是谱面上的可拖动文字，必须同步；作者名仍只走 meta（由导出/别处消费）
-      if (key === 'title') syncTitleFreeText(inp.value)
+      if (key === 'title') {
+        const name = inp.value.trim()
+        const titleFt = edits.f.find((x) => x.isTitle)
+        if (titleFt && !name) titleFt.hidden = true
+        else syncTitleFreeText(name)
+        renderFreeTexts()
+      }
     })
     lab.append(k, inp)
     box.append(lab)
   }
   mk('title', 'p2.titleName', 'p2.titleNamePh')
   mk('author', 'p2.titleAuthor', 'p2.titleAuthorPh')
+  titleInputs = inputs
   return box
 }
 
 // ── 播放 + 光标（光标按音符时间对齐，不按总长平分） ─────────────
-let player: MideePlayer | null = null
+let player: ScorePlayer | null = null
 let bar: PlayerBarHandle | null = null
 let trackPanel: TrackPanelHandle | null = null
 interface Anchor {
@@ -1738,26 +1965,162 @@ function moveCursor(time: number): void {
   cursorEl.style.left = `${x}px`
 }
 
-/** 光标越过视野边缘时自动带动谱面滚动（横向为主，纵向也保证不出视野） */
+// 横向跟随锚点是「光标相对谱面视口左沿的屏幕 x」，不是乐谱用户坐标。
+// null = 默认视口中线；用户拖过谱面后改成释放时的实际 x（仍夹在可见范围内）。
+let followAnchorX: number | null = null
+let followAnchorCustom = false
+/** 手动滚动手势未结束 / 惯性滚动未停时，不与用户争抢 scrollLeft。 */
+let manualNavPointer: { id: number; scrolled: boolean } | null = null
+let manualNavHoldUntil = 0
+/** 自动跟随前的预期 scrollLeft；用于区分自绘滚动条/键盘等外部滚动。 */
+let autoFollowLeft: number | null = null
+let autoFollowAt = 0
+/** 缩放/双击是程序定位，不应反过来把锚点学成旧位置。 */
+let explicitNavUntil = 0
+
+function defaultFollowX(): number {
+  // 只用 clientWidth；DOMRect.width 在缩放/滚动条场景可能是旧布局值。
+  return Math.max(1, Math.round(scoreEl.clientWidth / 2))
+}
+
+function cursorViewportX(): number {
+  const sr = scoreEl.getBoundingClientRect()
+  return cursorEl.getBoundingClientRect().left - sr.left
+}
+
+function clampFollowX(x: number): number {
+  const w = scoreEl.clientWidth
+  if (!(w > 0) || !Number.isFinite(x)) return x
+  // 不设“舒适边距”：光标在可见视口内的实际 x 就是用户选择的锚点。
+  return Math.min(w, Math.max(0, x))
+}
+
+function rememberCursorAnchor(holdMs = 0): void {
+  if (!cursorEl.hidden) {
+    followAnchorX = clampFollowX(cursorViewportX())
+    followAnchorCustom = true
+  }
+  // 缩放后的首次 scroll 是程序定位，不应被误判为「用户手动滚动」而再次改锚点；
+  // 手势释放时则留一小段窗口承接触屏/触控板惯性滚动。
+  manualNavPointer = null
+  manualNavHoldUntil = holdMs > 0 ? performance.now() + holdMs : 0
+  explicitNavUntil = holdMs > 0 ? 0 : performance.now() + 100
+  autoFollowLeft = null
+}
+
+scoreEl.addEventListener('pointerdown', (e) => {
+  // 光标球自己的拖动需要 followCursor 边拖边滚，不能被当成普通画布手势暂停。
+  if ((e.target as Element | null)?.closest?.('#cursorDot')) return
+  // 左键（含符号拖动）与中键都可能改变视野；右键框选不参与。
+  if (e.button !== 0 && e.button !== 1) return
+  manualNavPointer = { id: e.pointerId, scrolled: false }
+})
+function endManualNav(e: PointerEvent): void {
+  const st = manualNavPointer
+  if (!st || e.pointerId !== st.id) return
+  manualNavPointer = null
+  if (st.scrolled) rememberCursorAnchor(140)
+}
+window.addEventListener('pointerup', endManualNav)
+window.addEventListener('pointercancel', endManualNav)
+
+/** 光标越过视野边缘时自动带动谱面滚动。
+ *  横向：到达跟随锚点后把光标钉在该屏幕 x；到谱尾/滚动极限时由浏览器自然停住，
+ *  光标继续向右。纵向：保留原来的边缘可见逻辑。 */
 function followCursor(): void {
   const r = cursorEl.getBoundingClientRect()
   const sr = scoreEl.getBoundingClientRect()
-  const mx = 64
   const my = 24
-  if (r.left < sr.left + mx) scoreEl.scrollLeft += r.left - sr.left - mx
-  else if (r.right > sr.right - mx) scoreEl.scrollLeft += r.right - sr.right + mx
+  const cursorX = r.left - sr.left
+  if (dotDragging) {
+    // 拖光标球时不能每帧拽回旧锚点；只在靠近左右边缘时滚动，保证能继续 seek。
+    const edge = Math.min(40, scoreEl.clientWidth / 5)
+    if (cursorX < edge) scoreEl.scrollLeft += cursorX - edge
+    else if (cursorX > scoreEl.clientWidth - edge) {
+      scoreEl.scrollLeft += cursorX - (scoreEl.clientWidth - edge)
+    }
+  } else if (!manualNavPointer && performance.now() >= manualNavHoldUntil) {
+    const anchor = followAnchorX ?? defaultFollowX()
+    const dx = cursorX - anchor
+    // 正常播放只在光标到达锚点后向前跟随；开头/后退到锚点左侧时不把视野往后拽。
+    // seek 后的 followUntil 是显式定位，沿用同一锚点做双向对齐。
+    const seeking = performance.now() < followUntil
+    const offscreen = cursorX < 0 || cursorX > scoreEl.clientWidth
+    if (Math.abs(dx) > 0.5 && (dx > 0 || seeking || offscreen)) {
+      const maxLeft = Math.max(0, scoreEl.scrollWidth - scoreEl.clientWidth)
+      const targetLeft = Math.min(maxLeft, Math.max(0, scoreEl.scrollLeft + dx))
+      if (Math.abs(targetLeft - scoreEl.scrollLeft) > 0.5) {
+        autoFollowLeft = targetLeft
+        autoFollowAt = performance.now()
+        scoreEl.scrollLeft = targetLeft
+      }
+    }
+  }
+  const viewH = scoreEl.clientHeight
   if (r.top < sr.top + my) scoreEl.scrollTop += r.top - sr.top - my
-  else if (r.bottom > sr.bottom - my) scoreEl.scrollTop += r.bottom - sr.bottom + my
+  else if (r.bottom > sr.top + viewH - my) scoreEl.scrollTop += r.bottom - (sr.top + viewH - my)
 }
 
-/** 把播放光标居中到视野中央（进入页面 / 双击谱面空白触发） */
-function centerCursor(): void {
+/** 把光标对齐到跟随锚点。
+ *  resetDefault=true 用于双击谱面空白：显式「回到中央」并清除手动锚点；
+ *  播放结束回到开头时传 false，保留用户拖出的新位置。 */
+function alignCursorToAnchor(resetDefault: boolean): void {
   if (cursorEl.hidden) return
   const r = cursorEl.getBoundingClientRect()
   const sr = scoreEl.getBoundingClientRect()
-  scoreEl.scrollLeft += r.left - sr.left - sr.width / 2
-  scoreEl.scrollTop += r.top - sr.top - sr.height / 2
+  if (resetDefault) {
+    followAnchorX = defaultFollowX()
+    followAnchorCustom = false
+  } else {
+    followAnchorX = clampFollowX(followAnchorX ?? defaultFollowX())
+  }
+  // 标记这次滚动是程序定位，避免 scroll 监听把锚点又学成旧位置。
+  explicitNavUntil = performance.now() + 100
+  autoFollowLeft = null
+  scoreEl.scrollLeft += r.left - sr.left - followAnchorX
+  scoreEl.scrollTop += r.top - sr.top - scoreEl.clientHeight / 2
 }
+
+/** 把播放光标居中到视野中央（进入页面 / 双击谱面空白触发）。 */
+function centerCursor(): void {
+  alignCursorToAnchor(true)
+}
+
+// 手动滚动（含触屏惯性）期间持续更新释放锚点；程序跟随产生的 scroll 不在这里
+// 改锚点——那时早已过了 manualNavHoldUntil，因此不会形成「越跟越偏」的反馈环。
+let lastScrollLeft = scoreEl.scrollLeft
+scoreEl.addEventListener(
+  'scroll',
+  () => {
+    const now = performance.now()
+    const leftChanged = Math.abs(scoreEl.scrollLeft - lastScrollLeft) > 0.5
+    lastScrollLeft = scoreEl.scrollLeft
+    if (!leftChanged) return // 只有纵向边缘跟随：不该改横向锚点
+    // 自动跟随、缩放/双击定位产生的横向 scroll 不学习新锚点。
+    if (now < explicitNavUntil) return
+    if (autoFollowLeft !== null && now - autoFollowAt < 120) {
+      if (Math.abs(scoreEl.scrollLeft - autoFollowLeft) <= 1) return
+      // 与预期不符说明是外部滚动（自绘条/键盘等），按手动输入处理。
+      autoFollowLeft = null
+    }
+    if (manualNavPointer || now < manualNavHoldUntil || now - autoFollowAt >= 120) {
+      if (manualNavPointer) manualNavPointer.scrolled = true
+      if (!cursorEl.hidden) {
+        followAnchorX = clampFollowX(cursorViewportX())
+        followAnchorCustom = true
+      }
+      if (!manualNavPointer) manualNavHoldUntil = now + 120
+    }
+  },
+  { passive: true },
+)
+
+window.addEventListener('resize', () => {
+  const w = scoreEl.clientWidth
+  if (!(w > 0)) return
+  if (followAnchorCustom && followAnchorX !== null) followAnchorX = clampFollowX(followAnchorX)
+  else followAnchorX = Math.round(w / 2)
+})
 // 双击谱面空白 → 聚焦到光标。
 // 原来挂在 window 上且写成 `e.button === 1 || e.detail >= 2`：dblclick 的 button 恒为 0
 // （中键早就被画布平移占用了），所以真正生效的只有 detail>=2 —— 于是双击任何面板、
@@ -1786,6 +2149,8 @@ const endDotDrag = (): void => {
   if (!dotDragging) return
   dotDragging = false
   cursorDot.classList.remove('is-dragging')
+  // 以用户释放瞬间的实际光标位置作为后续跟随锚点（可为屏幕任意 x）。
+  rememberCursorAnchor(140)
 }
 cursorDot.addEventListener('pointerdown', (e) => {
   e.preventDefault()
@@ -1826,13 +2191,18 @@ window.addEventListener('pointercancel', (e) => {
 
 // 单一时间源：rAF 驱动进度文字 / 光标 / 跟随滚动
 let lastTick = -1
+/** onEnd 后播放器的 currentTime 仍停在 duration；本页 UI 约定回到 0:00，
+ *  不能让下一帧又把进度条和光标写回片尾。重新播放/seek 到非片尾时解除。 */
+let playbackEnded = false
 function frame(): void {
   requestAnimationFrame(frame)
   updatePopover()
   const p = player
   if (!p) return
-  const t = p.currentTime
+  const rawT = p.currentTime
   const d = p.duration
+  if (rawT < d - 0.05) playbackEnded = false
+  const t = playbackEnded ? 0 : rawT
   bar?.setProgress(t, d)
   if (Math.abs(t - lastTick) > 0.002 || dotDragging) {
     moveCursor(t)
@@ -1843,8 +2213,13 @@ function frame(): void {
 frame()
 
 function playerEnd(): void {
+  playbackEnded = true
+  lastTick = -1
   bar?.setEnded(player?.duration ?? 0)
   moveCursor(0)
+  // 播放头已经回到 0；若视野还停在谱尾，第一帧会把光标画到屏幕外。
+  // 等本次 DOM 位置写入后按当前锚点滚回开头（不改变用户是否手动锚定）。
+  requestAnimationFrame(() => alignCursorToAnchor(false))
 }
 
 function base64ToBytes(b64: string): Uint8Array {
@@ -1854,12 +2229,12 @@ function base64ToBytes(b64: string): Uint8Array {
   return out
 }
 
-// 播放器只该造一次：拖光标球、点播放、开页预热都可能同时打进来，而 new MideePlayer
+// 播放器只该造一次：拖光标球、点播放、开页预热都可能同时打进来，而 new ScorePlayer
 // 到 player=p 之间要 await 音色加载（几百 ms~几秒）。没有锁的话每次调用都会各造一个，
 // 后加载完的那个覆盖前一个 → 前一个的音频句柄和音色预取全成了打不完的野火。
-let playerLoading: Promise<MideePlayer | null> | null = null
+let playerLoading: Promise<ScorePlayer | null> | null = null
 let loadProg: ((frac: number, label: string) => void) | null = null
-async function ensurePlayer(prog?: (frac: number, label: string) => void): Promise<MideePlayer | null> {
+async function ensurePlayer(prog?: (frac: number, label: string) => void): Promise<ScorePlayer | null> {
   if (player) return player
   if (prog) loadProg = prog // 并发时以最新登记进度的人为准
   if (playerLoading) return playerLoading
@@ -1868,7 +2243,7 @@ async function ensurePlayer(prog?: (frac: number, label: string) => void): Promi
     setStatus(t('p2.noMidi'), true)
     return null
   }
-  const p = new MideePlayer({
+  const p = new ScorePlayer({
     onProgress: () => {
       // 暂停态 seek（拖进度条 / 点跳转）后让谱面跟随一小段时间
       if (player === null || !player.playing) followUntil = performance.now() + 1200
@@ -1882,7 +2257,7 @@ async function ensurePlayer(prog?: (frac: number, label: string) => void): Promi
     try {
       await p.load(
         base64ToBytes(b64),
-        sessionStorage.getItem('midee.name') ?? undefined,
+        sessionStorage.getItem('lumiscore.name') ?? undefined,
         (frac, label) => loadProg?.(0.6 + frac * 0.4, label ?? t('p2.soundLoading')),
       )
     } catch (err) {
@@ -1895,6 +2270,9 @@ async function ensurePlayer(prog?: (frac: number, label: string) => void): Promi
     trackPanel?.refresh()
     buildAnchors()
     updateCursorGeometry()
+    // 首次 centerCursor 可能发生在播放器就绪前（光标仍 hidden）。现在光标刚显示，
+    // 按默认/已记住的锚点校正一次，避免开头就停在视口左边或上一次布局的旧位置。
+    requestAnimationFrame(() => alignCursorToAnchor(false))
     return p
   })()
   try {
@@ -1917,7 +2295,7 @@ async function togglePlay(): Promise<void> {
 
 function revertVisual(): void {
   edits = emptyEdits()
-  svgEl()?.querySelectorAll('g.md-freetext').forEach((g) => g.remove())
+  svgEl()?.querySelectorAll('g.md-freetext').forEach((g) => { g.remove() })
   saveEdits()
   clearSelection()
   layout = { v: 2, spacingLinear: SPACING_LINEAR_DEF, spacingSystem: SPACING_SYSTEM_DEF, spacingStaff: SPACING_STAFF_DEF }
@@ -1938,35 +2316,35 @@ function confirmRevert(): void {
   })
 }
 
-function exportSvg(): void {
+async function exportSvg(): Promise<void> {
+  if (!scoreRenderedOk) throw new Error(t('p2.renderBlockNext'))
   const svg = svgEl()
-  if (!svg) {
-    setStatus(t('p2.noSvg'), true)
-    return
-  }
+  if (!svg) throw new Error(t('p2.noSvg'))
   revealAllNow() // 渐进渲染可能尚未挂齐，导出前补完整谱
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
   const clone = svg.cloneNode(true) as SVGSVGElement
   const vbW = Number(svg.dataset.vbW)
   const vbH = Number(svg.dataset.vbH)
   clone.removeAttribute('style')
   if (vbW) clone.setAttribute('width', String(vbW))
   if (vbH) clone.setAttribute('height', String(vbH))
-  clone.querySelectorAll('.md-hidden').forEach((n) => n.remove())
+  clone.querySelectorAll('.md-hidden').forEach((n) => { n.remove() })
   const blob = new Blob([new XMLSerializer().serializeToString(clone)], {
     type: 'image/svg+xml;charset=utf-8',
   })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `${(sessionStorage.getItem('midee.name') || 'score').replace(/[\\/:*?"<>|]/g, '_')}.svg`
+  a.download = `${(sessionStorage.getItem('lumiscore.name') || 'score').replace(/[\\/:*?"<>|]/g, '_')}.svg`
   a.click()
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 5000)
   setStatus(t('p2.svgExported'))
 }
 
+let scoreRenderedOk = false
 function goNext(): void {
-  if (!xmlDoc) {
-    setStatus(t('p2.noScore'), true)
+  if (!xmlDoc || !scoreRenderedOk) {
+    setStatus(t('p2.renderBlockNext'), true)
     return
   }
   saveLayout()
@@ -2040,7 +2418,7 @@ function relayoutScore(msg = t('p2.prog.relayoutDefault')): void {
   const frac = scrollFraction()
   showLayoutProgress(msg)
   tk?.setOptions(verovioOptions())
-  renderScore()
+  if (!renderScore()) { hideLayoutProgress(); return }
   restoreScroll(frac)
   bar?.refreshZoom()
   setTimeout(hideLayoutProgress, 600)
@@ -2133,16 +2511,16 @@ const buildTools = () => [
 
 const shell = mountShell({
   step: 2,
-  title: sessionStorage.getItem('midee.name') ?? t('common.untitled'),
+  title: sessionStorage.getItem('lumiscore.name') ?? t('common.untitled'),
   tools: buildTools(),
   tracks: trackPanel.el,
   onTitleRename: (text) => {
     try {
-      sessionStorage.setItem('midee.name', text)
+      sessionStorage.setItem('lumiscore.name', text)
     } catch {
       /* noop */
     }
-    // 顶栏改名同步到谱面上一行标题与标题面板（midee.scoreMeta.title）
+    // 顶栏改名同步到谱面上一行标题与标题面板（lumiscore.scoreMeta.title）
     meta.title = text
     saveMeta()
     renderScoreTitle()
@@ -2151,16 +2529,16 @@ const shell = mountShell({
   next: {
     onNext: goNext,
     items: [
-      { label: t('p2.exportSvg'), labelKey: 'p2.exportSvg', run: exportSvg },
+      { label: t('p2.exportSvg'), labelKey: 'p2.exportSvg', run: () => void exportSvg() },
       {
-        label: t('p2.exportProject'),
-        labelKey: 'p2.exportProject',
-        run: () => openProjectExportDialog(2),
+        label: t('p2.exportDialog'),
+        labelKey: 'p2.exportDialog',
+        run: () => openProjectExportDialog(2, { svgExport: exportSvg }),
       },
     ],
   },
   isDirty: () => dirty,
-  onExport: () => openProjectExportDialog(2),
+  onExport: () => openProjectExportDialog(2, { svgExport: exportSvg }),
 })
 openCache = shell.openCache
 // 超宽/竖屏两段的底部拖动条（滚动时出条、静止时出提示，见 shell/scrollrail.ts）
@@ -2171,7 +2549,7 @@ const SPACING_LINEAR_PCT_MIN = 0
 const SPACING_LINEAR_PCT_MAX = 100
 bar = createPlayerBar({
   shell,
-  storageKey: 'midee.float.score2d',
+  storageKey: 'lumiscore.float.score2d',
   getPlayer: () => player,
   togglePlay: () => void togglePlay(),
   // 竖屏底栏第二行居中的「添加」：大纲里的未来功能，先挂个开发中的占位彩蛋
@@ -2202,8 +2580,8 @@ onLocaleChange(() => {
 
 // ── 启动 ──────────────────────────────────────────────────────
 async function boot(): Promise<void> {
-  const xml = sessionStorage.getItem('midee.xml')
-  const name = sessionStorage.getItem('midee.name')
+  const xml = sessionStorage.getItem('lumiscore.xml')
+  const name = sessionStorage.getItem('lumiscore.name')
   if (!xml) {
     setStatus(t('p2.noData'), true)
     shell.setTitle(t('p2.noDataTitle'))
@@ -2217,7 +2595,7 @@ async function boot(): Promise<void> {
   const ok = await initVerovio()
   if (!ok) { hideLayoutProgress(); return }
   renderProg.set(0.35, t('p2.prog.layout'))
-  renderScore()
+  if (!renderScore()) { hideLayoutProgress(); return }
   const waitLayout = (): Promise<void> =>
     new Promise((resolve) => {
       const poll = (): void => {
@@ -2229,7 +2607,7 @@ async function boot(): Promise<void> {
   await waitLayout()
   // 排版完成后才预热播放器：把音色加载真正并进这个弹窗（0.6→1.0 段），
   // 这样「谱面出来了但声音还在下载」的空窗就消失了。
-  if (sessionStorage.getItem('midee.midi')) {
+  if (sessionStorage.getItem('lumiscore.midi')) {
     renderProg.set(0.6, t('p2.soundLoading'))
     await ensurePlayer((frac, label) => renderProg.set(frac, label))
   }

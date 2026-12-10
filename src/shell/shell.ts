@@ -5,11 +5,29 @@
 //     收纳进「工具 ▾」下拉，保持顶栏单行、精简。
 //   · 设置 ▾ 是全局项（语言、主题、动效、清数据），与页面无关，四页一致。
 //   · 关于 = 项目介绍 + 版权许可；帮助 = 四步流程 + 格式 + 快捷键 + 常见问题。
-//   · 所有偏好写 localStorage，与主应用同键（midee.locale / midee.theme）。
+//   · 所有偏好写 localStorage，与主应用同键（lumiscore.locale / lumiscore.theme）。
 
 import './shell.css'
 import { applyI18n, getLocale, onLocaleChange, setLocale, t, type Locale } from './i18n'
 import { bringToFront } from './layer'
+import { createUiSurface, hideUiSurface, initUiMode, showUiSurface } from './ui-mode'
+import { mountCommandPalette } from './command-palette'
+import { registerCommands, getCommands, formatCombo } from './keyboard'
+import { openDeviceCenter } from './device-center'
+import { initLandscapeChrome } from './layout-mode'
+import { getDevicePolicy, initDevicePolicy } from '../shared/device-capabilities'
+import {
+  activatePreferenceProfile,
+  clearImportedProfiles,
+  deleteImportedProfile,
+  getActiveProfileId,
+  getPreferenceProfiles,
+  isAutosave,
+  setAutosave,
+  setAutoClearImported,
+  shouldAutoClearImported,
+  subscribePreferenceProfiles,
+} from '../shared/preference-profiles'
 import {
   attachBlankDrag,
   canvasRect,
@@ -26,12 +44,12 @@ import {
 } from './dock'
 import { createFloatingWindow, isPlayingNow, type FloatingHandle } from './floating'
 import { bindRangeTip, bindTip } from './tooltip'
-import { formatBytes, listCaches } from '../shared/cache-registry'
 import { createAudioPrefs, type AudioPrefsHandle } from '../shared/audio-prefs-ui'
 import { getNudgeSec, NUDGE_MAX, NUDGE_MIN, setNudgeSec } from '../shared/audio-prefs'
 import {
 	deleteResource,
 	downloadResource,
+	formatBytes,
 	getDriver,
 	listCategories,
 	listDownloaded,
@@ -49,30 +67,45 @@ import { ensureTextureCatalog } from '../3dpreview/texture-resource'
 // 导入乐谱资源模块（注册 'score' 分类 + 使用/自定义导入，下载资源页展示网络乐谱）
 import { ensureScoreCatalog, importCustomScore, registerScoreLibrary, useScore } from '../shared/score-library'
 import { PUB_ROOT } from '../shared/pub-root'
-import { ATLAS_DEFAULT, THEME_ATLAS } from '../shared/theme-atlas'
-import { icons } from '../ui/icons'
+import { ATLAS_BY_ID, ATLAS_DEFAULT, THEME_ATLAS, themeRamp } from '../shared/theme-atlas'
+import { icons } from './icons'
 
 // 模块加载即注册乐谱分类（同 smplr-soundfont / texture-resource 的注册时机）
 registerScoreLibrary()
+initDevicePolicy()
+initLandscapeChrome()
+initUiMode()
 
 // 反馈入口：B站动态
 const FEEDBACK_URL = 'https://b23.tv/uG8sv2m'
 // 开源仓库
 const GITHUB_URL = 'https://github.com/MoonTheJar/LumiScore'
-const APP_VERSION = 'v0.1.7'
+const APP_VERSION = 'v0.1.8'
 
 export type ShellStep = 1 | 2 | 3 | 4 | 5
 
 /** 五个步骤的入口地址；步骤条回退与「下一步」都走这张表。 */
-// 五个页面同处 pages/<步骤>/（dev 下为 src/<步骤>/，构建镜像一致），
-// 用相对路径互跳：dev、独立打开、静态子目录部署均有效
-export const STEP_URLS: Record<ShellStep, string> = {
-  1: '../import/index.html',
-  2: '../2dpreview/index.html',
-  3: '../link2d/index.html',
-  4: '../3dconfig/index.html',
-  5: '../3dpreview/index.html',
-}
+// 五个页面同处 pages/<步骤>/（dev 下为 src/<步骤>/，构建镜像一致）。
+// 相对解析基准分两套：静态包构建给每页注入了 <base href="../../">（包根），
+// 此时 document.baseURI 固定为包根、必须从包根写 pages/<step>/；dev/独立打开
+// 无 <base>，基准是当前页面目录，同级互跳用 ../<step>/。宿主吐 /pages/import
+// 这类无尾斜杠 URL 时 baseURI 会少算一级，靠 <base> 固定，两套都与此无关。
+const BASE_IS_ROOT = typeof document !== 'undefined' && !!document.querySelector('base[href]')
+export const STEP_URLS: Record<ShellStep, string> = BASE_IS_ROOT
+  ? {
+      1: 'pages/import/index.html',
+      2: 'pages/2dpreview/index.html',
+      3: 'pages/link2d/index.html',
+      4: 'pages/3dconfig/index.html',
+      5: 'pages/3dpreview/index.html',
+    }
+  : {
+      1: '../import/index.html',
+      2: '../2dpreview/index.html',
+      3: '../link2d/index.html',
+      4: '../3dconfig/index.html',
+      5: '../3dpreview/index.html',
+    }
 
 // 切语言时同步浏览器标签标题（首屏由各页看门狗设置）。第4页不在本轮范围，留空由其自身管理。
 const DOC_TITLE_KEYS: Partial<Record<ShellStep, string>> = {
@@ -121,18 +154,35 @@ export function goStepDirect(s: ShellStep): void {
 }
 
 /** 跳过离开守卫直接切页（清空数据等由外壳自身发起、不需要提示的场景） */
-function goStepNow(s: ShellStep): void {  const url = STEP_URLS[s]
+function goStepNow(s: ShellStep): void {
+  const url = STEP_URLS[s]
   if (window.parent && window.parent !== window) {
+    // 父壳是 hash 外壳时会回执（nav-ack）；只有父页不是外壳、或没回执时才自己硬跳转。
+    // 这道确认是必需的：内层抢先自我导航会在联合历史里多出一条 iframe 记录，
+    // 浏览器后退键第一下只退 iframe、地址栏仍停在原步骤（页面内容与 URL 对不上），
+    // 要按第二下才真的退回上一步。
+    let timer = 0
+    const onAck = (e: MessageEvent): void => {
+      if (e.origin !== location.origin) return
+      const d = e.data as { lumiscore?: string; step?: number } | null
+      if (d?.lumiscore !== 'nav-ack' || d.step !== s) return
+      window.removeEventListener('message', onAck)
+      if (timer) {
+        clearTimeout(timer)
+        timer = 0
+      }
+    }
     try {
+      window.addEventListener('message', onAck)
       // 只向同源父壳投递（'*' 会向任意嵌入页泄露步骤信息）；非壳父页会忽略此消息，
       // 由下面的超时兜底保证无论父页是否响应都能完成导航。
       window.parent.postMessage({ lumiscore: 'nav', step: s }, location.origin)
     } catch {
       /* 跨域 postMessage 抛错时直接走兜底 */
+      window.removeEventListener('message', onAck)
     }
-    // 父壳正常处理会换 iframe src 使本文档卸载；若 350ms 后仍在原地（父页非壳/未响应），
-    // 自行硬跳转，避免导航静默失败。
-    setTimeout(() => {
+    timer = window.setTimeout(() => {
+      window.removeEventListener('message', onAck)
       window.location.href = url
     }, 350)
     return
@@ -173,7 +223,7 @@ export interface ShellOptions {
     onNext: () => void
     items?: ShellNextItem[]
   }
-  /** 顶栏居中曲名被用户直接修改时回调（一般写入 midee.name 并同步页面） */
+  /** 顶栏居中曲名被用户直接修改时回调（一般写入 lumiscore.name 并同步页面） */
   onTitleRename?: (text: string) => void
   /** 追加到帮助弹窗末尾的页面专属说明（HTML 片段） */
   helpExtra?: string
@@ -226,48 +276,54 @@ const SVG = {
   caret: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
   aspect:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5.5A2.5 2.5 0 0 1 5.5 3H7M17 3h1.5A2.5 2.5 0 0 1 21 5.5V7M21 17v1.5a2.5 2.5 0 0 1-2.5 2.5H17M7 21H5.5A2.5 2.5 0 0 1 3 18.5V17"/><rect x="7.5" y="7.5" width="9" height="9" rx="1" stroke-dasharray="2.6 2.2"/></svg>',
+  detach:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M14 4h6v6M20 4l-9 9"/></svg>',
 } as const
 
 // ── 颜色主题（9 套主题，数据源 theme-atlas；浅/深色各一套） ──
-interface AccentTriple {
-  light: [string, string, string]
-  dark: [string, string, string]
-}
-const ACCENTS: Record<string, AccentTriple> = Object.fromEntries(
-  THEME_ATLAS.map((t): [string, AccentTriple] => [
-    t.id,
-    {
-      light: [t.light.primary, t.light.soft, t.light.onPrimary],
-      dark: [t.dark.primary, t.dark.soft, t.dark.onPrimary],
-    },
-  ]),
-)
-export type AccentId = keyof typeof ACCENTS
-
 export function getAccent(): string {
-  const v = readPref('midee.accent')
-  return v && v in ACCENTS ? v : ATLAS_DEFAULT
+  const v = readPref('lumiscore.accent')
+  return v && ATLAS_BY_ID[v] ? v : ATLAS_DEFAULT
 }
 export function setAccent(id: string): void {
-  if (!(id in ACCENTS)) return
-  writePref('midee.accent', id)
+  if (!ATLAS_BY_ID[id]) return
+  writePref('lumiscore.accent', id)
   paintAccent()
 }
+/** 旧版六色强调色 → 九色主题；只在遇到旧存档时写一次。 */
+const LEGACY_ACCENT_MAP: Record<string, string> = {
+  blue: 'dailan',
+  purple: 'jinzi',
+  green: 'zhuqing',
+  orange: 'hupo',
+  rose: 'yanzhi',
+  cyan: 'canglang',
+}
+/** 首屏内联脚本与这里共用同一份映射（五页 index.html 里各有一份精简正则）。 */
+function normalizeAccentPref(): string {
+  const stored = readPref('lumiscore.accent')
+  if (stored && ATLAS_BY_ID[stored]) return stored
+  const next = stored ? (LEGACY_ACCENT_MAP[stored] ?? ATLAS_DEFAULT) : ATLAS_DEFAULT
+  if (stored) writePref('lumiscore.accent', next)
+  return next
+}
 function paintAccent(): void {
-  document.documentElement.dataset.accent = getAccent()
+  document.documentElement.dataset.accent = normalizeAccentPref()
 }
 
 function iconBtn(svg: string, ariaKey: string): HTMLButtonElement {
   const b = document.createElement('button')
   b.type = 'button'
   b.className = 'sh-icon-btn'
-  b.dataset.i18nAria = ariaKey
+  if (ariaKey !== 'topbar.playback') b.dataset.i18nAria = ariaKey
+  b.setAttribute('aria-label', ariaKey === 'topbar.playback' ? playCtlLabel() : t(ariaKey))
   b.innerHTML = svg
   addMenuLabel(b, ariaKey)
   // 宽屏/中窄屏只剩图标，靠悬停气泡说明；第二行与侧栏里文字已经写在按钮上了
   bindTip(b, () => {
     const lab = b.querySelector('.sh-menu__label')
-    return lab && getComputedStyle(lab).display === 'none' ? t(ariaKey) : ''
+    const text = ariaKey === 'topbar.playback' ? playCtlLabel() : t(ariaKey)
+    return lab && getComputedStyle(lab).display === 'none' ? text : ''
   })
   return b
 }
@@ -279,9 +335,46 @@ function iconBtn(svg: string, ariaKey: string): HTMLButtonElement {
 function addMenuLabel(btn: HTMLElement, labelKey: string): void {
   const label = document.createElement('span')
   label.className = 'sh-menu__label'
-  label.dataset.i18n = labelKey
-  label.textContent = t(labelKey)
+  // topbar.playback 尚未进字典：不能留 data-i18n，否则 applyI18n 会把 key 本身写回。
+  if (labelKey !== 'topbar.playback') label.dataset.i18n = labelKey
+  label.textContent = labelKey === 'topbar.playback' ? playCtlLabel() : t(labelKey)
   btn.append(label)
+}
+
+/** 不改 i18n 字典的过渡文案：若以后补了 topbar.playback，自动优先使用。 */
+function playCtlLabel(): string {
+  const key = 'topbar.playback'
+  const raw = t(key)
+  if (raw !== key) return raw
+  return getLocale() === 'en' ? 'Playback' : '播控'
+}
+
+/** 同上：音轨分组标题优先复用现有 key，缺省用局部文案。 */
+function tracksGroupLabel(): string {
+  const raw = t('topbar.tracks')
+  return raw === 'topbar.tracks' ? (getLocale() === 'en' ? 'Tracks' : '音轨') : raw
+}
+
+/** 播控面板内的小标题；新 key 缺失时不暴露 key 原文。 */
+function playbackSectionLabel(): string {
+  const key = 'playback.section'
+  const raw = t(key)
+  if (raw !== key) return raw
+  return getLocale() === 'en' ? 'Playback settings' : '播放设置'
+}
+
+/** 下拉顶部的浮窗入口；后续补 key 时无需再改结构。 */
+function floatPanelLabel(): string {
+  const key = 'dock.floatPanel'
+  const raw = t(key)
+  if (raw !== key) return raw
+  return getLocale() === 'en' ? 'Drag out as a floating window' : '拖出为悬浮窗'
+}
+
+function dockTitleLabel(key: string): string {
+  if (key === 'topbar.playback') return playCtlLabel()
+  const raw = t(key)
+  return raw === key ? (key === 'topbar.tools' ? (getLocale() === 'en' ? 'Tools' : '工具') : raw) : raw
 }
 
 // ── 偏好（主题 / 动效 / 顶栏收纳） ─────────────────────────────
@@ -307,7 +400,7 @@ function systemDark(): boolean {
 }
 
 export function getThemeMode(): ThemeMode {
-  const v = readPref('midee.theme')
+  const v = readPref('lumiscore.theme')
   return v === 'light' || v === 'dark' || v === 'system' ? v : 'system'
 }
 
@@ -323,7 +416,7 @@ export function isDarkTheme(): boolean {
 export function paintDark2d(): void {
   let on = false
   try {
-    on = sessionStorage.getItem('midee.dark2d') === '1'
+    on = sessionStorage.getItem('lumiscore.dark2d') === '1'
   } catch {
     /* noop */
   }
@@ -336,15 +429,15 @@ function paintTheme(): void {
 }
 
 export function setThemeMode(mode: ThemeMode): void {
-  writePref('midee.theme', mode)
+  writePref('lumiscore.theme', mode)
   paintTheme()
 }
 
 function isReducedMotion(): boolean {
-  return readPref('midee.motion') === 'reduced'
+  return readPref('lumiscore.motion') === 'reduced'
 }
 function setReducedMotion(v: boolean): void {
-  writePref('midee.motion', v ? 'reduced' : 'full')
+  writePref('lumiscore.motion', v ? 'reduced' : 'full')
   document.documentElement.dataset.motion = v ? 'reduced' : 'full'
 }
 
@@ -357,89 +450,81 @@ interface OssItem {
   url: string
   use: string
   useEn: string
+  /** 自研模块的开放状态；第三方条目留空。 */
+  status?: 'bundled' | 'soon'
 }
 interface OssGroup {
-  id: 'runtime' | 'audio' | 'fonts' | 'dev' | 'internal'
+  id: 'runtime' | 'audio' | 'fonts' | 'dev' | 'design' | 'internal'
   items: OssItem[]
 }
 const OSS_GROUPS: OssGroup[] = [
   {
     id: 'runtime',
     items: [
-      { name: 'three.js', author: 'mrdoob & contributors', license: 'MIT', url: 'https://github.com/mrdoob/three.js', use: 'WebGL 3D 渲染引擎：3D 乐谱空间、轨道相机与后处理', useEn: 'WebGL 3D engine: score space, rail camera, post-processing' },
-      { name: 'three.quarks', author: 'alvinxyz', license: 'MIT', url: 'https://github.com/alvinxyz/three.quarks', use: 'GPU 粒子系统（音符绽放粒子）', useEn: 'GPU particle system (note bursts)' },
-      { name: 'three.meshline', author: 'Jaume Sánchez (spite)', license: 'MIT', url: 'https://github.com/spite/three.meshline', use: '3D 轨迹线条渲染', useEn: '3D trail line rendering' },
-      { name: 'pixi.js', author: 'PixiJS Team', license: 'MIT', url: 'https://github.com/pixijs/pixijs', use: '2D WebGL 渲染（2D 预览层）', useEn: '2D WebGL renderer (2D preview layer)' },
-      { name: 'pixi-filters', author: 'PixiJS Team', license: 'MIT', url: 'https://github.com/pixijs/filters', use: 'Pixi 滤镜效果', useEn: 'Pixi filter effects' },
-      { name: 'solid-js', author: 'Ryan Carniato & contributors', license: 'MIT', url: 'https://github.com/solidjs/solid', use: '响应式 UI 框架（主站）', useEn: 'Reactive UI framework (main site)' },
-      { name: 'Tone.js', author: 'Yotam Mann', license: 'MIT', url: 'https://github.com/Tonejs/Tone.js', use: 'Web Audio 调度、合成器与采样播放', useEn: 'Web Audio scheduling, synths and samplers' },
-      { name: '@tonejs/midi', author: 'Tone.js ecosystem', license: 'MIT', url: 'https://github.com/Tonejs/Tone.js', use: 'MIDI 文件解析', useEn: 'MIDI file parsing' },
-      { name: 'smplr', author: 'danigb', license: 'MIT', url: 'https://github.com/danigb/smplr', use: '浏览器采样音源：在线 soundfont 加载与调度', useEn: 'Browser sampling: online soundfont loading' },
-      { name: 'opentype.js', author: 'Nodebox & contributors', license: 'MIT', url: 'https://github.com/opentypejs/opentype.js', use: '字体轮廓解析（3D 文字挤出、谱面字形转 path）', useEn: 'Font glyph parsing (3D text extrusion, score paths)' },
-      { name: 'fflate', author: '101arrowz', license: 'MIT', url: 'https://github.com/101arrowz/fflate', use: 'ZIP 解压（MXL / MuseScore 导入）', useEn: 'ZIP decompression (MXL / MuseScore import)' },
-      { name: 'Verovio', author: 'RISM Digital', license: 'LGPL-3.0-or-later', url: 'https://github.com/rism-digital/verovio', use: '乐谱排版引擎（2D 谱面渲染）', useEn: 'Music engraving engine (2D score rendering)' },
-      { name: 'webmscore', author: 'LibreScore', license: 'GPL-3.0', url: 'https://github.com/LibreScore/webmscore', use: '浏览器内嵌 MuseScore 引擎（mscz / GuitarPro 转换）', useEn: 'In-browser MuseScore engine (mscz / GuitarPro conversion)' },
-      { name: 'MuseScore', author: 'MuseScore NV & contributors', license: 'GPL-3.0', url: 'https://github.com/musescore/MuseScore', use: 'MuseScore 格式解析与转换内核（经 webmscore 使用）', useEn: 'MuseScore format parsing core (via webmscore)' },
-      { name: 'mediabunny', author: 'vanilagy', license: 'MPL-2.0', url: 'https://github.com/vanilagy/mediabunny', use: '音视频导入与转码', useEn: 'Audio/video import and transcoding' },
-      { name: '@breezystack/lamejs', author: 'lamejs contributors', license: 'LGPL-3.0', url: 'https://github.com/breezystack/lamejs', use: 'MP3 编码（导出）', useEn: 'MP3 encoding (export)' },
-      { name: '@tonaljs', author: 'danigb & contributors', license: 'MIT', url: 'https://github.com/tonaljs/tonal', use: '乐理库（和弦识别）', useEn: 'Music theory (chord detection)' },
-      { name: 'zod', author: 'Colin McDonnell', license: 'MIT', url: 'https://github.com/colinhacks/zod', use: '运行时数据校验', useEn: 'Runtime data validation' },
-      { name: 'VexFlow', author: 'VexFlow contributors', license: 'MIT', url: 'https://github.com/vexflow/vexflow', use: '乐谱渲染（2D 谱面 SVG 绘制）', useEn: 'Score rendering (2D SVG)' },
-      { name: 'fonteditor-core', author: 'kekee000 & contributors', license: 'MIT', url: 'https://github.com/kekee000/fonteditor-core', use: '字体子集化（网络字体按需裁剪）', useEn: 'Font subsetting (on-demand web font trimming)' },
-      { name: '@vercel/analytics', author: 'Vercel', license: 'MIT', url: 'https://github.com/vercel/analytics', use: '访问统计（匿名流量分析）', useEn: 'Analytics (anonymous traffic)' },
-      { name: 'posthog-js', author: 'PostHog', license: '(Apache-2.0 AND MIT)', url: 'https://github.com/PostHog/posthog-js', use: '产品分析（可在设置中关闭）', useEn: 'Product analytics (can disable in settings)' },
-      { name: '@t3-oss/env-core', author: 't3-oss', license: 'MIT', url: 'https://github.com/t3-oss/t3-env', use: '环境变量校验', useEn: 'Environment variable validation' },
-      { name: 'events', author: 'Gozala', license: 'MIT', url: 'https://github.com/Gozala/events', use: 'Node events 浏览器 polyfill', useEn: 'Node events browser polyfill' },
+      { name: 'three.js', author: 'mrdoob & contributors', license: 'MIT', url: 'https://github.com/mrdoob/three.js', use: 'WebGL 3D 渲染、轨道相机、几何与后期处理', useEn: 'WebGL rendering, rail camera, geometry and post-processing' },
+      { name: 'Tone.js', author: 'Yotam Mann & contributors', license: 'MIT', url: 'https://github.com/Tonejs/Tone.js', use: 'Web Audio 调度、合成器、采样播放与主输出链', useEn: 'Web Audio scheduling, synths, samplers and output chain' },
+      { name: '@tonejs/midi', author: 'Yotam Mann & contributors', license: 'MIT', url: 'https://github.com/Tonejs/Midi', use: 'MIDI 文件解析', useEn: 'MIDI file parsing' },
+      { name: 'smplr', author: 'danigb & contributors', license: 'MIT', url: 'https://github.com/danigb/smplr', use: '在线 SoundFont 采样加载与播放', useEn: 'Online SoundFont loading and playback' },
+      { name: 'opentype.js', author: 'Frederik De Bleser & contributors', license: 'MIT', url: 'https://github.com/opentypejs/opentype.js', use: '字体轮廓解析、谱面文字转路径与 3D 文字', useEn: 'Glyph parsing, text-to-path conversion and 3D text' },
+      { name: 'fonteditor-core', author: 'kekee000、junmer、pumpkinzomb & contributors', license: 'MIT', url: 'https://github.com/kekee000/fonteditor-core', use: '将网络字体的 WOFF2 解码为 sfnt，再提取文字轮廓', useEn: 'Decodes WOFF2 web fonts to sfnt for glyph extraction' },
+      { name: 'fflate', author: 'Arjun Barrett (101arrowz)', license: 'MIT', url: 'https://github.com/101arrowz/fflate', use: 'ZIP 打包与解包：MXL、工程 ZIP 和清单', useEn: 'ZIP creation and extraction for MXL and project packages' },
+      { name: 'polygon-clipping', author: 'Mike Fogel & contributors', license: 'MIT', url: 'https://github.com/mfogel/polygon-clipping', use: '第五页 SVG 轮廓的二维多边形并集', useEn: '2D polygon union for page-5 SVG outlines' },
+      { name: 'Verovio', author: 'Laurent Pugin & contributors', license: 'LGPL-3.0-or-later', url: 'https://github.com/rism-digital/verovio', use: 'MusicXML 排版、2D SVG 与时间映射', useEn: 'MusicXML engraving, 2D SVG and timemaps' },
+      { name: 'webmscore', author: 'LibreScore contributors', license: 'GPL-3.0（上游 LICENSE.GPL；各组成部分按其声明）', url: 'https://github.com/LibreScore/webmscore', use: '浏览器内 MuseScore 转换内核：mscz/mscx、Guitar Pro 等格式', useEn: 'In-browser MuseScore conversion for mscz/mscx and Guitar Pro' },
+      { name: 'MuseScore', author: 'MuseScore contributors', license: 'GPL（具体版本见上游许可）', url: 'https://github.com/musescore/MuseScore', use: '由 webmscore 承载的乐谱解析与转换代码', useEn: 'Score parsing and conversion code distributed through webmscore' },
+      { name: 'mediabunny', author: 'Vanilagy & contributors', license: 'MPL-2.0', url: 'https://github.com/vanilagy/mediabunny', use: 'MP4 视频封装与音视频编码输出', useEn: 'MP4 muxing and audio/video encoding' },
     ],
   },
   {
     id: 'audio',
     items: [
-      { name: 'midi-js-soundfonts (FluidR3_GM)', author: 'Immanuel Gleitz (整理) · Frank Wen (采样)', license: '可自由使用分发', url: 'https://github.com/gleitz/midi-js-soundfonts', use: '在线 GM 音色采样库（多镜像竞速下载）', useEn: 'Online GM soundfont samples (multi-mirror)' },
-      { name: 'tonejs-instruments', author: 'nbrosowsky', license: 'MIT', url: 'https://github.com/nbrosowsky/tonejs-instruments', use: '本地钢琴采样来源（A1–A7 / C8，三级兜底第二级）', useEn: 'Local piano samples (tier-2 fallback)' },
-      { name: 'Poly Haven Textures', author: 'Poly Haven', license: 'CC0', url: 'https://polyhaven.com/textures', use: '网络贴图（PBR：漫反射 / 法线 / 粗糙度），1K JPG 直链', useEn: 'Network PBR textures (diffuse / normal / roughness), 1K JPG' },
-      { name: 'midee', author: 'midee project', license: 'MIT', url: '', use: '部分界面设计与艺术风格参考', useEn: 'Interface design & art reference' },
+      { name: 'midi-js-soundfonts · FluidR3_GM', author: 'Frank Wen（音色）；gleitz / MIDI.js 项目（预渲染与整理）', license: 'CC BY 3.0', url: 'https://github.com/gleitz/midi-js-soundfonts', use: '在线 GM 音色；只有用户选择下载或把音色本体打入工程包时才分发对应文件', useEn: 'Online GM instruments; files are distributed only when downloaded or bundled into a project ZIP' },
+      { name: 'tonejs-instruments · piano samples', author: 'nbrosowsky 与采样贡献者；原始来源见上游 sample-source-info', license: '代码 MIT；采样 CC BY 3.0', url: 'https://github.com/nbrosowsky/tonejs-instruments', use: '随包钢琴兜底采样 A1–A7、C8；上游对采样做过剪辑与一致性处理', useEn: 'Bundled A1–A7/C8 piano fallback samples; edited and normalized upstream' },
+      { name: 'Poly Haven Textures', author: 'Poly Haven 及各材质作者', license: 'CC0（以各资产页面为准）', url: 'https://polyhaven.com/textures', use: '用户主动选择下载的在线 PBR 贴图', useEn: 'Online PBR textures downloaded when selected by the user' },
     ],
   },
   {
     id: 'fonts',
     items: [
       { name: 'Bravura', author: 'Steinberg Media Technologies', license: 'SIL OFL 1.1', url: 'https://www.smufl.org/fonts/bravura/', use: 'SMuFL 乐谱字体（符头 / 术语 / 记号）', useEn: 'SMuFL music font (noteheads, terms)' },
-      { name: 'Leland', author: 'Leland contributors', license: 'SIL OFL 1.1', url: 'https://www.smufl.org/fonts/', use: 'SMuFL 乐谱字形（VexFlow Leland Text）', useEn: 'SMuFL glyphs (VexFlow Leland Text)' },
-      { name: 'Liberation', author: 'Red Hat & contributors', license: 'SIL OFL 1.1', url: 'https://github.com/liberationfonts/liberation-fonts', use: '西文 / 谱面文本字体', useEn: 'Latin & score text font' },
-      { name: 'Noto（中文子集）', author: 'Google', license: 'SIL OFL 1.1', url: 'https://fonts.google.com/noto', use: '中文 7000 常用字子集（3D 文字）', useEn: 'CJK subset for 3D text' },
-      { name: 'Inter', author: 'Rasmus Andersson', license: 'SIL OFL 1.1', url: 'https://rsms.me/inter/', use: '界面西文字体', useEn: 'UI Latin font' },
-      { name: 'JetBrains Mono', author: 'JetBrains', license: 'SIL OFL 1.1', url: 'https://www.jetbrains.com/lp/mono/', use: '等宽字体', useEn: 'Monospace font' },
-      { name: 'Instrument Serif', author: 'Instrument Serif project', license: 'SIL OFL 1.1', url: 'https://fonts.google.com/specimen/Instrument+Serif', use: '衬线展示字体', useEn: 'Serif display font' },
+      { name: 'Leland', author: 'Martin Keary、Simon Smith；MuseScore 项目', license: 'SIL OFL 1.1', url: 'https://github.com/MuseScore/MuseScore/tree/master/fonts/leland', use: '随包 SMuFL 乐谱字形，用于文字转路径与 3D 乐谱文字', useEn: 'Bundled SMuFL glyphs for text-to-path and 3D score text' },
+      { name: 'Liberation', author: 'Red Hat, Inc.、Google Inc. 及 Liberation 贡献者', license: 'SIL OFL 1.1', url: 'https://github.com/liberationfonts/liberation-fonts', use: '随包西文与谱面文本字体', useEn: 'Bundled Latin and score-text font' },
+      { name: 'Noto（中文子集）', author: 'The Noto Project Authors', license: 'SIL OFL 1.1', url: 'https://fonts.google.com/noto', use: '随包中文常用字子集，用于 2D/3D 文字', useEn: 'Bundled common Chinese character subset for 2D/3D text' },
+      { name: 'Inter', author: 'The Inter Project Authors', license: 'SIL OFL 1.1', url: 'https://github.com/rsms/inter', use: '界面西文字体；系统未安装时使用系统字体回退', useEn: 'Latin UI font with system-font fallbacks' },
+      { name: 'JetBrains Mono', author: 'The JetBrains Mono Project Authors', license: 'SIL OFL 1.1', url: 'https://github.com/JetBrains/JetBrainsMono', use: '开发与实验界面的等宽字体回退', useEn: 'Monospace fallback for developer and lab interfaces' },
+      { name: 'Instrument Serif', author: 'The Instrument Serif Project Authors', license: 'SIL OFL 1.1', url: 'https://github.com/Instrument/instrument-serif', use: 'preset-lab 实验页展示字体，不属于五步主流程', useEn: 'Display font for the separate preset-lab, not the five-step workflow' },
     ],
   },
   {
     id: 'dev',
     items: [
       { name: 'TypeScript', author: 'Microsoft', license: 'Apache-2.0', url: 'https://www.typescriptlang.org/', use: '类型系统与编译检查', useEn: 'Type system and compile checks' },
-      { name: 'Vite', author: 'VoidZero / Evan You', license: 'MIT', url: 'https://vite.dev/', use: '开发服务器与构建工具', useEn: 'Dev server and bundler' },
-      { name: 'Vitest', author: 'VoidZero', license: 'MIT', url: 'https://vitest.dev/', use: '单元测试框架', useEn: 'Unit test framework' },
-      { name: 'Biome', author: 'Biome organization', license: 'MIT OR Apache-2.0', url: 'https://biomejs.dev/', use: 'Lint 与格式化', useEn: 'Linter and formatter' },
-      { name: 'esbuild', author: 'Evan Wallace', license: 'MIT', url: 'https://esbuild.github.io/', use: '脚本打包（示例数据生成）', useEn: 'Script bundling (sample data gen)' },
-      { name: 'Playwright', author: 'Microsoft', license: 'Apache-2.0', url: 'https://playwright.dev/', use: '端到端测试', useEn: 'End-to-end testing' },
-      { name: '@resvg/resvg-js', author: 'yisibl & contributors', license: 'MPL-2.0', url: 'https://github.com/yisibl/resvg-js', use: 'SVG 转 PNG（OG 分享图生成）', useEn: 'SVG to PNG (OG image generation)' },
-      { name: 'vite-plugin-solid', author: 'solidjs', license: 'MIT', url: 'https://github.com/solidjs/vite-plugin-solid', use: 'Solid JSX 编译（Vite 插件）', useEn: 'Solid JSX compilation (Vite plugin)' },
-      { name: 'jsdom', author: 'jsdom contributors', license: 'MIT', url: 'https://github.com/jsdom/jsdom', use: 'DOM 模拟（测试环境）', useEn: 'DOM simulation (test environment)' },
-      { name: 'marked', author: 'marked contributors', license: 'MIT', url: 'https://github.com/markedjs/marked', use: 'Markdown 解析（关于页）', useEn: 'Markdown parsing (about page)' },
-      { name: '@posthog/cli', author: 'PostHog', license: 'MIT', url: 'https://github.com/PostHog/posthog', use: 'PostHog 命令行工具', useEn: 'PostHog command-line tool' },
-      { name: '@solidjs/testing-library', author: 'solidjs', license: 'MIT', url: 'https://github.com/solidjs/solid-testing-library', use: '组件测试工具', useEn: 'Component testing utilities' },
-      { name: '@vitest/coverage-v8', author: 'Vitest', license: 'MIT', url: 'https://github.com/vitest-dev/vitest', use: '测试覆盖率（v8）', useEn: 'Test coverage (v8)' },
+      { name: 'Vite', author: 'VoidZero & contributors', license: 'MIT', url: 'https://vite.dev/', use: '开发服务器与构建工具', useEn: 'Dev server and bundler' },
+      { name: 'Vitest', author: 'Vitest contributors', license: 'MIT', url: 'https://vitest.dev/', use: '单元测试框架', useEn: 'Unit test framework' },
+      { name: 'Biome', author: 'Biome contributors', license: 'MIT OR Apache-2.0', url: 'https://biomejs.dev/', use: '代码检查', useEn: 'Linting' },
+      { name: 'esbuild', author: 'Evan Wallace & contributors', license: 'MIT', url: 'https://esbuild.github.io/', use: '示例数据生成脚本打包', useEn: 'Bundling the sample-data generator' },
+      { name: 'Playwright', author: 'Microsoft', license: 'Apache-2.0', url: 'https://playwright.dev/', use: '真实浏览器流程冒烟测试', useEn: 'Browser workflow smoke tests' },
+      { name: '@resvg/resvg-js', author: 'yisibl & contributors', license: 'MPL-2.0', url: 'https://github.com/yisibl/resvg-js', use: '将 SVG 图标源文件渲染为 PNG 图标', useEn: 'Renders SVG icon sources to PNG' },
+      { name: 'jsdom', author: 'jsdom contributors', license: 'MIT', url: 'https://github.com/jsdom/jsdom', use: '部分单元测试的 DOM 环境', useEn: 'DOM environment for selected unit tests' },
+      { name: '@vitest/coverage-v8', author: 'Vitest contributors', license: 'MIT', url: 'https://github.com/vitest-dev/vitest', use: 'V8 覆盖率报告（可选命令）', useEn: 'Optional V8 coverage reports' },
+    ],
+  },
+  {
+    id: 'design',
+    items: [
+      { name: 'midee', author: 'Aayush Dutt', license: '设计参考；未引入其代码', url: 'https://github.com/aayushdutt/midee', use: '早期界面与艺术风格参考', useEn: 'Early UI and art-direction reference' },
     ],
   },
   {
     id: 'internal',
     items: [
-      { name: '五步流程外壳（hash 路由 + 页面编排）', author: 'LumiScore 自研', license: '', url: '', use: '导入 → 2D 修正 → 连线 → 样式 → 3D 空间的流程骨架', useEn: 'Five-step flow shell (hash router + iframes)' },
-      { name: '导入管线（嗅探 / 转换 / 反复展开）', author: 'LumiScore 自研', license: '', url: '', use: '格式识别、校验、MusicXML ↔ MIDI 双向转换与反复记号展开', useEn: 'Import pipeline (sniff / convert / repeat expand)' },
-      { name: '2D 谱面检查与微调', author: 'LumiScore 自研', license: '', url: '', use: '符号选择 / 拖动 / 文字编辑（仅视觉层）', useEn: '2D score check & tweak (visual only)' },
-      { name: '第三页自动连线算法', author: 'LumiScore 自研', license: '', url: '', use: '按声部自动生成音符连线（绿=确定 / 橙=兜底 / 红=断链）', useEn: 'Auto note-linking (green/orange/red confidence)' },
-      { name: '3D 沉浸式乐谱渲染', author: 'LumiScore 自研', license: '', url: '', use: '轨道相机 / 水面 / 辉光 / 符头点亮 / 粒子', useEn: 'Immersive 3D score rendering' },
-      { name: '单时钟播放引擎与音色三级兜底', author: 'LumiScore 自研', license: '', url: '', use: '唯一播放头 + 在线竞速 → 本地钢琴采样 → 合成器兜底链', useEn: 'Single-clock playback + 3-tier sound fallback' },
+      { name: 'MusicXML 结构 / 小节时值校验内核与修复闸门', author: 'LumiScore 自研', license: '', url: '', status: 'soon', use: 'measure-core v2.1 与 score-gate v1.1；当前随项目使用，计划整理后单独开源', useEn: 'measure-core v2.1 and score-gate v1.1; bundled now, planned for a separate open-source release' },
+      { name: '五步流程、外壳与快捷键', author: 'LumiScore 自研', license: '', url: '', status: 'bundled', use: '流程路由、偏好、工程包、帮助、命令面板与播放快捷键', useEn: 'Workflow routing, preferences, project packages, help, command palette and playback shortcuts' },
+      { name: '导入与预处理管线', author: 'LumiScore 自研', license: '', url: '', status: 'bundled', use: '格式识别、自动矫正、反复展开、音符 ID 与导入日志', useEn: 'Format detection, correction, repeat expansion, note IDs and import logs' },
+      { name: '2D 谱面检查与微调', author: 'LumiScore 自研', license: '', url: '', status: 'bundled', use: '符号选择、拖动、文字与排版编辑，以及 SVG 导出', useEn: 'Selection, movement, text and layout edits, plus SVG export' },
+      { name: '第三页连线与 AI 数据交换', author: 'LumiScore 自研', license: '', url: '', status: 'bundled', use: '自动/手动连线、锚点、路径颜色、校验及 Markdown/JSON 数据契约；AI 处理由用户使用外部工具完成', useEn: 'Automatic/manual links, anchors, path colors, validation and Markdown/JSON exchange; AI processing happens in the user’s external tool' },
+      { name: '3D 场景、确定性内核与导出', author: 'LumiScore 自研', license: '', url: '', status: 'bundled', use: '小球与拖尾、材质、相机、点亮、时间轴、视频/模型/SVG 导出', useEn: 'Balls and trails, materials, cameras, lighting, timeline and video/model/SVG export' },
+      { name: 'MIDI 对齐与播放控制', author: 'LumiScore 自研', license: '', url: '', status: 'bundled', use: '符头与 MIDI 事件对齐、统一播放头和音色兜底链', useEn: 'Head-to-MIDI alignment, unified playback clock and sound fallback chain' },
     ],
   },
 ]
@@ -468,10 +553,58 @@ function escapeHtml(s: string): string {
   )
 }
 
+/** 长按 520ms 触发（触屏/鼠标均可）；拖动、移出或提前松手取消。
+ *  触发后吞掉紧随其后的 click，避免打开彩蛋的同时误切主题。
+ *  键盘替代：Alt+Enter。 */
+function bindLongPress(el: HTMLElement, onLong: () => void): void {
+  let timer = 0
+  let fired = false
+  let x = 0
+  let y = 0
+  const clear = (): void => {
+    if (timer) window.clearTimeout(timer)
+    timer = 0
+  }
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    fired = false
+    x = e.clientX
+    y = e.clientY
+    clear()
+    timer = window.setTimeout(() => {
+      timer = 0
+      fired = true
+      onLong()
+    }, 520)
+  })
+  el.addEventListener('pointermove', (e) => {
+    if (timer && Math.hypot(e.clientX - x, e.clientY - y) > 10) clear()
+  })
+  el.addEventListener('pointerup', clear)
+  el.addEventListener('pointercancel', clear)
+  el.addEventListener('pointerleave', clear)
+  el.addEventListener('contextmenu', (e) => e.preventDefault())
+  el.addEventListener(
+    'click',
+    (e) => {
+      if (!fired) return
+      fired = false
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    },
+    true,
+  )
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.altKey) {
+      e.preventDefault()
+      onLong()
+    }
+  })
+}
+
 // ── 弹窗骨架 ─────────────────────────────────────────────────
-function createModal(id: string, titleKey: string): { wrap: HTMLDivElement; fill: (html: string) => void } {
-  const wrap = el('div', 'sh-modal')
-  wrap.id = id
+function createModal(id: string, titleKey: string): { wrap: HTMLElement; fill: (html: string) => void } {
+  const wrap = createUiSurface(id)
   wrap.hidden = true
   wrap.setAttribute('role', 'dialog')
   wrap.setAttribute('aria-modal', 'true')
@@ -479,6 +612,8 @@ function createModal(id: string, titleKey: string): { wrap: HTMLDivElement; fill
   const card = el('div', 'sh-modal__card')
   const head = el('div', 'sh-modal__head')
   const h2 = el('h2')
+  h2.id = `${id}-title`
+  wrap.setAttribute('aria-labelledby', h2.id)
   h2.dataset.i18n = titleKey
   h2.textContent = t(titleKey)
   const close = el('button', 'sh-icon-btn')
@@ -493,10 +628,14 @@ function createModal(id: string, titleKey: string): { wrap: HTMLDivElement; fill
   document.body.append(wrap)
 
   close.addEventListener('click', () => {
-    wrap.hidden = true
+    hideUiSurface(wrap)
   })
   wrap.addEventListener('click', (e) => {
-    if (e.target === wrap) wrap.hidden = true
+    if (e.target === wrap) hideUiSurface(wrap)
+  })
+  wrap.addEventListener('cancel', (e) => {
+    e.preventDefault()
+    hideUiSurface(wrap)
   })
 
   // 焦点：打开时移入、关闭时还给原处。原来弹窗只在屏幕上「出现」，键盘用户按 Tab
@@ -512,11 +651,13 @@ function createModal(id: string, titleKey: string): { wrap: HTMLDivElement; fill
   let prevFocus: HTMLElement | null = null
   new MutationObserver(() => {
     if (wrap.hidden) {
+      hideUiSurface(wrap)
       prevFocus?.focus?.()
       prevFocus = null
       return
     }
     prevFocus = document.activeElement as HTMLElement | null
+    showUiSurface(wrap)
     const f = focusables()
     // 优先落进正文第一个可操作项（[0] 是标题栏的关闭按钮，直接聚焦它不太自然）
     ;(f[1] ?? f[0])?.focus()
@@ -561,19 +702,23 @@ export interface ConfirmOptions {
 }
 
 let activeConfirm: HTMLElement | null = null
+let closeActiveConfirm: (() => void) | null = null
 /** 通用确认弹窗：替代原生 confirm()，样式随外壳令牌，返回 Promise<boolean>。
  *  带焦点移入/陷阱/归还与 Esc/背板关闭；同一时间只保留一个确认弹窗。 */
 export function confirmDialog(opts: ConfirmOptions): Promise<boolean> {
-  if (activeConfirm) activeConfirm.remove()
+  closeActiveConfirm?.()
   return new Promise((resolve) => {
     const prevFocus = document.activeElement as HTMLElement | null
-    const wrap = el('div', 'sh-modal')
+    const wrap = createUiSurface()
     wrap.setAttribute('role', 'dialog')
     wrap.setAttribute('aria-modal', 'true')
     const card = el('div', 'sh-modal__card')
     card.style.width = 'min(400px, 100%)'
     const head = el('div', 'sh-modal__head')
-    head.append(el('h2', undefined, opts.title ?? t('confirm.title')))
+    const title = el('h2', undefined, opts.title ?? t('confirm.title'))
+    title.id = 'confirm-dialog-title'
+    wrap.setAttribute('aria-labelledby', title.id)
+    head.append(title)
     const body = el('div', 'sh-modal__body')
     const p = el('p')
     p.style.margin = '12px 0 0'
@@ -605,12 +750,15 @@ export function confirmDialog(opts: ConfirmOptions): Promise<boolean> {
     document.body.append(wrap)
     activeConfirm = wrap
     bringToFront(wrap)
+    showUiSurface(wrap)
 
     let done = false
     const close = (result: boolean): void => {
       if (done) return
       done = true
       activeConfirm = null
+      closeActiveConfirm = null
+      hideUiSurface(wrap)
       wrap.remove()
       document.removeEventListener('keydown', onKey, true)
       prevFocus?.focus?.()
@@ -636,6 +784,7 @@ export function confirmDialog(opts: ConfirmOptions): Promise<boolean> {
         list[n]?.focus()
       }
     }
+    closeActiveConfirm = () => close(false)
     document.addEventListener('keydown', onKey, true)
     cancel.addEventListener('click', () => close(false))
     ok.addEventListener('click', () => close(true))
@@ -685,9 +834,12 @@ function aboutHtml(): string {
     const items = g.items
       .map((it) => {
         const internal = g.id === 'internal'
-        const lic = internal ? t('about.internal.tag') : it.license
+        const statusKey = it.status === 'soon' ? 'about.internal.soon' : 'about.internal.bundled'
+        const lic = internal ? t(statusKey) : it.license
         const detail = internal
-          ? `<div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.usage')}</span><span>${isEn ? it.useEn : it.use}</span></div>`
+          ? `<div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.author')}</span><span>${it.author}</span></div>
+             <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.status')}</span><span>${t(statusKey)}</span></div>
+             <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.usage')}</span><span>${isEn ? it.useEn : it.use}</span></div>`
           : `
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.author')}</span><span>${it.author}</span></div>
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.license')}</span><span>${it.license}</span></div>
@@ -699,7 +851,7 @@ function aboutHtml(): string {
         </details>`
       })
       .join('')
-    return `<h3>${t(`about.oss.${g.id}`)}${g.id === 'internal' ? `<span class="sh-oss__note">${t('about.internal.tag')}</span>` : ''}</h3><div class="sh-oss">${items}</div>`
+    return `<h3>${t(`about.oss.${g.id}`)}</h3><div class="sh-oss">${items}</div>`
   }).join('')
   return `
     <p style="margin:12px 0 0">${t('about.tagline')}</p>
@@ -716,6 +868,7 @@ function aboutHtml(): string {
     <p>${t('about.privacy')}</p>
     <h3 data-i18n="about.legal"></h3>
     <p>${t('about.legal.note')}</p>
+    <p><a href="https://github.com/MoonTheJar/LumiScore/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener">${t('about.notices.link')}</a></p>
     ${groups}
     <p style="margin-top:12px;font-size:12px">${t('about.copyright')} · ${APP_VERSION}</p>
   `
@@ -745,9 +898,43 @@ function helpHtml(helpExtra?: string): string {
       </div>`,
     )
     .join('')
+  // 快捷键清单分两组：
+  // ① 播放控制（第 2/3/5 页的播放条）固定列出——高频键位不因当前页没有播放器而被藏掉；
+  // ② 全局与本页命令动态取自注册中心：哪一页打开帮助，就列出哪一页当前可用的全部命令。
+  const playRows = (
+    [
+      ['Space / K', 'help.keys.playPause'],
+      ['← / →', 'help.keys.seekArrows'],
+      ['J / L', 'help.keys.seekJL'],
+      ['Ctrl', 'help.keys.nudgeCycle'],
+      ['M', 'help.keys.mute'],
+      ['[ / ]', 'help.keys.speed'],
+    ] as const
+  )
+    .map(
+      ([combo, key]) => `<div class="sh-keys__row">
+        <kbd>${combo}</kbd>
+        <span>${t(key)}</span>
+      </div>`,
+    )
+    .join('')
+  const keyRows = getCommands()
+    .map((c) => {
+      const combo = c.keys ? formatCombo(c.keys) : ''
+      const label = typeof c.title === 'function' ? c.title() : c.title
+      return `<div class="sh-keys__row">
+        <kbd>${combo || '<span class="sh-keys__nokey">' + t('help.keys.nokey') + '</span>'}</kbd>
+        <span>${label}</span>
+      </div>`
+    })
+    .join('')
   return `
     <h3 data-i18n="help.flow"></h3>
     <div class="sh-flow">${flow}</div>
+    <h3 data-i18n="help.keys.playback"></h3>
+    <div class="sh-keys">${playRows}</div>
+    <h3 data-i18n="help.keys.page"></h3>
+    <div class="sh-keys">${keyRows}</div>
     <h3 data-i18n="help.formats"></h3>
     <div class="sh-chips" style="margin-top:6px">${chips}</div>
     <h3 data-i18n="help.faq"></h3>
@@ -871,19 +1058,29 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   toolsDrop.hidden = true
   toolsMenu.append(toolsBtn, toolsDrop)
 
-  // 音轨 ▾（仅 2D / 3D 播放页传入）
+  // 播控 ▾（仅 2D / 连线 / 3D 播放页传入）：播放源、跳转步长 + 音轨分组。
   let tracksMenu: HTMLElement | null = null
   let tracksBtn: HTMLButtonElement | null = null
   let tracksDrop: HTMLElement | null = null
+  let playbackPrefs: HTMLElement | null = null
+  let tracksGroupTitle: HTMLElement | null = null
   if (opts.tracks) {
     tracksMenu = el('div', 'sh-menu')
-    tracksBtn = iconBtn(SVG.tracks, 'topbar.tracks')
+    tracksBtn = iconBtn(SVG.tracks, 'topbar.playback')
     tracksBtn.setAttribute('aria-haspopup', 'true')
     tracksBtn.setAttribute('aria-expanded', 'false')
-    tracksDrop = el('div', 'sh-dropdown')
+    tracksDrop = el('div', 'sh-dropdown sh-dropdown--playback')
     tracksDrop.hidden = true
-    tracksDrop.append(opts.tracks)
+    playbackPrefs = el('div', 'sh-playback-prefs')
+    const tracksGroup = el('section', 'sh-playback-group')
+    tracksGroupTitle = el('div', 'sh-playback-group__title')
+    const tracksBody = el('div', 'sh-playback-group__body')
+    tracksBody.append(opts.tracks)
+    tracksGroup.append(tracksGroupTitle, tracksBody)
+    tracksDrop.append(playbackPrefs, el('div', 'sh-dd-sep'), tracksGroup)
     tracksMenu.append(tracksBtn, tracksDrop)
+    // 首次渲染（包括开机恢复为悬浮/侧栏）前先把静态标题填好。
+    tracksGroupTitle.textContent = tracksGroupLabel()
   }
 
   // 画面比例 ▾（仅 3D 页传入：裁剪辅助虚线 + 置黑）
@@ -992,6 +1189,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   const dropAnchors = new WeakMap<HTMLElement, HTMLElement>()
   const mqPortrait = matchMedia('(max-aspect-ratio: 1/1)')
   const mqUltra = matchMedia('(min-aspect-ratio: 2/1)')
+  const isRailLayout = (): boolean => document.documentElement.dataset.effectiveLayout === 'rail'
   // 普通横屏标记写给 CSS 与 dock 层共用：拖出为悬浮窗、边缘横向改大小、侧编辑区吸附
   // 这些高级交互只在普通横屏开，其余断点一律回退到「能显示能操作」的既有形态。
   const paintRich = (rich: boolean): void => {
@@ -1110,7 +1308,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       },
       onEnd: (w, h) => {
         try {
-          localStorage.setItem(`midee.dropsize.${id}`, JSON.stringify({ w: Math.round(w), h: Math.round(h) }))
+          localStorage.setItem(`lumiscore.dropsize.${id}`, JSON.stringify({ w: Math.round(w), h: Math.round(h) }))
         } catch {
           /* 隐私模式：这次调的尺寸不持久，交互本身不受影响 */
         }
@@ -1128,7 +1326,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     drop.style.maxHeight = ''
     let s: Size | null = null
     try {
-      const raw = localStorage.getItem(`midee.dropsize.${dropIds.get(drop) ?? 'drop'}`)
+      const raw = localStorage.getItem(`lumiscore.dropsize.${dropIds.get(drop) ?? 'drop'}`)
       if (raw) {
         const v = JSON.parse(raw) as Partial<Size>
         if (typeof v.w === 'number' && typeof v.h === 'number') s = { w: v.w, h: v.h }
@@ -1208,7 +1406,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       return e ? e.getBoundingClientRect().bottom : 0
     }
     let topH: number
-    if (mqUltra.matches) {
+    if (isRailLayout()) {
       // 超宽段没有顶栏，但左上角那一行（行首折叠开关 + 无背板的项目名）
       // 也是浮在画面上的，抽屉不能把它盖掉；标题折叠后这里自然归零。
       topH = Math.max(rectOf('.sh-title'), rectOf('collapse-title', true)) + 8
@@ -1223,7 +1421,8 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       ?.getBoundingClientRect()
     let bottomH = 0
     if (barR && barR.height > 0) {
-      // 控件条正常贴底时，量「条顶到视口底」（含条身 + 底部留白），与原算法一致；
+      // 控件条正常贴底时，量「条顶到视口底」（含条身 + 底部安全区/留白）；
+      // 竖屏底栏 bottom:0 且 padding 已含 env(safe-area-inset-bottom)，这里会一并量到。
       // 一旦条被异常推离底部（浏览器控制台开关触发 resize，悬浮窗被夹上去后不回位），
       // 退化为条自身高度兜底——否则 --sh-dock-bottom 会爆炸、画布下边界上移，
       // 导致其它悬浮窗（如场景设置窗）出现下方隐形墙、拖不下去。
@@ -1237,7 +1436,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     // 画布避让「背板且非悬浮」的控件区：顶栏（超宽段无顶栏，归零）+ 右侧栏。
     // 悬浮窗（播放条/设置窗）与无背板控件不避让，画布仍铺到它们下面。
     // 比例辅助线与导出裁剪都按这块内缩可视区算，避免压到背板下造成参考/导出分歧。
-    const canvasTop = mqUltra.matches ? 0 : topH
+    const canvasTop = isRailLayout() ? 0 : topH
     root.style.setProperty('--sh-canvas-top', `${Math.round(Math.max(0, canvasTop))}px`)
     // 开机第一步就是这一句：那时播放条还没量出自己多高，--sh-dock-bottom 是 0，
     // 侧编辑区按「视口底」画就会把下沿压到播放条上（刷新一下才恢复）。
@@ -1247,6 +1446,14 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   window.addEventListener('resize', repositionDrops)
   mqPortrait.addEventListener('change', repositionDrops)
   mqUltra.addEventListener('change', repositionDrops)
+  window.addEventListener('lumi:layout-mode', () => {
+    paintRich(isRichLayout())
+    refreshDropFloatEntries()
+    repositionDrops()
+    paintCollapse()
+    docks.refresh()
+    requestAnimationFrame(titleZone)
+  })
 
   // ── 项目名限制区：绝不画在控件上 ────────────────────────────
   // 顶栏带内（1:1 ~ 2:1）标题是绝对定位居中的，长谱名会盖住两端控件。
@@ -1254,22 +1461,35 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   // 限宽并居中，超出就出省略号，两端控件纹丝不动。
   // 竖屏（流内靠右）与超宽屏（挂左上角）由 CSS 各自处理，这里交回控制权。
   function titleZone(): void {
-    if (mqPortrait.matches || mqUltra.matches) {
+    if (mqPortrait.matches || isRailLayout()) {
       title.style.left = ''
       title.style.maxWidth = ''
+      title.style.visibility = ''
       return
     }
     const m = 8
     const cw = document.documentElement.clientWidth
     const leftEdge = stepsWrap.getBoundingClientRect().right + m
     let rightEdge = cw - m
-    for (const c of [tracksMenu, aspectMenu, toolsMenu, setMenu, nextWrap]) {
-      if (!c || c.style.display === 'none' || c.offsetParent === null) continue
-      rightEdge = Math.min(rightEdge, c.getBoundingClientRect().left - m)
+    // 动态 dockFloat（迷你播放条）也在 group 里；只数固定几个菜单会让标题压到它。
+    for (const c of Array.from(group.children)) {
+      if (c === stepsWrap || c === pageCount) continue
+      const elc = c as HTMLElement
+      if (elc.style.display === 'none' || elc.offsetParent === null) continue
+      rightEdge = Math.min(rightEdge, elc.getBoundingClientRect().left - m)
     }
-    title.style.maxWidth = `${Math.max(60, rightEdge - leftEdge)}px`
+    if (nextWrap && nextWrap.style.display !== 'none' && nextWrap.offsetParent !== null) {
+      rightEdge = Math.min(rightEdge, nextWrap.getBoundingClientRect().left - m)
+    }
+    const gap = rightEdge - leftEdge
+    // 宽度真的不够时让标题让位；保留 60px 最小宽反而会侵入两侧按钮。
+    title.style.visibility = gap < 140 ? 'hidden' : ''
+    title.style.maxWidth = `${Math.max(0, gap)}px`
     title.style.left = `${(leftEdge + rightEdge) / 2}px`
   }
+  // dockFloat 与 playerbar 的页面动作按钮是在 mountShell 之后才插入 group 的；
+  // dock.add 本身不发 onChange，所以这里直接盯子节点增删，下一帧按最终布局重算。
+  new MutationObserver(() => requestAnimationFrame(titleZone)).observe(group, { childList: true })
 
   // ── 超宽屏行首折叠开关：标题行 / 播放控件行各一个 ────────────
   // 主项目「顶栏固定不可折叠」是为了不干扰第五页的比例裁剪；
@@ -1289,7 +1509,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   bindTip(collapsePlayer, () => t(collapsePlayer.dataset.i18nAria ?? 'topbar.collapsePlayer'))
 
   function paintCollapse(): void {
-    const on = mqUltra.matches
+    const on = isRailLayout()
     const root = document.documentElement
     if (!on) {
       root.dataset.ultraTitle = ''
@@ -1396,6 +1616,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       return
     }
     toolsMenu.style.display = ''
+    addDropFloatEntry('tools', toolsDrop, toolsBtn)
     for (const item of tools) {
       if (item.node) {
         // 不写标题行：面板自带页签（第五页的「相机 / 时间 / 修复」）或自带标题，
@@ -1460,14 +1681,14 @@ export function mountShell(opts: ShellOptions): ShellHandle {
 
     // 2D 黑底白谱（仅深色模式下出现；两 2D 页共享 sessionStorage，纯显示反色不改 SVG）
     if (isDarkTheme()) {
-      const dark2dOn = sessionStorage.getItem('midee.dark2d') === '1'
+      const dark2dOn = sessionStorage.getItem('lumiscore.dark2d') === '1'
       const dark2dItem = el('button', 'sh-dd-item')
       dark2dItem.type = 'button'
       dark2dItem.setAttribute('role', 'switch')
       dark2dItem.setAttribute('aria-checked', String(dark2dOn))
       dark2dItem.textContent = t(dark2dOn ? 'settings.dark2d.on' : 'settings.dark2d.off')
       dark2dItem.addEventListener('click', () => {
-        sessionStorage.setItem('midee.dark2d', dark2dOn ? '0' : '1')
+        sessionStorage.setItem('lumiscore.dark2d', dark2dOn ? '0' : '1')
         paintDark2d()
         renderSettings()
       })
@@ -1475,24 +1696,28 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       setDrop.append(dark2dItem)
     }
 
-    // 颜色主题（强调色色板）
+    // 颜色主题（九色色板）：悬停/键盘聚焦显示主题名；长按任一色块打开色板图鉴彩蛋。
     const accentRow = el('div', 'sh-accents')
+    accentRow.setAttribute('role', 'group')
+    accentRow.setAttribute('aria-label', t('settings.accent'))
     const curAccent = getAccent()
-    for (const [id, triple] of Object.entries(ACCENTS)) {
+    for (const theme of THEME_ATLAS) {
       const sw = el('button', 'sh-accent')
       sw.type = 'button'
-      sw.dataset.id = id
+      sw.dataset.id = theme.id
       const dark = isDarkTheme()
-      sw.style.background = (dark ? triple.dark[0] : triple.light[0]) ?? ''
-      sw.setAttribute('aria-pressed', String(id === curAccent))
-      sw.setAttribute('aria-label', t(`settings.accent.${id}`))
+      sw.style.background = (dark ? theme.dark.primary : theme.light.primary)
+      sw.setAttribute('aria-pressed', String(theme.id === curAccent))
+      sw.setAttribute('aria-label', t(`settings.accent.${theme.id}`))
+      sw.dataset.tipWrap = '1'
+      bindTip(sw, () => `${t(`settings.accent.${theme.id}`)} · ${theme.en}`)
       sw.addEventListener('click', () => {
-        setAccent(id)
+        setAccent(theme.id)
         renderSettings()
       })
+      bindLongPress(sw, openAtlas)
       accentRow.append(sw)
     }
-    bindTip(accentRow, () => t('settings.accent'))
     setDrop.append(accentRow)
 
     const motion = el('button', 'sh-dd-item')
@@ -1509,53 +1734,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     bindTip(motion, () => t('settings.motion.hint'))
     setDrop.append(motion)
 
-    // 音源：只保留播放源选择（MIDI 源）；音色引擎选择在顶栏「音轨」面板里
-    // 按轨设置，这里不再重复。
-    setDrop.append(el('div', 'sh-dd-sep'))
-    const useOrig = readPref('midee.playOriginal') === '1'
-    const row1 = el('div', 'sh-dd-audio')
-    const r1Label = el('span', 'sh-dd-audio__label', t('settings.midiSource'))
-    const r1Kind = el('button', 'sh-dd-audio__kind')
-    r1Kind.type = 'button'
-    r1Kind.textContent = t(useOrig ? 'settings.midiOrig' : 'settings.midiStd')
-    r1Kind.addEventListener('click', () => {
-      writePref('midee.playOriginal', useOrig ? '0' : '1')
-      renderSettings()
-    })
-    const r1State = el('span', 'sh-dd-audio__state', t(useOrig ? 'settings.midiOrig.state' : 'settings.midiStd.state'))
-    row1.append(r1Label, r1Kind, r1State)
-    const audioBox = el('div', 'sh-dd-audiobox')
-    audioBox.append(row1)
-    bindTip(audioBox, () => `${t('settings.audio')} · ${t('settings.audioNote')}`)
-    setDrop.append(audioBox)
-
-    // 播放跳转步长：0～12 秒。播放条的前进/后退按钮每次读这个值（见 playerbar.ts），
-    // 不在这里复制一份状态。
-    setDrop.append(el('div', 'sh-dd-sep'))
-    const nudgeRow = el('div', 'sh-dd-audio')
-    nudgeRow.append(el('span', 'sh-dd-audio__label', t('settings.nudge')))
-    const nudgeRange = document.createElement('input')
-    nudgeRange.type = 'range'
-    nudgeRange.min = String(NUDGE_MIN)
-    nudgeRange.max = String(NUDGE_MAX)
-    nudgeRange.step = '1'
-    nudgeRange.value = String(getNudgeSec())
-    nudgeRange.setAttribute('aria-label', t('settings.nudge'))
-    const nudgeState = el('span', 'sh-dd-audio__state')
-    const paintNudge = (): void => {
-      const n = getNudgeSec()
-      nudgeRange.value = String(n)
-      nudgeState.textContent = n === 0 ? t('settings.nudge.off') : t('settings.nudge.sec', { n })
-    }
-    nudgeRange.addEventListener('input', () => {
-      setNudgeSec(Number(nudgeRange.value))
-      paintNudge()
-    })
-    paintNudge()
-    nudgeRow.append(nudgeRange, nudgeState)
-    bindTip(nudgeRow, () => t('settings.nudge.hint'))
-    setDrop.append(nudgeRow)
-
+    // MIDI 播放源与跳转步长已迁入「播控」面板；设置只保留全局外观、资源与帮助。
     // 帮助 / 关于 收进设置
     setDrop.append(el('div', 'sh-dd-sep'))
     const cacheItem = el('button', 'sh-dd-item')
@@ -1566,6 +1745,14 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       openCache()
     })
     setDrop.append(cacheItem)
+    const deviceItem = el('button', 'sh-dd-item')
+    deviceItem.type = 'button'
+    deviceItem.textContent = t('settings.device')
+    deviceItem.addEventListener('click', () => {
+      closeDropdowns()
+      openDeviceCenter()
+    })
+    setDrop.append(deviceItem)
     const helpItem = el('button', 'sh-dd-item')
     helpItem.type = 'button'
     helpItem.textContent = t('settings.help')
@@ -1609,39 +1796,171 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     verNote.style.opacity = '0.7'
     verNote.textContent = `${t('brand.name')} ${APP_VERSION}`
     setDrop.append(verNote)
-
-    setDrop.append(el('div', 'sh-dd-sep'))
-    const clear = el('button', 'sh-dd-item')
-    clear.type = 'button'
-    clear.textContent = t('settings.clear')
-    clear.addEventListener('click', () => {
-      void confirmDialog({
-        title: t('confirm.clear.title'),
-        message: t('confirm.clear.msg'),
-        confirmText: t('settings.clear'),
-        danger: true,
-      }).then((ok) => {
-        if (!ok) return
-        for (const k of ['midee.midi', 'midee.midiOrig', 'midee.xml', 'midee.name', 'midee.ballStyle', 'midee.trailStyle', 'midee.links', 'midee.trajShape', 'midee.layout']) {
-          sessionStorage.removeItem(k)
-        }
-        try {
-          localStorage.removeItem('midee.playOriginal')
-          localStorage.removeItem('midee.trailPct') // 3D 拖尾长度偏好，清数据时一并复位
-          localStorage.removeItem('midee.nudgeSec') // 跳转步长（0～12 秒）同理回到默认 10
-        } catch {
-          /* noop */
-        }
-        goStepNow(1)
-      })
-    })
-    bindTip(clear, () => t('settings.clear.hint'))
-    setDrop.append(clear)
   }
+
+  /** 播控里的两项直接读写现有偏好；每次打开都重建，保证与外部修改同步。 */
+  function renderPlaybackPrefs(): void {
+    if (!playbackPrefs) return
+    playbackPrefs.textContent = ''
+    playbackPrefs.append(el('div', 'sh-playback-group__title', playbackSectionLabel()))
+
+    const useOrig = readPref('lumiscore.playOriginal') === '1'
+    const sourceRow = el('div', 'sh-dd-audio sh-playback-audio')
+    const sourceLabel = el('span', 'sh-dd-audio__label', t('settings.midiSource'))
+    const sourceKind = el('button', 'sh-dd-audio__kind')
+    sourceKind.type = 'button'
+    sourceKind.textContent = t(useOrig ? 'settings.midiOrig' : 'settings.midiStd')
+    sourceKind.addEventListener('click', () => {
+      writePref('lumiscore.playOriginal', useOrig ? '0' : '1')
+      // 不重建整个音轨面板：仅重建偏好区，避免打断 tracks 的展开/音色弹层。
+      renderPlaybackPrefs()
+    })
+    const sourceState = el('span', 'sh-dd-audio__state', t(useOrig ? 'settings.midiOrig.state' : 'settings.midiStd.state'))
+    sourceRow.append(sourceLabel, sourceKind, sourceState)
+    const sourceBox = el('div', 'sh-dd-audiobox')
+    sourceBox.append(sourceRow)
+    bindTip(sourceBox, () => `${t('settings.audio')} · ${t('settings.audioNote')}`)
+    playbackPrefs.append(sourceBox)
+
+    const nudgeRow = el('div', 'sh-dd-audio sh-playback-audio')
+    nudgeRow.append(el('span', 'sh-dd-audio__label', t('settings.nudge')))
+    const nudgeRange = document.createElement('input')
+    nudgeRange.type = 'range'
+    nudgeRange.min = String(NUDGE_MIN)
+    nudgeRange.max = String(NUDGE_MAX)
+    nudgeRange.step = '1'
+    nudgeRange.value = String(getNudgeSec())
+    nudgeRange.setAttribute('aria-label', t('settings.nudge'))
+    const nudgeState = el('span', 'sh-dd-audio__state')
+    const paintNudge = (): void => {
+      const n = getNudgeSec()
+      nudgeRange.value = String(n)
+      nudgeState.textContent = n === 0 ? t('settings.nudge.off') : t('settings.nudge.sec', { n })
+    }
+    nudgeRange.addEventListener('input', () => {
+      setNudgeSec(Number(nudgeRange.value))
+      paintNudge()
+    })
+    paintNudge()
+    nudgeRow.append(nudgeRange, nudgeState)
+    bindTip(nudgeRow, () => t('settings.nudge.hint'))
+    playbackPrefs.append(nudgeRow)
+  }
+  // 开机可能直接恢复为悬浮/侧栏，不能等用户第一次点开按钮才填偏好区。
+  renderPlaybackPrefs()
 
   // ── 弹窗 ──
   const about = createModal('shell-about', 'about.title')
   const help = createModal('shell-help', 'help.title')
+  const atlasModal = createModal('shell-atlas', 'atlas.title')
+  let atlasId = getAccent()
+  let atlasMode: 'light' | 'dark' = isDarkTheme() ? 'dark' : 'light'
+
+  const copyText = async (text: string): Promise<boolean> => {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // 非安全上下文 / 剪贴板权限被拒：用临时 textarea 兜底
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.append(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        ta.remove()
+        return ok
+      } catch {
+        return false
+      }
+    }
+  }
+
+  const renderAtlas = (): void => {
+    const theme = ATLAS_BY_ID[atlasId] ?? THEME_ATLAS[0]!
+    const roles = theme[atlasMode]
+    const roleGroups: Array<{ label: string; keys: Array<keyof typeof roles> }> = [
+      { label: t('atlas.roles'), keys: ['primary', 'hover', 'pressed', 'soft', 'onPrimary', 'onSoft', 'topbar', 'bottombar', 'card', 'rail', 'page', 'sunken', 'text', 'text2', 'text3', 'border', 'divider'] },
+    ]
+    const ramp = themeRamp(theme.id, atlasMode, 6).map((n) => `#${n.toString(16).padStart(6, '0')}`)
+    atlasModal.fill(`
+      <div class="sh-atlas">
+        <div class="sh-atlas__hero">
+          <div>
+            <div class="sh-atlas__eyebrow">${t('atlas.eyebrow')}</div>
+            <div class="sh-atlas__name">${t(`settings.accent.${theme.id}`)}<span>${theme.en}</span></div>
+            <p>${t(`atlas.intro.${theme.id}`)}</p>
+          </div>
+          <div class="sh-seg sh-atlas__mode">
+            <button type="button" data-atlas-mode="light" aria-pressed="${atlasMode === 'light'}">${t('atlas.light')}</button>
+            <button type="button" data-atlas-mode="dark" aria-pressed="${atlasMode === 'dark'}">${t('atlas.dark')}</button>
+          </div>
+        </div>
+        <div class="sh-atlas__meta">
+          <span>${t('atlas.hue')} ${theme.hue}°</span>
+          <span>${t('atlas.primaryOklch')} ${theme.primaryOklch.join(' / ')}</span>
+          <button type="button" class="sh-atlas__use" data-atlas-use>${theme.id === getAccent() ? t('atlas.used') : t('atlas.use')}</button>
+        </div>
+        <p class="sh-atlas__intro">${t('atlas.intro')}</p>
+        <h3>${roleGroups[0]!.label}</h3>
+        <div class="sh-atlas__roles">
+          ${roleGroups[0]!.keys.map((key) => `
+            <button type="button" class="sh-atlas__chip" data-copy="${roles[key]}" title="${t('atlas.copy')}">
+              <i style="background:${roles[key]}"></i>
+              <span>${t(`atlas.role.${key}`)}</span><code>${roles[key]}</code>
+            </button>`).join('')}
+        </div>
+        <h3>${t('atlas.ramp')}</h3>
+        <div class="sh-atlas__ramp">
+          ${ramp.map((hex) => `
+            <button type="button" data-copy="${hex}" title="${t('atlas.copy')}">
+              <i style="background:${hex}"></i><code>${hex}</code>
+            </button>`).join('')}
+        </div>
+        <p class="sh-atlas__note">${t('atlas.rampNote')}</p>
+        <div class="sh-atlas__themes">
+          ${THEME_ATLAS.map((x) => `
+            <button type="button" class="sh-atlas__theme${x.id === theme.id ? ' is-on' : ''}" data-atlas-id="${x.id}">
+              <i style="background:${x[atlasMode].primary}"></i>${t(`settings.accent.${x.id}`)}
+            </button>`).join('')}
+        </div>
+        <p class="sh-atlas__note">${t('atlas.longPress')}</p>
+      </div>`)
+
+    atlasModal.wrap.querySelectorAll<HTMLButtonElement>('[data-atlas-mode]').forEach((b) => {
+      b.addEventListener('click', () => {
+        atlasMode = b.dataset.atlasMode === 'dark' ? 'dark' : 'light'
+        renderAtlas()
+      })
+    })
+    atlasModal.wrap.querySelectorAll<HTMLButtonElement>('[data-atlas-id]').forEach((b) => {
+      b.addEventListener('click', () => {
+        atlasId = b.dataset.atlasId!
+        renderAtlas()
+      })
+    })
+    atlasModal.wrap.querySelector<HTMLButtonElement>('[data-atlas-use]')?.addEventListener('click', () => {
+      setAccent(theme.id)
+      renderSettings()
+      renderAtlas()
+    })
+    atlasModal.wrap.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const hex = b.dataset.copy!
+        showToast((await copyText(hex)) ? t('atlas.copied', { hex }) : t('atlas.copyFail', { hex }))
+      })
+    })
+  }
+  const openAtlas = (): void => {
+    atlasId = getAccent()
+    atlasMode = isDarkTheme() ? 'dark' : 'light'
+    renderAtlas()
+    atlasModal.wrap.hidden = false
+    bringToFront(atlasModal.wrap)
+  }
+
   const renderModals = (): void => {
     about.fill(aboutHtml())
     help.fill(helpHtml(opts.helpExtra))
@@ -1653,6 +1972,8 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     bringToFront(about.wrap)
   }
   const openHelp = (): void => {
+    // 每次打开都重填：快捷键清单随页面/注册状态变化，挂载时那份可能已过期
+    help.fill(helpHtml(opts.helpExtra))
     help.wrap.hidden = false
     bringToFront(help.wrap)
   }
@@ -1664,12 +1985,21 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   const scoreFileInput = el('input')
   scoreFileInput.type = 'file'
   scoreFileInput.accept = '.mxl,.xml,.musicxml,.mid,.midi,.kar,.mscz,.mscx,.gp,.gp5,.gp4,.gpx'
+  scoreFileInput.multiple = true
   scoreFileInput.style.display = 'none'
   document.body.append(scoreFileInput)
   scoreFileInput.addEventListener('change', () => {
-    const f = scoreFileInput.files?.[0]
-    if (f) void importCustomScore(f)
+    const files = Array.from(scoreFileInput.files ?? [])
     scoreFileInput.value = ''
+    for (const file of files) {
+      void importCustomScore(file).catch((err) => {
+        showToast(t('cache.toast.importFailed', { err: String(err) }), 'err')
+      })
+    }
+  })
+
+  subscribePreferenceProfiles(() => {
+    if (curCat === 'preferences' && !cache.wrap.hidden) void refreshPreferenceProfiles()
   })
 
   // ── 下载完成/失败全局浮层提示（用户不在下载资源窗口时也能知道结果） ──
@@ -1690,19 +2020,19 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     }
   })
 
-  type CatKey = ResCategory | 'font' | 'piano'
+  type CatKey = ResCategory | 'preferences'
   const CAT_KEYS: Record<CatKey, string> = {
     soundfont: 'cache.cat.soundfont',
     texture: 'cache.cat.texture',
-    font: 'cache.cat.font',
-    piano: 'cache.cat.piano',
     score: 'cache.cat.score',
+    preferences: 'cache.cat.preferences',
   }
   const resourceLabel = (s: ResState): string => {
     if (getLocale() === 'zh-CN') return s.label ?? s.name
     return s.name.replace(/[_-]+/g, ' ').trim()
   }
   const resourceGroup = (s: ResState): string => {
+    if (s.id.startsWith('custom-')) return t('cache.score.mine')
     const fallback = t(CAT_KEYS[s.category] ?? 'cache.cat.other')
     if (getLocale() === 'en') return s.groupEn ?? s.group ?? fallback
     return s.group ?? fallback
@@ -1746,15 +2076,17 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   // 下载进度每秒会 emit 多次，若每次都 innerHTML 重建会明显卡顿——
   // 进度变化只就地改状态标签与体积文本。
   let cacheStructSig = ''
+  let prefsStructSig = ''
   function cacheSignature(): string {
-    if (curCat === 'font' || curCat === 'piano') return `legacy:${curCat}`
+    if (curCat === 'preferences')
+      return `preferences:${prefsStructSig}:${getActiveProfileId()}:${isAutosave() ? 1 : 0}:${shouldAutoClearImported() ? 1 : 0}`
     const cat = curCat as ResCategory
     const dl = listDownloaded(cat).map((s) => s.id)
     const idle = listResources(cat).filter((r) => r.status === 'idle').map((r) => r.id)
     return `${cat}|${dl.join(',')}|${idle.join(',')}`
   }
   function patchCacheStatus(): void {
-    if (curCat === 'font' || curCat === 'piano') return
+    if (curCat === 'preferences') return
     for (const s of listDownloaded(curCat as ResCategory)) {
       const row = cache.wrap.querySelector<HTMLElement>(`.sh-cache__row[data-res="${CSS.escape(s.id)}"]`)
       if (!row) continue
@@ -1777,7 +2109,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   // 进度文案只精确到整数百分比，天然把每 chunk 一次的 emit 收敛到 ~100 次。
   let cacheStatusSig = ''
   function cacheStatusSignature(): string {
-    if (curCat === 'font' || curCat === 'piano') return `legacy:${curCat}`
+    if (curCat === 'preferences') return cacheSignature()
     return listDownloaded(curCat as ResCategory)
       .map((s) => `${s.id}:${s.status}:${s.progress}:${s.inUse ? 1 : 0}:${s.bytes}`)
       .join('|')
@@ -1812,14 +2144,14 @@ export function mountShell(opts: ShellOptions): ShellHandle {
 
     // 下载资源窗口只展示外链拉取的分类（音色 / 贴图）；
     // 字体分片、钢琴采样是本项目自带的本地资源，不在此窗口出现。
-    const cats: CatKey[] = [...listCategories()] as CatKey[]
+    const cats: CatKey[] = [...listCategories(), 'preferences'] as CatKey[]
     const nav = cats.map((c) =>
       `<button class="sh-cache__nav${c === curCat ? ' is-active' : ''}" type="button" data-cat="${c}">${t(CAT_KEYS[c])}</button>`,
     ).join('')
 
     let right = ''
-    if (curCat === 'font' || curCat === 'piano') {
-      right = renderLegacyCat(curCat)
+    if (curCat === 'preferences') {
+      right = renderPreferencesCat()
     } else {
       right = renderResCat(curCat as ResCategory)
     }
@@ -1855,6 +2187,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     }
 
     bindCacheEvents()
+    if (curCat === 'preferences') void refreshPreferenceProfiles()
   }
 
   function renderResCat(cat: ResCategory): string {
@@ -1937,7 +2270,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
             <span class="sh-cache__tag ${statusClass(s)}">${statusLabel(s)}</span>
             <span class="sh-cache__meta">${s.bytes ? formatBytes(s.bytes) : ''}</span>
             ${cat === 'score' ? `<button class="sh-btn sh-btn--sm" type="button" data-use="${escapeHtml(s.id)}">${t('cache.use')}</button>` : ''}
-            <button class="sh-btn sh-btn--sm" type="button" data-redl="${escapeHtml(s.id)}" title="${t('cache.redl')}">↻</button>
+            ${s.id.startsWith('custom-') ? '' : `<button class="sh-btn sh-btn--sm" type="button" data-redl="${escapeHtml(s.id)}" title="${t('cache.redl')}">↻</button>`}
             <button class="sh-btn sh-btn--sm" type="button" data-del="${escapeHtml(s.id)}" title="${t('cache.del')}">✕</button>
           </div>`).join('')
       : `<p class="sh-cache__none">${t('cache.emptyList')}</p>`
@@ -1945,32 +2278,92 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     return `${dlHtml}<div class="sh-cache__list">${rows}</div><p class="sh-cache__note">${t('cache.note')}</p>`
   }
 
-  function renderLegacyCat(cat: 'font' | 'piano'): string {
-    const entry = listCaches().find((e) => e.id === cat)
-    if (!entry) return `<p class="sh-cache__none">${t('cache.none')}</p>`
-    const s = entry.stats()
-    const empty = s.count === 0
-    const meta = empty ? t('cache.empty') : `${s.count} ${t('cache.unit')} · ${formatBytes(s.bytes)}`
-    let extra = ''
-    if (entry.adjust) {
-      const a = entry.adjust
-      extra = `<div class="sh-cache__tune">
-        <div class="sh-cache__tune-top"><span>${t(a.labelKey)}</span><b>${a.get()}</b></div>
-        <input type="range" min="${a.min}" max="${a.max}" step="${a.step}" value="${a.get()}" aria-label="${t(a.labelKey)}" data-adj>
-        <div class="sh-cache__desc">${t(a.hintKey)}</div>
-      </div>`
-    }
+  function renderPreferencesCat(): string {
     return `
-      <div class="sh-cache__row">
-        <div class="sh-cache__info">
-          <div class="sh-cache__name">${t(entry.labelKey)}</div>
-          <div class="sh-cache__desc">${t(entry.descKey)}</div>
+      <div class="sh-prefs">
+        <div class="sh-prefs__controls">
+          <label class="sh-apref"><input type="checkbox" data-pref-autosave${isAutosave() ? ' checked' : ''}><span>${t('cache.prefs.autosave')}</span></label>
+          <label class="sh-apref"><input type="checkbox" data-pref-autoclear${shouldAutoClearImported() ? ' checked' : ''}><span>${t('cache.prefs.autoclear')}</span></label>
+          <button class="sh-btn sh-btn--sm" type="button" data-pref-clear>${t('cache.prefs.clear')}</button>
         </div>
-        <span class="sh-cache__meta">${meta}</span>
-        <button class="sh-btn sh-btn--sm" type="button" data-legacy-clear="${cat}"${empty ? ' disabled' : ''}>${t('cache.clear')}</button>
-      </div>
-      ${extra}
-      <p class="sh-cache__note">${t('cache.note')}</p>`
+        <p class="sh-cache__note">${t('cache.prefs.note')}</p>
+        <div class="sh-cache__list" data-pref-list><p class="sh-cache__none">${t('cache.prefs.loading')}</p></div>
+      </div>`
+  }
+
+  async function refreshPreferenceProfiles(): Promise<void> {
+    const list = cache.wrap.querySelector<HTMLElement>('[data-pref-list]')
+    if (!list) return
+    try {
+      const profiles = await getPreferenceProfiles()
+      prefsStructSig = profiles.map((p) => `${p.id}:${p.updatedAt}`).join('|')
+      const active = getActiveProfileId()
+      list.innerHTML = profiles.map((profile) => {
+        const checked = active === profile.id
+        const remove = profile.kind === 'imported'
+          ? `<button class="sh-btn sh-btn--sm" type="button" data-pref-delete="${escapeHtml(profile.id)}" title="${t('cache.del')}">✕</button>`
+          : ''
+        return `<div class="sh-cache__row" data-pref-row="${escapeHtml(profile.id)}">
+          <label class="sh-prefs__name"><input type="checkbox" data-pref-activate="${escapeHtml(profile.id)}"${checked ? ' checked' : ''}><span>${escapeHtml(profile.name)}</span></label>
+          <span class="sh-cache__tag ${checked ? 'is-use' : 'is-ok'}">${checked ? t('cache.prefs.active') : t('cache.prefs.saved')}</span>
+          <span class="sh-cache__meta">${Object.keys(profile.values).length} ${t('cache.unit')}</span>
+          ${remove}
+        </div>`
+      }).join('')
+      const autosave = cache.wrap.querySelector<HTMLInputElement>('[data-pref-autosave]')
+      const autoclear = cache.wrap.querySelector<HTMLInputElement>('[data-pref-autoclear]')
+      if (autosave) autosave.checked = isAutosave()
+      if (autoclear) autoclear.checked = shouldAutoClearImported()
+      cacheStructSig = cacheSignature()
+      cacheStatusSig = cacheStatusSignature()
+      bindPreferenceEvents()
+    } catch (err) {
+      list.innerHTML = `<p class="sh-cache__none">${t('cache.prefs.error', { err: String(err) })}</p>`
+    }
+  }
+
+  function bindPreferenceEvents(): void {
+    const autosave = cache.wrap.querySelector<HTMLInputElement>('[data-pref-autosave]')
+    const autoclear = cache.wrap.querySelector<HTMLInputElement>('[data-pref-autoclear]')
+    autosave?.addEventListener('change', () => setAutosave(autosave.checked))
+    autoclear?.addEventListener('change', () => setAutoClearImported(autoclear.checked))
+    cache.wrap.querySelectorAll<HTMLInputElement>('[data-pref-activate]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const id = input.dataset.prefActivate!
+        void activatePreferenceProfile(input.checked ? id : null)
+          .then(() => location.reload())
+          .catch((err) => showToast(String(err), 'err'))
+      })
+    })
+    cache.wrap.querySelectorAll<HTMLButtonElement>('[data-pref-delete]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const id = button.dataset.prefDelete!
+        void confirmDialog({
+          title: t('cache.prefs.deleteTitle'),
+          message: t('cache.prefs.deleteMsg'),
+          confirmText: t('cache.del'),
+          danger: true,
+        }).then((ok) => {
+          if (!ok) return
+          void deleteImportedProfile(id)
+            .then(() => refreshPreferenceProfiles())
+            .catch((err) => showToast(String(err), 'err'))
+        })
+      })
+    })
+    cache.wrap.querySelector<HTMLButtonElement>('[data-pref-clear]')?.addEventListener('click', () => {
+      void confirmDialog({
+        title: t('cache.prefs.clearTitle'),
+        message: t('cache.prefs.clearMsg'),
+        confirmText: t('cache.prefs.clear'),
+        danger: true,
+      }).then((ok) => {
+        if (!ok) return
+        void clearImportedProfiles()
+          .then(() => refreshPreferenceProfiles())
+          .catch((err) => showToast(String(err), 'err'))
+      })
+    })
   }
 
   function bindCacheEvents(): void {
@@ -2011,26 +2404,6 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     cache.wrap.querySelectorAll<HTMLButtonElement>('[data-score-custom]').forEach((b) => {
       b.addEventListener('click', () => scoreFileInput.click())
     })
-    cache.wrap.querySelectorAll<HTMLButtonElement>('[data-legacy-clear]').forEach((b) => {
-      b.addEventListener('click', () => {
-        listCaches().find((e) => e.id === b.dataset.legacyClear)?.clear()
-        renderCachePanel()
-      })
-    })
-    const adj = cache.wrap.querySelector<HTMLInputElement>('[data-adj]')
-    if (adj) {
-      const entry = listCaches().find((e) => e.id === curCat)
-      if (entry?.adjust) {
-        const a = entry.adjust
-        const out = cache.wrap.querySelector<HTMLElement>('.sh-cache__tune-top b')
-        adj.addEventListener('input', () => {
-          a.set(Number(adj.value))
-          if (out) out.textContent = String(a.get())
-        })
-        adj.addEventListener('change', () => renderCachePanel())
-        bindRangeTip(adj, () => String(a.get()))
-      }
-    }
   }
 
   const openCache = (cat?: string): void => {
@@ -2050,39 +2423,22 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   // ── 低性能设备一次性提示（进入网站只弹一次） ──
   function maybePerfWarn(): void {
     try {
-      if (localStorage.getItem('midee.perfWarnShown') === '1') return
+      if (localStorage.getItem('lumiscore.perfWarnShown') === '1') return
     } catch { /* noop */ }
-    const cores = (navigator as Navigator & { hardwareConcurrency?: number }).hardwareConcurrency ?? 8
-    const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8
-    const isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
-    const weak = cores <= 4 || mem <= 4 || isMobile
+    const weak = getDevicePolicy().tier <= 2
     if (!weak) return
-    const wrap = el('div', 'sh-modal')
-    wrap.id = 'shell-perf'
-    wrap.setAttribute('role', 'dialog')
-    wrap.setAttribute('aria-modal', 'true')
-    const card = el('div', 'sh-modal__card')
-    const head = el('div', 'sh-modal__head')
-    const h2 = el('h2')
-    h2.textContent = t('perf.title')
-    head.append(h2, el('div', 'sh-spacer'))
-    const body = el('div', 'sh-modal__body')
-    body.innerHTML = `<p style="margin:0;line-height:1.8">${t('perf.body')}</p>`
-    const ok = el('button', 'sh-btn sh-btn--primary')
-    ok.type = 'button'
-    ok.textContent = t('perf.ok')
-    body.append(ok)
-    card.append(head, body)
-    wrap.append(card)
-    document.body.append(wrap)
-    const dismiss = (): void => {
-      wrap.hidden = true
-      try { localStorage.setItem('midee.perfWarnShown', '1') } catch { /* noop */ }
+    const notice = (window as unknown as { LumiRuntimeNotice?: { show: (opts: unknown) => HTMLElement; close: (node?: HTMLElement) => void } }).LumiRuntimeNotice
+    if (!notice) return
+    const box = notice.show({
+      title: t('runtime.title'),
+      message: `${t('perf.title')}：${t('perf.body')}`,
+      tone: 'warning',
+      actions: [{ label: t('perf.ok'), primary: true, onClick: dismiss }],
+    })
+    function dismiss(): void {
+      notice?.close(box)
+      try { localStorage.setItem('lumiscore.perfWarnShown', '1') } catch { /* noop */ }
     }
-    ok.addEventListener('click', dismiss)
-    wrap.addEventListener('click', (e) => { if (e.target === wrap) dismiss() })
-    wrap.hidden = false
-    bringToFront(wrap)
   }
   maybePerfWarn()
 
@@ -2115,8 +2471,12 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   function bindMenu(btn: HTMLElement, drop: HTMLElement): void {
     btn.addEventListener('click', (e) => {
       e.stopPropagation()
-      // 设置面板每次打开重建（播放源开关依赖当前 sessionStorage）
+      // 设置/播控每次打开重建对应偏好区，确保外部改动与当前语言已同步。
       if (btn === setBtn) renderSettings()
+      if (btn === tracksBtn) {
+        renderPlaybackPrefs()
+        if (tracksGroupTitle) tracksGroupTitle.textContent = tracksGroupLabel()
+      }
       if (!drop.hidden) {
         shutDrop(drop, btn)
         btn.setAttribute('aria-expanded', 'false')
@@ -2147,7 +2507,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   const dockItems: DockItem[] = [
     { id: 'tools', titleKey: 'topbar.tools', iconHTML: SVG.dots, btn: toolsBtn, drop: toolsDrop, home: toolsMenu },
     ...(tracksBtn && tracksDrop && tracksMenu
-      ? [{ id: 'tracks', titleKey: 'topbar.tracks', iconHTML: SVG.tracks, btn: tracksBtn, drop: tracksDrop, home: tracksMenu }]
+      ? [{ id: 'tracks', titleKey: 'topbar.playback', iconHTML: SVG.tracks, btn: tracksBtn, drop: tracksDrop, home: tracksMenu }]
       : []),
     ...(aspectBtn && aspectDrop && aspectMenu
       ? [{ id: 'aspect', titleKey: 'topbar.aspect', iconHTML: SVG.aspect, btn: aspectBtn, drop: aspectDrop, home: aspectMenu }]
@@ -2161,6 +2521,44 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     if (isRichLayout()) docks.refresh()
   })
   const dock: DockRegistry = createDockRegistry(docks)
+
+  /** 下拉顶部的显式浮窗入口。普通横屏走现有 dock；其他布局没有浮窗形态，
+   *  按钮保持可见但禁用，并通过 title 解释，不偷偷维护第二套窗口。 */
+  function paintDropFloatEntry(b: HTMLButtonElement): void {
+    const label = b.querySelector<HTMLElement>('.sh-dd-float__label')
+    if (label) label.textContent = floatPanelLabel()
+    const rich = isRichLayout()
+    b.disabled = !rich
+    b.title = rich ? floatPanelLabel() : (getLocale() === 'en' ? 'Available in standard landscape view' : '普通横屏可拖出为悬浮窗')
+    b.setAttribute('aria-label', floatPanelLabel())
+  }
+
+  function refreshDropFloatEntries(): void {
+    document.querySelectorAll<HTMLButtonElement>('.sh-dd-float').forEach(paintDropFloatEntry)
+  }
+
+  function addDropFloatEntry(id: string, drop: HTMLElement, anchorBtn: HTMLElement): void {
+    if (drop.querySelector(':scope > .sh-dd-float')) return
+    const b = el('button', 'sh-dd-float')
+    b.type = 'button'
+    b.innerHTML = `${SVG.detach}<span class="sh-dd-float__label"></span>`
+    paintDropFloatEntry(b)
+    b.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (!isRichLayout()) return
+      const a = dropAnchors.get(drop) ?? anchorBtn
+      const ar = a.getBoundingClientRect()
+      const c = canvasRect()
+      const pos = {
+        x: Math.min(Math.max(c.left + 8, ar.left - 24), Math.max(c.left + 8, c.right - 280)),
+        y: Math.min(Math.max(c.top + 8, ar.bottom + 8), Math.max(c.top + 8, c.bottom - 180)),
+      }
+      closeDropdowns(drop)
+      dock.setForm(id, 'float', pos, false)
+    })
+    drop.prepend(b)
+  }
 
   /** id → 那块内容本体，用来事后核对它究竟落在哪一格 */
   const sideContents = new Map<string, HTMLElement>()
@@ -2208,8 +2606,8 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     const box = el('div', 'sh-sidedock__panel')
     const bar = el('div', 'sh-sidedock__bar')
     const name = el('span', 'sh-sidedock__title')
-    name.dataset.i18n = titleKey
-    name.textContent = t(titleKey)
+    if (titleKey !== 'topbar.playback') name.dataset.i18n = titleKey
+    name.textContent = dockTitleLabel(titleKey)
     const btn = el('button', 'sh-btn sh-btn--sm')
     btn.type = 'button'
     btn.dataset.i18n = 'dock.sideRelease'
@@ -2260,6 +2658,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     syncCanvasAfterSide()
   }
   for (const d of dockItems) {
+    addDropFloatEntry(d.id, d.drop, d.btn)
     dock.add({
       id: d.id,
       titleKey: d.titleKey,
@@ -2272,12 +2671,12 @@ export function mountShell(opts: ShellOptions): ShellHandle {
         let win = dockFloats.get(d.id)
         if (!win) {
           win = createFloatingWindow({
-            storageKey: `midee.float.${d.id}`,
+            storageKey: `lumiscore.float.${d.id}`,
             host: d.drop,
-            ariaLabel: t(d.titleKey),
+            ariaLabel: dockTitleLabel(d.titleKey),
             // 缩成悬浮小图标时沿用顶栏那颗图标，两套形态看着是同一个东西
             reopenHTML: d.iconHTML,
-            reopenLabel: () => t(d.titleKey),
+            reopenLabel: () => dockTitleLabel(d.titleKey),
             resizable: { min: { w: 240, h: 140 }, max: { w: 900, h: 720 } },
             autoHide: { isPlaying: isPlayingNow },
             onDragMove: (x, y) => {
@@ -2290,13 +2689,16 @@ export function mountShell(opts: ShellOptions): ShellHandle {
           // 只能拖窗体、既关不掉也钉不住。
           const handle = win
           const bar = el('div', 'sh-float__bar')
+          const icon = el('span', 'sh-float__icon')
+          icon.innerHTML = d.iconHTML
           const name = el('strong', 'sh-float__name')
-          name.textContent = t(d.titleKey)
-          bar.append(handle.grip, name, handle.pinBtn, handle.closeBtn)
+          name.textContent = dockTitleLabel(d.titleKey)
+          bar.append(handle.grip, icon, name, handle.pinBtn, handle.closeBtn)
           handle.root.prepend(bar)
           onLocaleChange(() => {
-            name.textContent = t(d.titleKey)
-            handle.root.setAttribute('aria-label', t(d.titleKey))
+            name.textContent = dockTitleLabel(d.titleKey)
+            handle.root.setAttribute('aria-label', dockTitleLabel(d.titleKey))
+            handle.reopen.setAttribute('aria-label', dockTitleLabel(d.titleKey))
           })
           dockFloats.set(d.id, win)
         }
@@ -2376,7 +2778,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       ? (spec.mini.querySelector<HTMLElement>('[data-dock-caret]') ?? spec.mini)
       : iconBtn(spec.iconHTML, spec.titleKey)
     menu.append(spec.mini ?? caret, drop)
-    // 尺寸按 id 存：不登记就会和内置下拉一起落到 midee.dropsize.drop，互相覆盖拉出来的大小
+    // 尺寸按 id 存：不登记就会和内置下拉一起落到 lumiscore.dropsize.drop，互相覆盖拉出来的大小
     dropIds.set(drop, spec.id)
     group.insertBefore(menu, setMenu)
     bindMenu(caret, drop)
@@ -2420,11 +2822,34 @@ export function mountShell(opts: ShellOptions): ShellHandle {
 
   // 顶栏按钮收掉后，项目名限制区要按剩下的控件重算；
   // 转进/转出普通横屏时按各自存下来的形态重新装配一次。
-  dock.onChange(() => titleZone())
+  dock.onChange(() => {
+    titleZone()
+    requestAnimationFrame(titleZone)
+  })
   onRichChange(() => {
     dock.reapplyAll()
     titleZone()
   })
+
+  // 命令面板（Ctrl/Cmd+K）+ 全局快捷键。步骤切换已有顶栏步骤条 / 页码菜单，
+  // 不再占用 Alt+[ / Alt+] / Alt+1..5 这类没人用的键位；播放等高频键位在
+  // 播放条（playerbar）与各页注册。页面自己的画布 / 列表键（方向键、Delete 等）
+  // 由各页 listener 先处理并 preventDefault；这里只注册不与它们冲突的修饰键组合。
+  const palette = mountCommandPalette()
+  registerCommands('shell', [
+    {
+      id: 'palette.open',
+      title: () => t('cmd.openPalette'),
+      keys: 'mod+k',
+      group: 'global',
+      priority: 100,
+      run: () => palette.toggle(true),
+    },
+    { id: 'app.help', title: () => t('cmd.openHelp'), group: 'global', run: openHelp },
+    { id: 'app.about', title: () => t('cmd.openAbout'), group: 'global', run: openAbout },
+    { id: 'app.resources', title: () => t('cmd.openResources'), group: 'global', run: () => openCache() },
+    { id: 'app.settings', title: () => t('cmd.openSettings'), group: 'global', run: () => setBtn.click() },
+  ])
 
   document.addEventListener('keydown', (e) => {
     const tgt = e.target as HTMLElement | null
@@ -2441,13 +2866,14 @@ export function mountShell(opts: ShellOptions): ShellHandle {
         return
       }
       closeDropdowns()
+      palette.wrap.hidden = true
       about.wrap.hidden = true
       help.wrap.hidden = true
       cache.wrap.hidden = true
       return
     }
     // ? 打开帮助（输入框/可编辑区内不触发）
-    if (e.key === '?' && !typing && about.wrap.hidden && help.wrap.hidden && cache.wrap.hidden) openHelp()
+    if (e.key === '?' && !typing && about.wrap.hidden && help.wrap.hidden && cache.wrap.hidden && palette.wrap.hidden) openHelp()
   })
 
   // 系统主题变化（mode = system 时跟随）
@@ -2496,12 +2922,27 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     renderStepsDrop()
     renderTools()
     renderSettings()
+    renderPlaybackPrefs()
+    if (tracksGroupTitle) tracksGroupTitle.textContent = tracksGroupLabel()
+    refreshDropFloatEntries()
+    for (const d of dockItems) {
+      if (dock.formOf(d.id) === 'side') {
+        const name = d.drop.closest('.sh-sidedock__panel')?.querySelector<HTMLElement>('.sh-sidedock__title')
+        if (name) name.textContent = dockTitleLabel(d.titleKey)
+      }
+    }
     applyI18n(topbar)
     // 挂到 body 上的打开中下拉不在 topbar 子树里，单独补翻
     for (const d of managedDrops) if (!d.hidden) applyI18n(d)
     pageCount.textContent = t('topbar.pagecount', { n: opts.step, total: 5 })
+    if (tracksBtn) {
+      tracksBtn.setAttribute('aria-label', playCtlLabel())
+      const label = tracksBtn.querySelector<HTMLElement>('.sh-menu__label')
+      if (label) label.textContent = playCtlLabel()
+    }
     paintCollapse()
     renderModals()
+    if (!atlasModal.wrap.hidden) renderAtlas()
     if (!cache.wrap.hidden) renderCachePanel()
     const docTitleKey = DOC_TITLE_KEYS[opts.step]
     if (docTitleKey) document.title = t(docTitleKey)

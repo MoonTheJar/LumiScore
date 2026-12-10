@@ -1,4 +1,4 @@
-// midee 3D 乐谱 —— WebGL + 全量立体构建（渲染核心 100% 照搬 3dtest）+ 轨道相机 v7
+// LumiScore 3D 乐谱 —— WebGL + 全量立体构建（全量立体构建渲染核心）+ 轨道相机 v7
 //
 // 坐标系（用户规则）：
 //   x = 时间轴（谱子延伸），y = 音高（谱面上下宽度），z = 高度（谱面 z=0）
@@ -9,11 +9,12 @@
 //   高度 r = 镜头沿光轴到 x 轴距离；θxy（水平角/xy 平面）、θyz（竖直角/yz 平面，±80°）
 //   摄像机 = P + r·(cosθyz·sinθxy, sinθyz, cosθyz·cosθxy)，lookAt P
 //   r 绑定谱面宽：r_max = 8×H、r_min = 0.6×H（H = 谱面世界高度）
-// 渲染（照搬 3dtest，无 LOD、无底纹理、全量构建）：
+// 渲染（无 LOD、无底纹理、全量构建）：
 //   open（谱线/符干/连谱号/小节线/分页符…）→ ribbon 扁管（中心线 ±strokeW/2，端面封口，厚=rise）
 //   fill（谱号/拍号/符头/附点/休止符/力度…）→ 多轮廓 Extrude（fillFlip=-1 翻转对齐）
 //   text（指法/歌词/力度/英文…）→ CanvasTexture 薄片（浏览器字体渲染）
 
+import '../shared/preference-profiles'
 import { Midi } from "@tonejs/midi";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
@@ -31,6 +32,7 @@ import { createContrastProbe } from "../shell/contrast";
 import { createSelect, isSelectUI } from "../shell/select";
 import { bindSliderPair, setupSlider, refreshSliderFill } from "../shell/slider";
 import { createPlayerBar, type PlayerBarHandle } from "../shell/playerbar";
+import { getEffectiveLayout } from "../shell/layout-mode";
 import { goStep, mountShell, confirmDialog, getAccent, isDarkTheme, type ShellTool } from "../shell/shell";
 import { downloadProjectZip } from "../shell/project-export";
 import { createAspectOverlay, visibleViewRect } from "./aspect-overlay";
@@ -40,17 +42,36 @@ import {
 	hideCenterGuide,
 	isCenterGuideShown,
 } from "./center-guide";
-import { aspectById, cropRectFor } from "./aspect-ratio";
+import { cropRectFor, ratioById } from "./aspect-ratio";
 import { injectLitAnimation } from "./gltf-lit-anim";
 import { createTrackPanel, type TrackPanelHandle } from "../shell/tracks";
 import { audioClockNow } from "../shared/audio-clock";
-import { playbackEngine } from "../playback/PlaybackEngine";
-import { registerCache } from "../shared/cache-registry";
+import { playbackEngine } from "../engine/playback/PlaybackEngine";
 import {
 	getStored,
 	refreshInUse,
 } from "../shared/resource-manager";
+import {
+	getDevicePolicy,
+	getRendererMode,
+	initDevicePolicy,
+	subscribeDevicePolicy,
+} from "../shared/device-capabilities";
 import { setTextureHooks, ensureTextureCatalog } from "./texture-resource";
+import { Epoch } from "../engine/frame/epoch";
+import { FrameGraph } from "../engine/frame/frame-graph";
+import { FrameScope } from "../engine/frame/frame-scope";
+import { DeferredDisposer } from "../engine/frame/deferred-disposer";
+import { ResourceTable, type ResourceHandle } from "../engine/frame/resource-table";
+import { PreviewSnapshot } from "../engine/frame/preview-snapshot";
+import { RecordingController } from "../engine/frame/recording-controller";
+import { exportFrameToLogical } from "../engine/kernel/time";
+import { ballPositionAt, DeterministicKernel, invalidateImpactEventCache } from "../engine/kernel/derive";
+import type { DerivedScore, KernelSegment, SceneState } from "../engine/kernel/types";
+import { hash32 } from "../engine/kernel/rng";
+import { TransactionalEditor } from "../engine/frame/transaction";
+import type { ProjectSpec } from "../engine/frame/spec";
+import { compareSceneStates, hashSceneState } from "../engine/diagnostics/frame-hash";
 import { ColorBus } from "../shared/color-bus";
 import {
 	ATLAS_BY_ID,
@@ -63,6 +84,7 @@ import { mergeTieEvents, parseMidiEvents, type PlayEvent } from "../score/midiEv
 import { alignHeadsToEvents } from "../score/midiAlign";
 import { parseXmlHeads } from "../shared/auto-links";
 import { ensureNoteTypes } from "../shared/score-preprocess";
+import { PUB_ROOT } from "../shared/pub-root";
 import {
 	applySymbolEdits,
 	convertSvgTextsToPaths,
@@ -89,7 +111,7 @@ import {
 	stampTexSet,
 	type TexSetRef,
 } from "./materials3d";
-import { MideePlayer, playbackMidiB64 } from "./player";
+import { ScorePlayer, playbackMidiB64 } from "./player";
 import { createRenderProgress } from "../shared/render-progress";
 import { fetchAssetInfo, mapUrl as phMapUrl } from "./polyhaven";
 import {
@@ -103,7 +125,12 @@ import {
 	type SettingsPanelHandle,
 } from "./settings-panel";
 import { WaterSurface } from "./water3d";
-import { VideoExporter } from "../export/VideoExporter";
+import { updateSceneProjection, type CameraProjection } from "./render-camera";
+import { ExportUiFreeze } from "./export-ui-freeze";
+import { buildOutlineSvg } from "./svg-outline-exporter";
+import { ToonOutlineLayer } from "./toon-outline";
+import { ToonMaterialOverride } from "./toon-materials";
+import { VideoExporter } from "./VideoExporter";
 import {
 	openExportModal,
 	type ExportApi,
@@ -115,15 +142,15 @@ import {
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { OBJExporter } from "three/examples/jsm/exporters/OBJExporter.js";
 import { STLExporter } from "three/examples/jsm/exporters/STLExporter.js";
-import { SVGRenderer } from "three/examples/jsm/renderers/SVGRenderer.js";
 import {
 	OfflineContext,
 	getContext,
 	setContext,
 	getDestination,
 	Gain,
+	Limiter,
 } from "tone";
-import { createInstrument } from "./instruments";
+import { createInstrument, type CreateInstrumentOptions } from "./instruments";
 import { midiToNoteName } from "./player";
 
 interface VrvToolkit {
@@ -141,14 +168,30 @@ const PX_PER_UNIT = 170; // SVG px → 世界单位
  *  组外的东西（相机距离、地面组）必须各自乘一次，见下方 SCORE_SCALE 的用法。 */
 const SCORE_SCALE = 50;
 // 凸起高度已迁入「3D 场景设置 → 环境 → 通用」（surf.rise，世界单位；面板显示 ×100）
-const TRACK_STEP = 1.4; // ←/→ 单步（世界单位）
 const FOV = 50;
 const R_FACTOR_MAX = 8; // r_max = 8 × 谱面高
 const R_FACTOR_MIN = 0.6; // r_min = 0.6 × 谱面高
 const ROT_LIMIT = 180; // 三个旋转角范围 ±180°
 
 // 播放器（提前声明：animate 每帧引用 player?.currentTime，音轨面板构造时也会读取）
-let player: MideePlayer | null = null;
+let player: ScorePlayer | null = null;
+let playerEpoch = 0;
+let renderDirty = true;
+let exportHold = false;
+let previewHold = false;
+const exportUiFreeze = new ExportUiFreeze();
+let pendingSize: { w: number; h: number } | null = null;
+let editor: TransactionalEditor | null = null;
+let derivedDirty = true;
+let derivedScore: DerivedScore | null = null;
+let pendingSpecLabel = "";
+let specCommitRaf = 0;
+const pendingSurfPatches: Partial<SurfSettings>[] = [];
+let pendingAvOffset: number | null = null;
+let pendingDevicePolicy: ReturnType<typeof getDevicePolicy> | null = null;
+let lastFrameHash = "";
+let lastSceneState: SceneState | null = null;
+const deterministicKernel = new DeterministicKernel();
 
 // ── 外壳先挂载 ────────────────────────────────────────────────
 // 必须排在渲染器之前：WebGL 创建失败时（显卡被禁用 / 沙箱 / 驱动问题）
@@ -166,7 +209,7 @@ const BENCH = (window as unknown as Record<string, unknown>).__LUMI_BENCH__ === 
 mountCenterGuide();
 const shell = mountShell({
 	step: 5,
-	title: sessionStorage.getItem("midee.name") ?? t("common.untitled"),
+	title: sessionStorage.getItem("lumiscore.name") ?? t("common.untitled"),
 	...(BENCH ? {} : { tracks: tracksSlot }),
 	aspect: createAspectOverlay().menu,
 	...(BENCH
@@ -175,7 +218,7 @@ const shell = mountShell({
 				onTitleRename: (text) => {
 					surfaceDirty = true;
 					try {
-						sessionStorage.setItem("midee.name", text);
+						sessionStorage.setItem("lumiscore.name", text);
 					} catch {
 						/* noop */
 					}
@@ -229,6 +272,8 @@ function showFatal(detail: string): void {
 const container = document.getElementById("canvas-container")!;
 
 
+const initialPolicy = initDevicePolicy();
+
 // 渲染后端：按设备模式（auto 逐级降级 / gpu 强制高性能显卡 / cpu 低功耗软渲染）创建；
 // three.js 的 WebGLRenderer 会自动选择 WebGL2/WebGL1。全部失败才落 showFatal。
 function createRenderer(mode: "auto" | "gpu" | "cpu"): THREE.WebGLRenderer {
@@ -259,7 +304,7 @@ function createRenderer(mode: "auto" | "gpu" | "cpu"): THREE.WebGLRenderer {
 			r.setPixelRatio(
 				mode === "cpu"
 					? 1
-					: Math.min(window.devicePixelRatio, 1.5), // 像素比上限 1.5：性能优化（原 DPR 上限 2）
+					: Math.min(window.devicePixelRatio, initialPolicy.maxDpr),
 			);
 			r.setSize(container.clientWidth, container.clientHeight);
 			return r;
@@ -272,6 +317,36 @@ function createRenderer(mode: "auto" | "gpu" | "cpu"): THREE.WebGLRenderer {
 }
 /** 渲染器上下文相关资源（贴图等）：设备重建后统一 needsUpdate 重传 */
 const managedTextures = new Set<THREE.Texture>();
+const retainedGeometries = new Set<THREE.BufferGeometry>();
+
+function deferGeometry(geo: THREE.BufferGeometry | null | undefined, tag: string): void {
+	if (!geo || retainedGeometries.has(geo)) return;
+	deferredDisposer.defer(tag, () => geo.dispose());
+}
+
+function deferTexture(tex: THREE.Texture, tag: string): void {
+	managedTextures.delete(tex);
+	deferredDisposer.defer(tag, () => tex.dispose());
+}
+
+function deferMaterial(
+	mat: THREE.Material | THREE.Material[] | null | undefined,
+	tag: string,
+	withMap = false,
+): void {
+	if (!mat) return;
+	const list = Array.isArray(mat) ? mat : [mat];
+	for (const item of list) {
+		if (item === inkMat) continue;
+		deferredDisposer.defer(tag, () => {
+			if (withMap) {
+				const map = (item as THREE.MeshBasicMaterial).map;
+				if (map && !managedTextures.has(map)) map.dispose();
+			}
+			item.dispose();
+		});
+	}
+}
 /** 挂接 WebGL 上下文丢失/恢复事件（渲染器重建后重新绑定用） */
 let gpuOverlay: HTMLDivElement | null = null;
 function showGpuOverlay(key: string): void {
@@ -295,6 +370,9 @@ function attachRendererEvents(r: THREE.WebGLRenderer): void {
 	r.domElement.addEventListener("webglcontextlost", (e) => {
 		e.preventDefault();
 		console.error("[渲染] WebGL 上下文丢失（GPU 重置/驱动恢复），等待自动恢复");
+		epoch.bump("context-lost", "world");
+		frameGraph.invalidateWorld();
+		resourceTable.invalidateWorld();
 		showGpuOverlay("p4.gpuLost");
 	});
 	r.domElement.addEventListener("webglcontextrestored", () => {
@@ -312,11 +390,18 @@ function attachRendererEvents(r: THREE.WebGLRenderer): void {
 }
 let renderer: THREE.WebGLRenderer;
 try {
-	renderer = createRenderer("auto");
+	renderer = createRenderer(getRendererMode());
 } catch (err) {
 	showFatal(String(err));
 	throw err;
 }
+const epoch = new Epoch();
+const frameGraph = new FrameGraph(renderer);
+const frameScope = new FrameScope(renderer, frameGraph, () => epoch.value);
+const deferredDisposer = new DeferredDisposer(frameScope, () => epoch.world);
+const resourceTable = new ResourceTable();
+frameScope.onEnd = () => deferredDisposer.drain();
+
 const hasWebGPU =
 	typeof (navigator as Navigator & { gpu?: unknown }).gpu !== "undefined";
 console.info(
@@ -340,7 +425,9 @@ const camera = new THREE.PerspectiveCamera(
 // 全局 bloom 会把白底当光源，加色合成后整幅泛白、符头掉色；这里固定走选择性路径。
 // 两个 EffectComposer 绑定创建时的 renderer：切换渲染设备重建 renderer 后必须一并
 // 重建 bloom（见 rebuildRenderer），否则合成器仍往已 dispose 的旧上下文渲染 → 黑屏。
-let bloom = createSelectiveBloom({
+let bloom: ReturnType<typeof createSelectiveBloom>;
+let bloomHandle: ResourceHandle;
+bloom = createSelectiveBloom({
 	renderer,
 	scene,
 	camera,
@@ -348,6 +435,8 @@ let bloom = createSelectiveBloom({
 	height: container.clientHeight,
 	matsOf: glowMatsOf,
 });
+bloom.registerFrameGraph(frameGraph);
+bloomHandle = resourceTable.register("bloom", bloom, "composer");
 
 /** glowMatsOf 的复用输出：每帧三次调用（ball/lit/ground）都写进同一个缓冲，
  *  消费端（boostBloomColors / peakLuma）每次都即时读完、不会跨次持有引用，
@@ -381,7 +470,11 @@ function glowMatsOf(which: "ball" | "lit" | "ground"): GlowMat[] {
 	// 提前交白卷，省掉每帧两次上千元素的热循环（peakLuma 也在按拍调用）。
 	if (!allElems.length && !ballTracks.length) return out;
 	if (which === "lit") {
-		for (const b of litBloomBatches) if (b.mesh.visible) add(b.mat, b.weight);
+		// 直接使用真实符头网格，不再创建圆形代理贴片；只收集本帧位于发光层的对象。
+		for (const [mesh, targetIdx] of litBloomTargets) {
+			if (!mesh.visible || !(mesh.layers.mask & (1 << BLOOM_LAYER))) continue;
+			add(mesh.material, litGlowFor(targetIdx));
+		}
 		// 撞击圆晕按「点亮」源进发光缓冲（权重 = 该符头所在路径的 glowLit）
 		for (const r of ringPool)
 			if (r.mesh.visible && r.targetIdx >= 0) add(r.mat, litGlowFor(r.targetIdx));
@@ -408,12 +501,10 @@ function glowMatsOf(which: "ball" | "lit" | "ground"): GlowMat[] {
 // world 绕 X 轴 −90°（(x,y,z)→(x,z,−y)）让谱面平浮在世界 XZ 平面、凸起朝世界
 // +Y（真正的“上”）。相机不随 world 旋转，直接在 Y-up 世界用水平轨道球（见
 // applyCam）：俯角控高度、偏航绕竖直轴，永远在水面上方不会钻到谱下。
-const litBloomGroup = new THREE.Group();
 const world = new THREE.Group();
 world.rotation.x = -Math.PI / 2;
-world.scale.setScalar(SCORE_SCALE); // 乐谱+球+拖尾+圆片整体放大，内部坐标一律不变
+world.scale.setScalar(SCORE_SCALE); // 乐谱+球+拖尾+特效整体放大，内部坐标一律不变
 scene.add(world);
-world.add(litBloomGroup);
 
 const stage = new THREE.Group(); // 谱面/立体层
 world.add(stage);
@@ -435,6 +526,7 @@ scene.add(fillLight);
 scene.add(keyLight.target); // 光追模式：target 跟随焦点（阴影投在谱面附近）
 /** 把 surf.lighting 打到场景（studio=环境光+主光；ibl=纯环境贴图无光源） */
 function applyLighting(): void {
+	renderDirty = true;
 	const L = surf.lighting;
 	// 环境反射强度：three ≥ r163 支持 scene.environmentIntensity 全局缩放
 	const sc = scene as THREE.Scene & { environmentIntensity?: number };
@@ -455,7 +547,7 @@ function applyLighting(): void {
 
 /** 光线追踪（实验）：主光实时阴影 PCFSoft（近似光追，非逐像素路径追踪）；开启有性能代价 */
 function applyRT(): void {
-	const on = surf.rt;
+	const on = effectiveSurf().rt;
 	renderer.shadowMap.enabled = on;
 	if (!on) return;
 	renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -481,10 +573,19 @@ function applyRT(): void {
 
 /** 重建选择性 bloom 的两个 composer：弃旧建新，迁移四源光效权重与 bloom 参数。
  *  换渲染器时必走；后期状态自己坏了（残影/黑屏/uniform 不更新）也可以单独走这一档。 */
-function rebuildPost(): void {
+function rebuildPost(worldInvalid = false): void {
 	const prevGlow = { ...bloom.glow };
 	const prevBloomParams = bloom.params();
-	bloom.dispose();
+	if (worldInvalid) {
+		frameGraph.invalidateWorld();
+		resourceTable.invalidateWorld();
+	} else {
+		const old = bloom;
+		const oldHandle = bloomHandle;
+		deferredDisposer.defer("bloom", () => {
+			if (resourceTable.release(oldHandle)) old.dispose();
+		});
+	}
 	bloom = createSelectiveBloom({
 		renderer,
 		scene,
@@ -493,6 +594,8 @@ function rebuildPost(): void {
 		height: container.clientHeight,
 		matsOf: glowMatsOf,
 	});
+	bloom.registerFrameGraph(frameGraph);
+	bloomHandle = resourceTable.register("bloom", bloom, "composer");
 	Object.assign(bloom.glow, prevGlow);
 	bloom.setParams(prevBloomParams);
 }
@@ -500,9 +603,18 @@ function rebuildPost(): void {
 /** 上下文恢复后的自动补画：renderer 还活着，但它名下的 GL 资源已全部作废。
  *  与 rebuildRenderer 的区别是不换 canvas、不重建 renderer 本体。 */
 function recoverGpuResources(): void {
+	renderer.resetState();
+	keyLight.shadow.map = null;
 	for (const t of managedTextures) t.needsUpdate = true;
 	if (groundFadeTex) groundFadeTex.needsUpdate = true;
-	rebuildPost();
+	resetEnvironment(scene, false);
+	rebuildPost(true);
+	if (water) {
+		bgGroup.remove(water.mesh);
+		water = null;
+		waterHandle = null;
+		if (surf.waterOn) ensureWater();
+	}
 	ensureEnvironment(renderer, scene);
 	applyBloomSurf();
 	applyRT();
@@ -512,36 +624,56 @@ function recoverGpuResources(): void {
 		requestAnimationFrame(() => {
 			buildAll();
 			renderProg.done(t("p4.prog.deviceDone"));
+			renderer.resetState();
+			const gl = renderer.getContext();
+			for (let i = 0; i < 8; i++) {
+				const error = gl.getError();
+				if (error === gl.NO_ERROR) break;
+				console.warn("[渲染] 上下文重建后清理过期 GL 错误", error);
+			}
 		});
 	}
 	resize();
+	renderer.resetState();
+	const gl = renderer.getContext();
+	for (let i = 0; i < 8; i++) {
+		const error = gl.getError();
+		if (error === gl.NO_ERROR) break;
+		console.warn("[渲染] 上下文恢复后清理过期 GL 错误", error);
+	}
 }
 
 /** 按 surf.device 重建渲染器（切换 gpu/cpu/auto）；旧上下文资源全部失效，
  *  统一重传贴图 + 重烘环境贴图 + 重建谱面 mesh（共享材质不再安全，保守全量重建）。 */
 function rebuildRenderer(): void {
-	resetEnvironment(scene);
+	epoch.bump("renderer-rebuild", "world");
+	keyLight.shadow.map = null;
+	frameGraph.invalidateWorld();
+	resourceTable.invalidateWorld();
+	resetEnvironment(scene, false);
 	renderer.dispose();
 	renderer.domElement.remove();
 	try {
 		renderer = createRenderer(surf.device);
 	} catch (err) {
 		console.warn("[渲染] 目标设备模式创建失败，回退自动降级链", err);
-		renderer = createRenderer("auto");
+		renderer = createRenderer(getRendererMode());
 	}
 	container.appendChild(renderer.domElement);
 	attachRendererEvents(renderer);
+	frameGraph.replaceRenderer(renderer);
+	frameScope.replaceRenderer(renderer);
 	// bloom 的两个 EffectComposer 绑死旧 renderer：弃旧建新，并迁移四源光效权重与 bloom 参数
-	rebuildPost();
+	rebuildPost(true);
 	// 旧 GL 上下文下上传的贴图作废：needsUpdate 触发重传
 	for (const t of managedTextures) t.needsUpdate = true;
 	if (groundFadeTex) groundFadeTex.needsUpdate = true;
 	ensureEnvironment(renderer, scene);
 	// 水面反射平面内部纹理绑定旧上下文：弃旧建新（水面暂未开放，仅作保险）
 	if (water) {
-		water.dispose();
 		bgGroup.remove(water.mesh);
 		water = null;
+		waterHandle = null;
 		if (surf.waterOn) ensureWater();
 	}
 	if (allElems.length) {
@@ -549,6 +681,13 @@ function rebuildRenderer(): void {
 		requestAnimationFrame(() => {
 			buildAll();
 			renderProg.done(t("p4.prog.deviceDone"));
+			renderer.resetState();
+			const gl = renderer.getContext();
+			for (let i = 0; i < 8; i++) {
+				const error = gl.getError();
+				if (error === gl.NO_ERROR) break;
+				console.warn("[渲染] 上下文重建后清理过期 GL 错误", error);
+			}
 		});
 	}
 	applyRT();
@@ -561,11 +700,16 @@ function rebuildRenderer(): void {
 // 避免双份接口漂移）；材质组配置 ObjMatConfig 见 materials3d。
 // 第四页保存的轨迹形状（默认抛物线）
 const readTrajShape = (): "parabola" | "line" => {
-	const v = sessionStorage.getItem("midee.trajShape");
+	const v = sessionStorage.getItem("lumiscore.trajShape");
 	return v === "line" ? "line" : "parabola";
 };
 let staffCount = 1;
 const surf: SurfSettings = {
+	renderMode: "normal",
+	projection: "perspective",
+	outlineColor: 0x171a1e,
+	outlineWidth: 1.2,
+	toonLevels: 3,
 	viewRadius: 14,
 	// 边缘过渡带宽度（以 viewRadius 为单位）：地面在这段里从全实淡到全透，
 	// 淡到 0 的位置 = 元素硬裁剪的位置，两条线对齐才没有「中间亮、边上突然一道 cutoff」
@@ -591,7 +735,7 @@ const surf: SurfSettings = {
 	groundWidth: 2, // 自动模式 = 谱表数 × 2
 	groundWidthAuto: true,
 	groundFade: 1, // 底面两侧边缘渐变强度 0-1
-	glowGround: 0, // 底面光效（>0 等于把整块地面当光源，白底场景慎用）
+	glowGround: 0.08, // 底面轻微辉光：保留地面层次，避免整块白底过曝
 	brightSky: 0, // 天空/背景亮度（深色默认；浅色为 0.5）
 	glowSky: 0, // 天空光效（深色 0；浅色 0.05）
 	bloomStrength: 1.0, // 发光缓冲的整体放大倍率
@@ -639,9 +783,7 @@ const surf: SurfSettings = {
 	},
 	flightMs: 700, // 下落时间 ms（= 第三页 offStart 0.7s，两页首尾偏移一致）
 	// ── 运动 · 拖尾 ──
-	trailFollowBall: true,
-	trailColor: 0xffffff, // 不跟随小球时的自定义拖尾色
-	trailAlpha: 0.85, // 拖尾透明度 0-1
+	// 仅长度独立；外观与所属小球共用同一材质。
 	// ── 运动 · 点亮 ──
 	litEnabled: true, // 音符点亮总开关
 	litFollowBall: true, // 点亮色默认跟随小球/路径色（开着时面板隐藏下面的颜色项）
@@ -667,6 +809,8 @@ const surf: SurfSettings = {
 	termTailHFollow: true,
 	termLeadH: 4, // ×谱线间距
 	termTailH: 4, // ×谱线间距
+	// 拖尾长度（0–500%）；颜色/亮度/透明度不再单独配置。
+	trailPct: 100,
 	trackLine: {
 		style: "none",
 		opacity: 0.45,
@@ -675,8 +819,6 @@ const surf: SurfSettings = {
 	},
 	startLine: { style: "none", opacity: 0.7, color: 0x9aa7b5 },
 	endLine: { style: "none", opacity: 0.7, color: 0x9aa7b5 },
-	trailPct: 100,
-	trailIntensity: 1,
 	pathNames: [], // 导入曲子后由 main.ts 更新
 	pathColors: [], // 每条路径的自定义色（null = 用该路径默认色）
 	pathDefaultColors: [], // 每条路径的默认色（连线页带过来的颜色）
@@ -694,14 +836,15 @@ const surf: SurfSettings = {
 	},
 };
 
-// 3D 场景设置持久化：整份 surf 存本机（midee.surf3d），刷新/重开不再丢，
+// 3D 场景设置持久化：整份 surf 存本机（lumiscore.surf3d），刷新/重开不再丢，
 // 也供工程 zip 导出/导入携带（见 shell/project-state.ts）。只覆盖已存字段，缺省仍用默认。
-const SURF_KEY = "midee.surf3d";
+const SURF_KEY = "lumiscore.surf3d";
 // 存档可能来自旧版（缺新字段）、被改坏（NaN/字符串/越界）或别的构建，直接吃下去会让
 // 后面每一层计算都带上 NaN。这里先留一份默认值快照，读完再逐项校验。
 const surfDefaults = JSON.parse(JSON.stringify(surf)) as SurfSettings;
-const SCENE_DEFAULTS_KEY = "midee.surf3d.sceneDefaultsV2";
-const BEHAVIOR_DEFAULTS_KEY = "midee.surf3d.behaviorDefaultsV3";
+const SCENE_DEFAULTS_KEY = "lumiscore.surf3d.sceneDefaultsV2";
+const GROUND_GLOW_MIGRATION_KEY = "lumiscore.surf3d.groundGlowNormalizedV1";
+const BEHAVIOR_DEFAULTS_KEY = "lumiscore.surf3d.behaviorDefaultsV3";
 
 function accentHexFor(id: string, dark: boolean): number {
 	const atlas = ATLAS_BY_ID[id] ?? ATLAS_BY_ID[ATLAS_DEFAULT]!;
@@ -725,7 +868,7 @@ function sceneDefaultPatch(): Partial<SurfSettings> {
 			ground: presetDefaultTune("paper"),
 		},
 		brightGround: dark ? 0.2 : 0.7,
-		glowGround: 0,
+		glowGround: 0.08,
 		groundWidth: Math.max(2, staffCount * 2),
 		groundWidthAuto: true,
 		groundFade: 1,
@@ -757,23 +900,40 @@ function normalizeSurf(): void {
 	if (typeof surf.selectiveBloom !== "boolean") surf.selectiveBloom = true;
 	if (typeof surf.showFps !== "boolean") surf.showFps = true;
 	if (typeof surf.sceneTheme !== "string") surf.sceneTheme = "auto";
-	if (![0, 30, 60, 90, 120].includes(surf.fpsLimit)) surf.fpsLimit = 60;
+	if (!Number.isInteger(surf.fpsLimit) || surf.fpsLimit < 0 || surf.fpsLimit > 240) surf.fpsLimit = 60;
 	// 有明确口径的几项：越界不报错但会静默改变画面
 	surf.viewRadius = clamp(surf.viewRadius, 2, 40);
 	surf.viewFeather = clamp(surf.viewFeather, 0, 3);
 	surf.bloomThreshold = clamp(surf.bloomThreshold, 0, 1);
 	surf.bloomRadius = clamp(surf.bloomRadius, 0, 1);
 	surf.groundFade = clamp(surf.groundFade, 0, 1);
+	if (surf.renderMode !== "toon") surf.renderMode = "normal";
+	if (surf.projection !== "orthographic") surf.projection = "perspective";
+	surf.outlineColor = Number.isFinite(surf.outlineColor) ? surf.outlineColor! : 0x171a1e;
+	surf.outlineWidth = clamp(surf.outlineWidth ?? 1.2, 0.2, 8);
+	surf.toonLevels = Math.round(clamp(surf.toonLevels ?? 3, 1, 5));
+	surf.trailPct = clamp(surf.trailPct, 0, 500);
+	// 旧版本的拖尾独立外观已移除：统一由所属小球材质决定。
+	for (const key of ["trailFollowBall", "trailColor", "trailAlpha", "trailIntensity"])
+		delete rec[key];
+	if (!surf.lighting || typeof surf.lighting !== "object") surf.lighting = structuredClone(surfDefaults.lighting);
 	const light = surf.lighting as unknown as Record<string, unknown>;
 	const lightDef = surfDefaults.lighting as unknown as Record<string, unknown>;
 	for (const k of Object.keys(lightDef)) {
 		if (typeof light[k] !== "number" || !Number.isFinite(light[k] as number))
 			light[k] = lightDef[k];
 	}
+	if (!surf.mat || typeof surf.mat !== "object") surf.mat = structuredClone(surfDefaults.mat);
+	if (!surf.matTune || typeof surf.matTune !== "object") surf.matTune = structuredClone(surfDefaults.matTune);
 	for (const o of ["score", "ground", "ball"] as const) {
-		if (!surf.mat?.[o]) surf.mat[o] = structuredClone(surfDefaults.mat[o]);
-		if (!surf.matTune?.[o])
+		if (!surf.mat[o] || typeof surf.mat[o] !== "object") surf.mat[o] = structuredClone(surfDefaults.mat[o]);
+		if (!surf.matTune[o] || typeof surf.matTune[o] !== "object")
 			surf.matTune[o] = structuredClone(surfDefaults.matTune[o]);
+		surf.matTune[o].trans = clamp(
+			Number.isFinite(surf.matTune[o].trans) ? surf.matTune[o].trans : 1,
+			0,
+			1,
+		);
 	}
 	if (!Array.isArray(surf.pathColors)) surf.pathColors = [];
 	if (!Array.isArray(surf.pathDefaultColors)) surf.pathDefaultColors = [];
@@ -834,6 +994,17 @@ if (BENCH) {
 normalizeSurf();
 if (!BENCH) {
 	try {
+		// 仅首次把底面光效 0 迁到 0.08；其他数值不动。旧版未记录用户是否手动选过 0，
+		// 因此无法区分旧默认 0 与主动设为 0；迁移标记写入后，再设 0 不会被覆盖。
+		if (localStorage.getItem(GROUND_GLOW_MIGRATION_KEY) !== "1") {
+			if (surf.glowGround === 0) surf.glowGround = 0.08;
+			localStorage.setItem(GROUND_GLOW_MIGRATION_KEY, "1");
+			localStorage.setItem(SURF_KEY, JSON.stringify(surf));
+		}
+	} catch {
+		if (surf.glowGround === 0) surf.glowGround = 0.08;
+	}
+	try {
 		if (localStorage.getItem(SCENE_DEFAULTS_KEY) !== "1") {
 			Object.assign(surf, sceneDefaultPatch());
 			localStorage.setItem(SURF_KEY, JSON.stringify(surf));
@@ -866,22 +1037,37 @@ if (!BENCH) {
 		surf.endLine.style = "none";
 	}
 }
+const startupPolicy = getDevicePolicy();
+surf.device = startupPolicy.renderer;
+surf.fpsLimit = Math.min(surf.fpsLimit > 0 ? surf.fpsLimit : startupPolicy.maxFps, startupPolicy.maxFps);
+surf.trailPct = Math.min(surf.trailPct, startupPolicy.trailPct);
+if (!startupPolicy.raytrace) surf.rt = false;
+if (!startupPolicy.water) surf.waterOn = false;
+if (!startupPolicy.bloom) surf.selectiveBloom = false;
+if (startupPolicy.particles === 0) {
+	surf.fx.sparkEnabled = false;
+	surf.fx.ringEnabled = false;
+}
 // 主题迁移：旧的 Dark/Midnight/Neon/Sunset/Ocean 或任何不认识的存档值 → auto
 if (surf.theme !== "auto" && !ATLAS_IDS.includes(surf.theme)) surf.theme = "auto";
 if (surf.sceneTheme !== "auto" && !ATLAS_IDS.includes(surf.sceneTheme)) surf.sceneTheme = "auto";
 let surfSaveTimer: number | undefined;
+function writeSurfNow(): void {
+	if (BENCH) return;
+	window.clearTimeout(surfSaveTimer);
+	try {
+		localStorage.setItem(SURF_KEY, JSON.stringify(surf));
+	} catch {
+		/* 隐私模式忽略 */
+	}
+}
 /** 防抖落盘：滑杆高频 input 时不必每次都写 localStorage */
 function saveSurf(): void {
-	if (BENCH) return; // 测试台绝不写用户真实存档
+	if (BENCH) return;
 	window.clearTimeout(surfSaveTimer);
-	surfSaveTimer = window.setTimeout(() => {
-		try {
-			localStorage.setItem(SURF_KEY, JSON.stringify(surf));
-		} catch {
-			/* 隐私模式忽略 */
-		}
-	}, 250);
+	surfSaveTimer = window.setTimeout(writeSurfNow, 250);
 }
+window.addEventListener('lumi:flush-state', writeSurfNow);
 
 // 背景组：地面板 + 水面同组（水面归于背景），整体跟随相机焦点平移，
 // 沿谱长方向做边缘淡出——谱面元素被视野裁剪时，背景同步渐隐到页面包底色，
@@ -956,7 +1142,7 @@ function refreshGroundFade(): void {
 }
 /** 底面宽度变化：重建几何体（贴图 u/v 比例不变，无需重画） */
 function rebuildGroundPlane(): void {
-	bgGround.geometry.dispose();
+	deferGeometry(bgGround.geometry, "ground-geometry");
 	bgGround.geometry = new THREE.PlaneGeometry(
 		GROUND_LEN,
 		Math.max(2, surf.groundWidth),
@@ -989,6 +1175,7 @@ stage.add(backplate);
 // 水面（世界水平；归入背景组 bgGroup 与地面同进退；不透明纯反射，
 // 波浪幅度受乐谱浮起高度钳制）
 let water: WaterSurface | null = null;
+let waterHandle: ResourceHandle | null = null;
 function ensureWater(): WaterSurface {
 	if (water) return water;
 	water = new WaterSurface({
@@ -1003,8 +1190,11 @@ function ensureWater(): WaterSurface {
 	water.setAmplitude(surf.waterAmp);
 	water.setSpeed(surf.waterSpeed);
 	water.setWaveLength(surf.waterWaveLen);
-	water.setVisible(surf.waterOn);
+	water.setVisible(effectiveSurf().waterOn);
 	bgGroup.add(water.mesh);
+	const reflectorTarget = water.getRenderTarget();
+	if (reflectorTarget) frameGraph.registerTarget("water.reflector", reflectorTarget, 1, false);
+	waterHandle = resourceTable.register("water", water.mesh, "mesh");
 	return water;
 }
 
@@ -1038,6 +1228,41 @@ const PITCH_MAX = 87; // 俯角上限：避免 gimbal
 const CAM_DEFAULT = { focus: 0, r: 4 * SCORE_SCALE, rx: 52, ry: 0, rz: 0 }; // r 是世界单位，跟着 SCORE_SCALE 走，否则会被 rMin 钳死
 const CAM_OFFSET_WORLD_SCALE = 0.5;
 const CAM_TAN_HALF_FOV = Math.tan((FOV * Math.PI) / 360);
+function effectiveProjection(): CameraProjection {
+	return surf.renderMode === "toon" ? "orthographic" : (surf.projection ?? "perspective");
+}
+function applyToonPresentation(): void {
+	const toon = surf.renderMode === "toon";
+	toonOutlines.group.visible = toon;
+	toonOutlines.setSize(container.clientWidth, container.clientHeight);
+	toonOutlines.setStyle(surf.outlineColor ?? 0x171a1e, surf.outlineWidth ?? 1.2);
+	water?.setVisible(!toon && effectiveSurf().waterOn);
+	for (const bt of ballTracks) {
+		bt.haloMat.visible = !toon;
+		for (const b of [...bt.pool, ...(bt.split ? [bt.split.splitBall] : [])]) {
+			if (b.userData.halo) (b.userData.halo as THREE.Sprite).visible = false;
+		}
+	}
+	for (const ring of ringPool) if (toon) ring.mesh.visible = false;
+	if (toon) clearSparks();
+}
+function setRenderMode(mode: "normal" | "toon"): void {
+	if (surf.renderMode === mode) return;
+	surf.renderMode = mode;
+	applyBloomSurf();
+	applyCam();
+	applyToonPresentation();
+	if (mode === "normal") {
+		// 恢复正常 PBR/发光材质；不重建几何。
+		toonMaterials.restore(scene);
+		for (const obj of ["score", "ground", "ball"] as const) rebuildObjectMaterial(obj, surf.mat[obj]);
+	}
+	if (mode === "toon") toonOutlines.rebuild(stage, ballGroup, trailGroup);
+	updateRenderPanel();
+	panelHandle?.refresh();
+	renderDirty = true;
+	saveSurf();
+}
 function camOffsetXInternal(): number {
 	return camCenterOffset * radius * CAM_TAN_HALF_FOV * CAM_OFFSET_WORLD_SCALE / SCORE_SCALE;
 }
@@ -1045,10 +1270,10 @@ function camOffsetYInternal(): number {
 	return camCenterOffsetY * radius * CAM_TAN_HALF_FOV * CAM_OFFSET_WORLD_SCALE / SCORE_SCALE;
 }
 
-// ── 相机设置持久化（midee.cam3d）：模式/焦点/球坐标/居中参数/自由位姿 ──
+// ── 相机设置持久化（lumiscore.cam3d）：模式/焦点/球坐标/居中参数/自由位姿 ──
 // 与 surf3d 同一套思路：整份 JSON 存本机，刷新/重开不再丢；工程 zip 经
 // project.json 的 cam 字段携带（见 shell/project-state.ts）。损坏/缺省用默认。
-const CAM_KEY = "midee.cam3d";
+const CAM_KEY = "lumiscore.cam3d";
 interface CamFreePose {
 	x: number;
 	y: number;
@@ -1100,6 +1325,7 @@ applyLighting(); // 初始光照（surf / deg2rad 均已就绪）
 
 let lastPlayPanelSync = 0;
 function applyCam(sync = true): void {
+	renderDirty = true;
 	// 自由相机且用户已接管：保持用户摆好的位置/角度，不被球坐标覆盖
 	if (camMode === "free" && freeTouched) {
 		if (sync) syncPanel();
@@ -1120,6 +1346,9 @@ function applyCam(sync = true): void {
 	camera.up.set(0, 1, 0);
 	camera.lookAt(fx, 0, fz);
 	if (rotZ) camera.rotateZ(deg2rad(rotZ));
+	updateSceneProjection(camera, effectiveProjection(), camera.position.distanceTo(
+		new THREE.Vector3(fx, 0, fz),
+	));
 	if (sync) syncPanel();
 }
 
@@ -1239,6 +1468,75 @@ const camModePick = createSelect({
 	},
 });
 document.getElementById("camModePick")!.append(camModePick.el);
+
+// ── 工具 → 渲染：正常 3D / 三渲二、投影和轮廓 ──
+const renderModePick = createSelect({
+	options: [
+		{ v: "normal", l: t("render.normal") },
+		{ v: "toon", l: t("render.toon") },
+	],
+	value: surf.renderMode ?? "normal",
+	onChange: (v) => setRenderMode(v === "toon" ? "toon" : "normal"),
+});
+document.getElementById("renderModePick")!.append(renderModePick.el);
+const projectionPick = createSelect({
+	options: [
+		{ v: "perspective", l: t("render.perspective") },
+		{ v: "orthographic", l: t("render.orthographic") },
+	],
+	value: effectiveProjection(),
+	onChange: (v) => {
+		surf.projection = v === "orthographic" ? "orthographic" : "perspective";
+		updateRenderPanel();
+		applyCam();
+		saveCamPrefs();
+		saveSurf();
+		renderDirty = true;
+	},
+});
+document.getElementById("projectionPick")!.append(projectionPick.el);
+const outlineWidthSlide = document.getElementById("outlineWidth") as HTMLInputElement;
+const outlineWidthNum = document.getElementById("outlineWidthNum") as HTMLInputElement;
+const toonLevelsSlide = document.getElementById("toonLevels") as HTMLInputElement;
+const toonLevelsNum = document.getElementById("toonLevelsNum") as HTMLInputElement;
+const outlineColorInput = document.getElementById("outlineColor") as HTMLInputElement;
+function updateRenderPanel(): void {
+	const toon = surf.renderMode === "toon";
+	renderModePick.setValue(surf.renderMode ?? "normal");
+	projectionPick.setValue(effectiveProjection());
+	projectionPick.setDisabled(toon);
+	outlineWidthSlide.value = String(surf.outlineWidth ?? 1.2);
+	outlineWidthNum.value = String(surf.outlineWidth ?? 1.2);
+	toonLevelsSlide.value = String(surf.toonLevels ?? 3);
+	toonLevelsNum.value = String(surf.toonLevels ?? 3);
+	outlineColorInput.value = "#" + (surf.outlineColor ?? 0x171a1e).toString(16).padStart(6, "0");
+	toonLevelsSlide.disabled = !toon;
+	toonLevelsNum.disabled = !toon;
+	const note = document.getElementById("renderModeNote");
+	if (note) {
+		note.removeAttribute("data-i18n");
+		note.textContent = toon
+			? t("render.toonNote") + " " + t("render.orthoLocked")
+			: t("render.normalNote");
+	}
+}
+bindSliderPair(outlineWidthSlide, outlineWidthNum, (v) => {
+	surf.outlineWidth = clamp(v, 0.2, 8);
+	toonOutlines.setStyle(surf.outlineColor ?? 0x171a1e, surf.outlineWidth);
+	renderDirty = true;
+	saveSurf();
+});
+bindSliderPair(toonLevelsSlide, toonLevelsNum, (v) => {
+	surf.toonLevels = Math.round(clamp(v, 1, 5));
+	renderDirty = true;
+});
+outlineColorInput.addEventListener("input", () => {
+	surf.outlineColor = Number.parseInt(outlineColorInput.value.slice(1), 16);
+	toonOutlines.setStyle(surf.outlineColor, surf.outlineWidth ?? 1.2);
+	renderDirty = true;
+	saveSurf();
+});
+updateRenderPanel();
 
 /** 模式决定相机 tab 里露哪一套：时间轴=焦点/容忍度/半径/角度，自由=xyz+三角度 */
 function applyCamModeUI(): void {
@@ -1370,21 +1668,20 @@ function removeStaleNodes(list: THREE.Object3D[]): number {
 	for (const o of list) {
 		stage.remove(o);
 		const m = o as THREE.Mesh;
-		m.geometry?.dispose();
-		const mm = m.material as THREE.Material | THREE.Material[];
-		if (Array.isArray(mm)) mm.forEach((x) => x.dispose());
-		else mm?.dispose();
+		deferGeometry(m.geometry, "stale-geometry");
+		deferMaterial(m.material, "stale-material", true);
 	}
 	return list.length;
 }
 
 async function reloadScoreData(): Promise<void> {
-	const xml = sessionStorage.getItem("midee.xml");
+	const xml = sessionStorage.getItem("lumiscore.xml");
 	if (!xml) return;
 	await renderScore(
-		sessionStorage.getItem("midee.name") ?? t("common.untitled"),
+		sessionStorage.getItem("lumiscore.name") ?? t("common.untitled"),
 		xml,
 	);
+	if (!BENCH) await initPlayer();
 }
 
 /** 跑一轮自检。
@@ -1533,7 +1830,7 @@ function runSelfCheck(apply: boolean): FixItem[] {
 
 	// 5) 上游数据与本页场景不一致（第 2/3 页改过谱）。
 	//    重画会打断播放，绝不自动做 —— 只给入口。
-	const nowXml = (sessionStorage.getItem("midee.xml") ?? "").length;
+	const nowXml = (sessionStorage.getItem("lumiscore.xml") ?? "").length;
 	if (bootXmlLen > 0 && nowXml > 0 && nowXml !== bootXmlLen)
 		out.push({
 			id: "upstream",
@@ -1977,6 +2274,7 @@ function applyFreePose(): void {
 			"YXZ",
 		),
 	);
+	updateSceneProjection(camera, effectiveProjection(), radius || CAM_DEFAULT.r);
 	freeTouched = true; // 手动摆位 → 视为用户接管，applyCam 不再用球坐标覆盖
 	readFreePoseToPanel();
 }
@@ -1985,7 +2283,7 @@ for (const pair of Object.values(freeInputs)) {
 }
 
 // ── 音画对齐（毫秒，持久化）：只搬可视时钟，音频时刻不动 ──
-const AV_KEY = "midee.avOffset";
+const AV_KEY = "lumiscore.avOffset";
 let avOffset = 0; // 秒：visTime = 音频时刻 + avOffset（正=画面超前）
 try {
 	const raw = Number(localStorage.getItem(AV_KEY));
@@ -2002,15 +2300,127 @@ function syncAvInputs(): void {
 }
 /** 音画对齐改值：写状态 + 持久化 + 回填（不动音频，画面整体前后挪） */
 function setAvOffset(ms: number): void {
-	avOffset = Math.max(-2, Math.min(2, (Number(ms) || 0) / 1000));
+	const next = Math.max(-2, Math.min(2, (Number(ms) || 0) / 1000));
+	if (exportHold || previewHold) {
+		pendingAvOffset = next;
+		return;
+	}
+	avOffset = next;
 	try {
 		localStorage.setItem(AV_KEY, String(avOffset));
 	} catch {
 		/* 存不进就只在本次生效 */
 	}
 	syncAvInputs();
+	queueSpecCommit("av-offset");
 }
 bindSliderPair(avSlide, avNum, (v) => setAvOffset(v));
+
+function readJsonObject(key: string): Record<string, unknown> {
+	try {
+		const value = JSON.parse(sessionStorage.getItem(key) ?? "null") as unknown;
+		return value && typeof value === "object" && !Array.isArray(value)
+			? value as Record<string, unknown>
+			: {};
+	} catch {
+		return {};
+	}
+}
+
+function currentFreePose(): number[] {
+	if (camMode === "free" && freeTouched) {
+		return [
+			camera.position.x,
+			camera.position.y,
+			camera.position.z,
+			rad2deg(camera.rotation.y),
+			-rad2deg(camera.rotation.x),
+			rad2deg(camera.rotation.z),
+		];
+	}
+	const free = camSaved?.free;
+	return free
+		? [free.x, free.y, free.z, free.yaw, free.pitch, free.roll]
+		: [0, 300, 300, 0, 0, 0];
+}
+
+function makeProjectSpec(revision = editor?.spec.revision ?? 0): ProjectSpec {
+	const xml = sessionStorage.getItem("lumiscore.xml") ?? "";
+	const name = sessionStorage.getItem("lumiscore.name") ?? "";
+	// 第二页存的是对象格式 {o,h,x,f,s,bw,fb}，用共享加载器净化读取
+	const symbolEdits = loadSymbolEdits() ?? { o: [], h: [], x: {}, f: [], s: {}, bw: [], fb: {} };
+	return {
+		schemaVersion: 1,
+		revision,
+		scoreId: hash32(xml || name || "empty").toString(16),
+		seed: hash32(`${xml}\n${name}`) >>> 0,
+		score: {
+			xml,
+			...(sessionStorage.getItem("lumiscore.pathSvg")
+				? { pathSvg: sessionStorage.getItem("lumiscore.pathSvg")! }
+				: {}),
+			symbolEdits,
+			links: readJsonObject("lumiscore.links"),
+			trajShape: { shape: surf.trajShape },
+		},
+		surf: structuredClone(effectiveSurf()),
+		camera: {
+			mode: camMode,
+			focusX,
+			focusY,
+			radius,
+			rot: [rotX, rotY, rotZ],
+			freePose: currentFreePose(),
+			followTargetId: null,
+			tol: camCenterTol,
+			off: camCenterOffset,
+			offY: camCenterOffsetY,
+		},
+		time: {
+			avOffsetSec: avOffset,
+			axisLead,
+			axisTail,
+			speed: playbackEngine.speed,
+		},
+		device: { ...getDevicePolicy() },
+	};
+}
+
+function queueSpecCommit(label: string): void {
+	if (!editor) return;
+	pendingSpecLabel = label;
+	if (specCommitRaf) return;
+	specCommitRaf = requestAnimationFrame(() => {
+		specCommitRaf = 0;
+		flushLegacySpec();
+	});
+}
+
+function flushLegacySpec(): void {
+	if (!editor || !pendingSpecLabel) return;
+	const label = pendingSpecLabel;
+	pendingSpecLabel = "";
+	const next = makeProjectSpec();
+	editor.transact(label, (draft) => Object.assign(draft, next));
+}
+
+function replayQueuedInputs(): void {
+	if (pendingDevicePolicy) {
+		const policy = pendingDevicePolicy;
+		pendingDevicePolicy = null;
+		applyPolicyRuntime(policy);
+	}
+	if (pendingAvOffset !== null) {
+		const value = pendingAvOffset;
+		pendingAvOffset = null;
+		setAvOffset(value * 1000);
+	}
+	if (!pendingSurfPatches.length) return;
+	const patch = Object.assign({}, ...pendingSurfPatches) as Partial<SurfSettings>;
+	pendingSurfPatches.length = 0;
+	applySurf(patch);
+}
+
 document.getElementById("avZero")!.addEventListener("click", () => {
 	setAvOffset(0);
 });
@@ -2036,12 +2446,13 @@ function syncPanel(): void {
 	// 无条件写 value 会把「打到一半的半径」冲掉，也会跟正在拖的滑轨抢手柄位置。
 	const act = document.activeElement;
 	const put = (input: HTMLInputElement, v: string): void => {
-		if (input !== act) input.value = v;
+		if (input !== act && input.value !== v) input.value = v;
 	};
 	put(focusInput, r2(focusX));
 	if (radiusSlide !== act) {
-		radiusSlide.min = r2(rMin);
-		radiusSlide.max = r2(rMax);
+		const min = r2(rMin), max = r2(rMax);
+		if (radiusSlide.min !== min) radiusSlide.min = min;
+		if (radiusSlide.max !== max) radiusSlide.max = max;
 	}
 	put(radiusSlide, r2(radius));
 	put(radiusInput, r2(radius));
@@ -2054,53 +2465,58 @@ function syncPanel(): void {
 	put(rxInput, rx);
 	put(ryInput, ry);
 	put(rzInput, rz);
-	refreshSliderFill(radiusSlide);
-	refreshSliderFill(rxSlide);
-	refreshSliderFill(rySlide);
-	refreshSliderFill(rzSlide);
+	// 滑轨填充只在值变化时写 style，避免播放中每帧重写四条不变的渐变。
+	for (const slide of [radiusSlide, rxSlide, rySlide, rzSlide]) {
+		const value = slide.value;
+		if (slide.dataset.lastFillValue === value) continue;
+		slide.dataset.lastFillValue = value;
+		refreshSliderFill(slide);
+	}
 	readFreePoseToPanel(); // 自由相机：xyz + 三角度随时跟着真实位姿回填（面板没开就直接返回）
 	saveCamPrefs(); // 视角变了 → 防抖落盘（拖拽/播放跟随的高频调用由防抖合并）
 }
 let camSaveTimer = 0;
-/** 相机设置防抖落盘（800ms）：播放跟随/拖拽会高频经过 syncPanel，静止后才真正写。
- *  保存的是用户停手那一刻的视角（含焦点），刷新/重开/工程导入后原样回来。 */
-function saveCamPrefs(): void {
+function writeCamNow(): void {
+	if (BENCH) return;
 	window.clearTimeout(camSaveTimer);
-	camSaveTimer = window.setTimeout(() => {
-		const e = new THREE.Euler().setFromQuaternion(camera.quaternion, "YXZ");
-		const pose: CamPrefs = {
-			mode: camMode,
-			focus: focusX,
-			focusY,
-			r: radius,
-			rx: rotX,
-			ry: rotY,
-			rz: rotZ,
-			tol: camCenterTol,
-			off: camCenterOffset,
-			offY: camCenterOffsetY,
-			free:
-				camMode === "free"
-					? {
-							x: camera.position.x,
-							y: camera.position.y,
-							z: camera.position.z,
-							yaw: rad2deg(e.y),
-							// 与面板同口径：three 的 +X 抬头，存「正=俯视」的取反值
-							pitch: -rad2deg(e.x),
-							roll: rad2deg(e.z),
-							touched: freeTouched,
-						}
-					: null,
-		};
-		try {
-			if (BENCH) return; // 测试台绝不写用户真实存档
-			localStorage.setItem(CAM_KEY, JSON.stringify(pose));
-		} catch {
-			/* 隐私模式忽略 */
-		}
-	}, 800);
+	const e = new THREE.Euler().setFromQuaternion(camera.quaternion, "YXZ");
+	const pose: CamPrefs = {
+		mode: camMode,
+		focus: focusX,
+		focusY,
+		r: radius,
+		rx: rotX,
+		ry: rotY,
+		rz: rotZ,
+		tol: camCenterTol,
+		off: camCenterOffset,
+		offY: camCenterOffsetY,
+		free:
+			camMode === "free"
+				? {
+						x: camera.position.x,
+						y: camera.position.y,
+						z: camera.position.z,
+						yaw: rad2deg(e.y),
+						pitch: -rad2deg(e.x),
+						roll: rad2deg(e.z),
+						touched: freeTouched,
+					}
+				: null,
+	};
+	try {
+		localStorage.setItem(CAM_KEY, JSON.stringify(pose));
+	} catch {
+		/* 隐私模式忽略 */
+	}
 }
+/** 相机设置防抖落盘（800ms）：播放跟随/拖拽会高频经过 syncPanel，静止后才真正写。 */
+function saveCamPrefs(): void {
+	queueSpecCommit("camera");
+	window.clearTimeout(camSaveTimer);
+	camSaveTimer = window.setTimeout(writeCamNow, 800);
+}
+window.addEventListener('lumi:flush-state', writeCamNow);
 /** 统一焦点入口：只改相机（全量构建，无需 LOD 跟随）；播放中手动改 → 同步音频 seek */
 function setFocusX(v: number, fromPlay = false): void {
 	const clamped = Math.max(0, Math.min(trackLength, v));
@@ -2182,8 +2598,7 @@ function disposeMaterialOnly(
 	mat: THREE.Material | THREE.Material[] | null | undefined,
 ): void {
 	if (!mat) return;
-	const arr = Array.isArray(mat) ? mat : [mat];
-	for (const m of arr) m.dispose();
+	deferMaterial(mat, "material");
 }
 
 /** 某对象当前配置 + 物理调参 → 材质构造覆盖（粗糙度/金属度/玻璃不透明度/颜色着色）。
@@ -2197,7 +2612,7 @@ function overridesFor(
 	const rough = obj === "ball" ? effNum("ballRough", pathIdx) : tune.rough;
 	const metal = obj === "ball" ? effNum("ballMetal", pathIdx) : tune.metal;
 	const ov: MatOverrides = { roughness: rough, metalness: metal };
-	if (isGlassPreset(cfg.preset)) ov.opacity = tune.trans;
+	ov.opacity = tune.trans;
 	return ov;
 }
 
@@ -2207,8 +2622,6 @@ function overridesFor(
 let curThemeRamp: number[] = themeRamp(ATLAS_DEFAULT, "dark", 8); // 当前解析主题的色阶（pathColorFor 兜底 / 撞击色用）
 let curThemeMode: "light" | "dark" = "dark"; // 当前解析主题的明暗模式（brightSky 翻转判定用）
 let lastShellDark = isDarkTheme();
-// 进入加载时检测到「auto 主题 + 第三页自定义过路径色」→ 首帧后弹同步弹窗
-let pendingSyncPaths = false;
 // 主题解析只在「进入加载」那一步做一次：initBalls 后续重建（改光晕/重算时间轴等）
 // 不再重新判定自定义，避免把用户已选的「恢复默认」又冲回第三页颜色
 let themeResolved = false;
@@ -2228,10 +2641,12 @@ const PAGE3_PALETTE = [
 	"#2266ff", "#e11d48", "#16a34a", "#ea580c", "#7c3aed", "#0891b2",
 	"#ca8a04", "#be185d", "#15803d", "#4f46e5", "#9333ea", "#0d9488",
 ];
+// 第三页已改用主题色阶：这些颜色只用于识别「旧存档里从未手动改过的默认色」，
+// 不再作为任何新路径的配色来源。
 const PAGE3_PALETTE_SET = new Set(PAGE3_PALETTE.map((h) => h.slice(1)));
 
 /**
- * 颜色只有一个来源：路径色。小球、点亮符头、中心圆片全走这里。
+ * 颜色只有一个来源：路径色。小球、点亮符头和分支目标全走这里。
  * 原先还叠加了「音轨色 trackColors / 小球材质底色 / 乐谱色」三级兜底，
  * 同一颗音和它的球各自取不同色板，第三页增删路径后必然错位——已整体撤销。
  * pathIdx < 0 = 该音符不在任何球轨上（孤立音），按轨号回到默认色板。
@@ -2336,6 +2751,7 @@ function applyBallBrightness(
 
 /** 仅替换小球材质（不重建几何体/轨迹线）：预设/发光/调参改变时调用，旧材质 dispose */
 function updateBallMaterials(): void {
+	if (surf.renderMode === "toon") toonMaterials.restore(scene);
 	if (!ballTracks.length) return;
 	const cfg = surf.mat.ball;
 	for (const bt of ballTracks) {
@@ -2356,6 +2772,11 @@ function updateBallMaterials(): void {
 		for (const b of bt.pool) {
 			oldMats.add(b.material as THREE.Material);
 			b.material = mat;
+			const trail = b.userData.trail as TrailObj | undefined;
+			if (trail) {
+				trail.mat = mat;
+				trail.mesh.material = mat;
+			}
 		}
 		// 副球（分裂分支球）与主球共用同一份材质，必须一起换：否则旧材质被
 		// dispose 后副球仍持有它 → 渲染成黑球并「死在那里」。这是「更新小球
@@ -2363,6 +2784,8 @@ function updateBallMaterials(): void {
 		if (bt.split) {
 			oldMats.add(bt.split.splitBall.material as THREE.Material);
 			bt.split.splitBall.material = mat;
+			bt.split.trailB.mat = mat;
+			bt.split.trailB.mesh.material = mat;
 		}
 		for (const m of oldMats) disposeMaterialOnly(m);
 	}
@@ -2406,7 +2829,7 @@ let panelHandle: SettingsPanelHandle | null = null;
  *  refreshLitColors 改点亮色），只挂在设置回调上就永远是上一轮的数 —— 每帧
  *  循环里按 1s 一拍补算（peakLuma 要遍历上千个材质，逐帧量不划算）。 */
 function syncBloomThreshold(): void {
-	if (!surf.bloomAutoThreshold) return;
+	if (!surf.bloomAutoThreshold || surf.renderMode === "toon" || surf.bloomStrength <= 0) return;
 	const peak = bloom.peakLuma();
 	// 向下取整到 0.01：四舍五入在峰值很低时会把阈值抬到 ≥ 峰值（peak=0.02 → 0.02），
 	// 于是「自动」自己把整层重新滤黑，自检就永远报同一个修不掉的问题。
@@ -2419,19 +2842,21 @@ function syncBloomThreshold(): void {
 
 /** 把 bloom 参数、四源光效权重与天空亮度推进选择性发光管线（面板任何改动都走这里） */
 function applyBloomSurf(): void {
+	renderDirty = true;
+	const effective = effectiveSurf();
 	// 小球/点亮/底面的光效权重不再走这里：每帧由 glowMatsOf 逐材质给出（点亮还能
 	// 跟随小球、两者都能按路径各一份）。只有天空是整幅共用的，留在这里。
-	bloom.glow.sky = surf.glowSky;
-	bloom.selective = surf.selectiveBloom;
+	bloom.glow.sky = effective.glowSky;
+	bloom.selective = effective.selectiveBloom;
 	// 天空亮度：深色 0 = 黑底；浅色按场景主题色乘以亮度
-	const g = Math.min(1, Math.max(0, surf.brightSky));
+	const g = Math.min(1, Math.max(0, effective.brightSky));
 	if (g <= 0) scene.background = skyColor.setRGB(0, 0, 0, THREE.SRGBColorSpace);
 	else scene.background = skyColor.setHex(sceneAccentHex(), THREE.SRGBColorSpace).multiplyScalar(g);
 	// 半径钳到 [0,1]：旧存档里可能有 1.5（面板当时给到这个上限），而 three 的
 	// bloomRadius 是 5 级模糊权重的插值系数，>1 会把最紧那级权重拖成负数
 	surf.bloomRadius = clamp(surf.bloomRadius, 0, 1);
 	bloom.setParams({
-		strength: surf.bloomStrength,
+		strength: effective.bloomStrength,
 		radius: surf.bloomRadius,
 		threshold: surf.bloomThreshold,
 	});
@@ -2442,7 +2867,35 @@ function applyBloomSurf(): void {
 	panelHandle?.syncDerived();
 }
 
+function effectiveSurf(): SurfSettings {
+	const policy = getDevicePolicy();
+	const fx = { ...surf.fx };
+	if (policy.particles === 0) {
+		fx.sparkEnabled = false;
+		fx.ringEnabled = false;
+	}
+	if (surf.renderMode === "toon") {
+		fx.sparkEnabled = false;
+		fx.ringEnabled = false;
+	}
+	return {
+		...surf,
+		fpsLimit: surf.fpsLimit > 0 ? Math.min(surf.fpsLimit, policy.maxFps) : policy.maxFps,
+		trailPct: Math.min(surf.trailPct, policy.trailPct),
+		rt: policy.raytrace && surf.rt,
+		waterOn: surf.renderMode !== "toon" && policy.water && surf.waterOn,
+		selectiveBloom: policy.bloom && surf.selectiveBloom,
+		bloomStrength: surf.renderMode === "toon" ? 0 : policy.bloom ? surf.bloomStrength : 0,
+		fx,
+	};
+}
+
 function applySurf(patch: Partial<SurfSettings>): void {
+	if (exportHold || previewHold) {
+		pendingSurfPatches.push(structuredClone(patch));
+		return;
+	}
+	renderDirty = true;
 	// 先记录快照，便于只重建真正发生变化的对象材质（滑杆高频 input 避免无谓重建）
 	const prevDevice = surf.device;
 	const prevMat: Record<"score" | "ground" | "ball", ObjMatConfig> = {
@@ -2456,6 +2909,11 @@ function applySurf(patch: Partial<SurfSettings>): void {
 		ball: { ...surf.matTune.ball },
 	};
 	Object.assign(surf, patch);
+	surf.device = getDevicePolicy().renderer;
+	if (surf.renderMode === "toon" && (patch.mat !== undefined || patch.matTune !== undefined)) {
+		// 后续 rebuild/update 必须写原始 PBR 材质，不能写到当前帧的临时 Toon 材质。
+		toonMaterials.restore(scene);
+	}
 	if (patch.fpsLimit !== undefined) {
 		lastRenderAt = 0;
 		renderFps = 0;
@@ -2473,7 +2931,10 @@ function applySurf(patch: Partial<SurfSettings>): void {
 			!matCfgEq(prevMat[obj], surf.mat[obj]) ||
 			!matTuneEq(prevTune[obj], surf.matTune[obj])
 		) {
+			const cfgChanged = !matCfgEq(prevMat[obj], surf.mat[obj]);
 			rebuildObjectMaterial(obj, prevMat[obj]);
+			// 仅颜色/透明度/粗糙度变化时复用缓存；材质对象被替换才重新扫描。
+			if (cfgChanged) toonMaterials.invalidate();
 		}
 		// 贴图缩放（texScale）只影响 repeat：克隆纹理并重打
 		if (
@@ -2481,13 +2942,13 @@ function applySurf(patch: Partial<SurfSettings>): void {
 			surf.mat[obj].source === "network" &&
 			surf.mat[obj].tex
 		) {
-			const key = `${obj}|${surf.mat[obj].tex}`;
+			const key = `${obj}|${prevMat[obj].tex}|${prevMat[obj].texScale}`;
 			// 光删 texObjCache 不够：texObjDone 里的旧克隆会被下一轮同名写入无声覆盖，
 			// 而每张克隆各自占一份 GPU 贴图（clone 共享 image，但 uuid 与上传是各一份）。
 			// 拖一格泄一套三张，几十格就是几百 MB 显存。
 			const stale = texObjDone.get(key);
 			if (stale) {
-				for (const tx of [stale.diff, stale.nor, stale.rough]) tx.dispose();
+				for (const tx of [stale.diff, stale.nor, stale.rough]) deferTexture(tx, "stale-texture");
 				texObjDone.delete(key);
 			}
 			texObjCache.delete(key);
@@ -2550,17 +3011,14 @@ function applySurf(patch: Partial<SurfSettings>): void {
 		if (sk.includes("ballPreset")) updateBallMaterials();
 	}
 
-	// ── 运动 · 拖尾 ──（meshline 丝带：宽度/透明度每帧读 surf，无须在此处理）
-	if (patch.trailFollowBall !== undefined || patch.trailColor !== undefined)
-		clearAllTrailHist();
-
 	// ── 运动 · 点亮 / 路径颜色（pathColors 是唯一颜色来源）──
 	if (
 		patch.litEnabled !== undefined ||
 		patch.litFollowBall !== undefined ||
 		patch.litColor !== undefined
 	) {
-		refreshLitColors();
+		if (patch.litEnabled !== undefined) relightToCurrent();
+		else refreshLitColors();
 		refreshElemColors();
 	}
 	// ── 元素点亮三档：连音线/圆滑线/指法/和弦标记/歌词 ──
@@ -2578,12 +3036,14 @@ function applySurf(patch: Partial<SurfSettings>): void {
 		updateBallMaterials(); // 小球表面色
 		refreshLitColors(); // 已点亮的符头
 		refreshElemColors(); // 连音线点亮色跟随路径
+		applyGuideStyles(); // 轨迹线同样跟随路径色
 		publishPathColors(); // 跟随下拉里的「路径N」
 	}
 
 	// 水面（背景组）
+	const effective = effectiveSurf();
 	const w = ensureWater();
-	w.setVisible(surf.waterOn);
+	w.setVisible(effective.waterOn);
 	w.setAmplitude(surf.waterAmp);
 	w.setSpeed(surf.waterSpeed);
 	w.setWaveLength(surf.waterWaveLen);
@@ -2619,9 +3079,17 @@ function applySurf(patch: Partial<SurfSettings>): void {
 		patch.pathNums !== undefined
 	) {
 		for (let i = 0; i < litCount; i++) {
-			const e = litBrightFor(i);
-			for (const m of targetMeshes.get(i) ?? [])
-				(m.material as THREE.MeshStandardMaterial).emissiveIntensity = e;
+			const lit = isNoteLit(i);
+			const e = lit ? litBrightFor(i) : inkMat.emissiveIntensity;
+			for (const m of targetMeshes.get(i) ?? []) {
+				const mm = m.material as THREE.MeshStandardMaterial;
+				if (!lit) {
+					// unlit 等未实际点亮的符头保持乐谱墨色，不吃 brightLit。
+					mm.color.copy(inkMat.color);
+					mm.emissive.copy(inkMat.emissive);
+				}
+				mm.emissiveIntensity = e;
+			}
 		}
 		refreshElemColors(); // 连音线点亮亮度同步
 	}
@@ -2634,16 +3102,20 @@ function applySurf(patch: Partial<SurfSettings>): void {
 			im.emissiveIntensity = surf.scoreGlow;
 		}
 		for (const [i, list] of targetMeshes) {
-			if (i < litCount) continue; // 已点亮：保持轨色发光，不吃乐谱自发光
+			if (isNoteLit(i)) continue; // 实际点亮：保持轨色发光，不吃乐谱自发光
 			for (const m of list) {
 				const mm = m.material as THREE.MeshStandardMaterial;
+				// unlit 音符与其他未到进度的音符一样使用乐谱墨色和自发光。
+				mm.color.copy(im.color);
 				mm.emissive.copy(im.emissive);
 				mm.emissiveIntensity = surf.scoreGlow;
 			}
 		}
 	}
 	// 底面宽度 / 两侧边缘渐变
-	if (patch.groundWidth !== undefined) rebuildGroundPlane();
+	if (patch.groundWidthAuto === true && patch.groundWidth === undefined)
+		surf.groundWidth = Math.max(2, staffCount * 2);
+	if (patch.groundWidth !== undefined || patch.groundWidthAuto === true) rebuildGroundPlane();
 	if (patch.groundFade !== undefined) refreshGroundFade();
 	if (patch.viewFeather !== undefined) scheduleGroundFade();
 	// 整个底面（背景板）自发光
@@ -2667,7 +3139,7 @@ function applySurf(patch: Partial<SurfSettings>): void {
 	applyViewCrop();
 
 	// 渲染设备切换放在最后：会重建渲染器/谱面 mesh，避免与上面各项互相干扰
-	if (patch.device !== undefined && surf.device !== prevDevice)
+	if (patch.device !== undefined && patch.device !== prevDevice)
 		rebuildRenderer();
 
 	// 巡检设置本身变了：立刻重排定时器 + 刷新摘要（不等 1.5s 防抖）。
@@ -2675,7 +3147,9 @@ function applySurf(patch: Partial<SurfSettings>): void {
 	if (patch.repair !== undefined) syncPatrolState();
 	// 落盘收在这里，不留给各调用点自觉：修复页签的按钮、巡检开关都直接走
 	// applySurf，靠面板回调里那句 saveSurf 的话，它们改的东西一刷新就没了。
+	panelHandle?.setPerfVisible(surf.showFps);
 	saveSurf();
+	queueSpecCommit("surf");
 	scheduleSettingPatrol();
 }
 
@@ -2685,16 +3159,16 @@ function applySurf(patch: Partial<SurfSettings>): void {
  * 每次拖动只写几个标量，无 GPU 资源重建开销。
  */
 function updateObjectMaterialParams(obj: "score" | "ground" | "ball"): void {
+	if (surf.renderMode === "toon") toonMaterials.restore(scene);
 	const cfg = surf.mat[obj];
 	const tune = surf.matTune[obj];
-	const glass = isGlassPreset(cfg.preset);
 	const patchOne = (m: THREE.MeshStandardMaterial): void => {
 		m.roughness = tune.rough;
 		m.metalness = tune.metal;
-		if (glass) {
-			m.opacity = tune.trans;
-			m.transparent = true;
-		}
+		const opacity = Math.max(0, Math.min(1, tune.trans));
+		m.opacity = opacity;
+		m.transparent = opacity < 1 || isGlassPreset(cfg.preset);
+		m.depthWrite = opacity >= 1;
 		m.needsUpdate = true;
 	};
 	if (obj === "ground") {
@@ -2716,14 +3190,14 @@ function updateObjectMaterialParams(obj: "score" | "ground" | "ball"): void {
 			bt.haloMat.color.setHex(c);
 			const rough = effNum("ballRough", bt.pathIdx);
 			const metal = effNum("ballMetal", bt.pathIdx);
-			for (const b of bt.pool) {
+			for (const b of [...bt.pool, ...(bt.split ? [bt.split.splitBall] : [])]) {
 				const m = b.material as THREE.MeshStandardMaterial;
 				m.roughness = rough;
 				m.metalness = metal;
-				if (glass) {
-					m.opacity = tune.trans;
-					m.transparent = true;
-				}
+				const opacity = Math.max(0, Math.min(1, tune.trans));
+				m.opacity = opacity;
+				m.transparent = opacity < 1 || isGlassPreset(cfg.preset);
+				m.depthWrite = opacity >= 1;
 				m.color.setHex(c);
 				if (m.emissive) m.emissive.setHex(c);
 				m.needsUpdate = true;
@@ -2740,9 +3214,9 @@ function updateObjectMaterialParams(obj: "score" | "ground" | "ball"): void {
 		for (const m of list) {
 			const mm = m.material as THREE.MeshStandardMaterial;
 			patchOne(mm);
-			// 未点亮符头跟墨色：按序号判定（i>=litCount），原来按 emissiveIntensity<=0
-			// 在 scoreGlow>0 时未点亮符头自发光>0 → 墨色改了它却不跟
-			if (i >= litCount) mm.color.setHex(inkBase);
+			// 未实际点亮的符头跟墨色（含 unlit 排除项）；不能只看进度边界。
+			// scoreGlow>0 时未点亮符头自发光>0，不能用 emissiveIntensity<=0 判定。
+			if (!isNoteLit(i)) mm.color.setHex(inkBase);
 		}
 	}
 	// 连音线 overlay 与乐谱同质感：粗糙度/金属度/玻璃透明度一起跟
@@ -2878,10 +3352,16 @@ function applyTexAsync(
 	obj: "score" | "ground" | "ball",
 	cfg: ObjMatConfig,
 ): void {
-	void getTexSet(obj, cfg.tex)
+	const requestEpoch = epoch.value;
+	void getTexSet(obj, cfg.tex, cfg.texScale)
 		.then((set) => {
 			const cur = surf.mat[obj];
-			if (cur.source !== "network" || cur.tex !== set.id) return;
+			if (
+				epoch.value !== requestEpoch ||
+				cur.source !== "network" ||
+				cur.tex !== set.id ||
+				cur.texScale !== cfg.texScale
+			) return;
 			applyTextureSet(obj, set);
 		})
 		.catch((e) => {
@@ -2892,12 +3372,12 @@ function applyTexAsync(
 /** 重建符头材质（score 配置变化后）：遍历【全部】符头而非仅已点亮的前 litCount 个。
  *  原来只 loop i<litCount，暂停在开头（litCount=0）时改乐谱预设一个符头都不重建，
  *  谱线（inkMat）变了符头却不变——正是「乐谱设置只作用于部分乐谱」的根因。
- *  已点亮（i<litCount）保留当前点亮色与发光；未点亮跟随乐谱整体 inkMat。 */
+ *  实际点亮（isNoteLit）保留当前点亮色与发光；未到进度及 unlit 音符跟随 inkMat。 */
 function rebuildLitMaterials(): void {
 	const cfg = surf.mat.score;
 	const ov = overridesFor("score");
 	for (const [i, list] of targetMeshes) {
-		const isLit = i < litCount;
+		const isLit = isNoteLit(i);
 		for (const m of list) {
 			const old = m.material as THREE.MeshStandardMaterial;
 			const litColor = old.emissive.getHex();
@@ -2985,12 +3465,12 @@ function loadTexBase(id: string): Promise<TexSet> {
 function getTexSet(
 	obj: "score" | "ground" | "ball",
 	id: string,
+	scale = Math.max(0.05, surf.mat[obj].texScale || 4),
 ): Promise<TexSet> {
-	const key = `${obj}|${id}`;
+	const key = `${obj}|${id}|${scale}`;
 	let p = texObjCache.get(key);
 	if (!p) {
 		p = loadTexBase(id).then((base) => {
-			const scale = Math.max(0.05, surf.mat[obj].texScale || 4);
 			const diff = base.diff.clone();
 			const nor = base.nor.clone();
 			const rough = base.rough.clone();
@@ -3008,50 +3488,6 @@ function getTexSet(
 	return p;
 }
 
-/** 贴图字节估算（RGBA + mipmap ≈ ×1.33） */
-function texSetBytes(sets: Iterable<TexSet>): number {
-	let bytes = 0;
-	for (const set of sets) {
-		for (const tx of [set.diff, set.nor, set.rough]) {
-			const img = tx.image as { width?: number; height?: number } | null;
-			if (img?.width && img?.height) bytes += img.width * img.height * 4 * 1.33;
-		}
-	}
-	return bytes;
-}
-
-// 登记到「设置 → 缓存设置」：释放已上传显卡的网络贴图，并立即重贴当前场景
-registerCache({
-	id: "textures",
-	labelKey: "cache.textures",
-	descKey: "cache.textures.desc",
-	stats: () => ({
-		count: texBaseDone.size,
-		bytes: texSetBytes(texBaseDone.values()) + texSetBytes(texObjDone.values()),
-	}),
-	clear: () => {
-		const n = texBaseDone.size;
-		for (const set of texObjDone.values()) {
-			for (const tx of [set.diff, set.nor, set.rough]) tx.dispose();
-		}
-		texObjDone.clear();
-		for (const set of texBaseDone.values()) {
-			for (const tx of [set.diff, set.nor, set.rough]) {
-				managedTextures.delete(tx);
-				tx.dispose();
-			}
-		}
-		texBaseDone.clear();
-		texBaseCache.clear();
-		texObjCache.clear();
-		for (const obj of ["score", "ground", "ball"] as const) {
-			const cfg = surf.mat[obj];
-			if (cfg.source === "network" && cfg.tex) applyTexAsync(obj, cfg);
-		}
-		return n;
-	},
-});
-
 // ── 资源管理器：网络贴图可手动下载，全站共用 ─────────────────────
 // 分类注册已移至 ./texture-resource（shell 也会导入，保证非 3D 页能看到贴图）。
 // 这里只注入 3D 专用的 inUse / deactivate（管理 GPU 贴图生命周期）。
@@ -3067,8 +3503,7 @@ setTextureHooks({
 		const set = texBaseDone.get(id);
 		if (set) {
 			for (const tx of [set.diff, set.nor, set.rough]) {
-				managedTextures.delete(tx);
-				tx.dispose();
+				deferTexture(tx, "texture-cache");
 			}
 			texBaseDone.delete(id);
 			texBaseCache.delete(id);
@@ -3076,7 +3511,7 @@ setTextureHooks({
 		// 清理引用该 id 的对象克隆
 		for (const [key, s] of texObjDone) {
 			if (s.id === id) {
-				for (const tx of [s.diff, s.nor, s.rough]) tx.dispose();
+				for (const tx of [s.diff, s.nor, s.rough]) deferTexture(tx, "texture-cache");
 				texObjDone.delete(key);
 				texObjCache.delete(key);
 			}
@@ -3100,6 +3535,7 @@ void ensureTextureCatalog();
  * 只 dispose 材质、不 dispose 贴图（贴图由缓存统一管理、跨材质复用）。
  */
 function applyTextureSet(obj: "score" | "ground" | "ball", set: TexSet): void {
+	renderDirty = true;
 	const cfg = surf.mat[obj];
 	// 1:1 覆盖不拉伸：repeat = 平铺次数（texScale）；克隆集已按此设好，这里兜底刷新
 	const scale = Math.max(0.05, cfg.texScale || 4);
@@ -3146,8 +3582,8 @@ function applyTextureSet(obj: "score" | "ground" | "ball", set: TexSet): void {
 		for (const m of list) {
 			const mm = m.material as THREE.MeshStandardMaterial;
 			stampTexSet(mm, set);
-			// 未点亮符头底色跟墨色（按序号判定）；点亮中保持轨色（emissive 已带色，map 相乘提亮质感）
-			if (i >= litCount) mm.color.setHex(texturedInk);
+			// 未实际点亮符头底色跟墨色（含 unlit）；点亮中保持轨色（emissive 已带色，map 相乘提亮质感）
+			if (!isNoteLit(i)) mm.color.setHex(texturedInk);
 			mm.needsUpdate = true;
 		}
 	}
@@ -3229,15 +3665,6 @@ function resetCam(): void {
 }
 document.getElementById("resetCam")!.addEventListener("click", resetCam);
 
-// ←/→ 只改焦点 x（播放系统对接：进度 → focusX）
-function moveTrack(delta: number): void {
-	takeOverCamera(); // 方向键移焦点 → 接管相机
-	focusX = clamp(focusX - delta, 0, trackLength);
-	applyCam();
-	applyViewCrop(); // 视野裁剪跟随焦点，否则方向键移动后画面不更新
-	water?.setCenterX(focusX); // 水面反射中心跟随焦点
-	syncPanel();
-}
 window.addEventListener("keydown", (e) => {
 	const el = e.target as HTMLElement | null;
 	const tag = el?.tagName;
@@ -3257,10 +3684,9 @@ window.addEventListener("keydown", (e) => {
 	if (e.ctrlKey || e.metaKey || e.altKey) return;
 	// 中文输入法合成期间（拼音还没上屏）按键不该动相机
 	if (e.isComposing) return;
+	// a/w/s/d/q/e 转视角（其余 e.key 分支）；←/→ 不再移相机，交给播放条快捷键快进退
 	if (/^[adwsqe]$/i.test(e.key)) takeOverCamera();
-	if (e.key === "ArrowLeft") moveTrack(+TRACK_STEP);
-	else if (e.key === "ArrowRight") moveTrack(-TRACK_STEP);
-	else if (e.key === "a" || e.key === "A") {
+	if (e.key === "a" || e.key === "A") {
 		rotY = normAngle(rotY - 3);
 		applyCam();
 	} else if (e.key === "d" || e.key === "D") {
@@ -3455,11 +3881,30 @@ async function initVerovio(): Promise<boolean> {
 		const Module = await createVerovioModule();
 		const t = new VrvToolkitClass(Module as never);
 		vtk = t;
+		// 回退自渲染与第二/三页同排版：读 lumiscore.layout（宽度/行距/谱表间距），
+		// 缺省值与第二页一致；否则未经过第三页时第二页的宽度编辑会丢失。
+		let spacingLinear = 0.25;
+		let spacingSystem = 4;
+		let spacingStaff = 12;
+		try {
+			const l = JSON.parse(sessionStorage.getItem("lumiscore.layout") ?? "null") as {
+				spacingLinear?: unknown; spacingSystem?: unknown; spacingStaff?: unknown;
+			} | null;
+			if (l && typeof l === "object") {
+				if (typeof l.spacingLinear === "number" && Number.isFinite(l.spacingLinear)) spacingLinear = l.spacingLinear;
+				if (typeof l.spacingSystem === "number" && Number.isFinite(l.spacingSystem)) spacingSystem = l.spacingSystem;
+				if (typeof l.spacingStaff === "number" && Number.isFinite(l.spacingStaff)) spacingStaff = l.spacingStaff;
+			}
+		} catch {
+			/* 无排版数据时用默认 */
+		}
 		t.setOptions({
 			pageWidth: 1200,
 			scale: 45,
-			spacingLinear: 0.25, // 与第三页一致：回退自渲染时两页谱面完全相同
+			spacingLinear,
 			spacingNonLinear: 0.6,
+			spacingSystem,
+			spacingStaff,
 			breaks: "none",
 			footer: "none",
 			header: "none",
@@ -3472,7 +3917,7 @@ async function initVerovio(): Promise<boolean> {
 	}
 }
 
-// ── 数据：SVG 解析 → 世界坐标（照搬 3dtest） ────────────────
+// ── 数据：SVG 解析 → 世界坐标 ────────────────────────────────
 type ElKind = "open" | "fill" | "text";
 interface MappedEl {
 	kind: ElKind;
@@ -3503,7 +3948,7 @@ let allElems: MappedEl[] = [];
 const renderProg = createRenderProgress();
 const staffLineYCache = new WeakMap<Element, number>();
 // 调试钩子（验证用）
-(window as unknown as { __mideeDebug: unknown }).__mideeDebug = (limit = 200) => ({
+(window as unknown as { __lumiDebug: unknown }).__lumiDebug = (limit = 200) => ({
 	elems: allElems.map((e) => ({
 		kind: e.kind,
 		wx: Math.round(e.worldX * 100) / 100,
@@ -3569,7 +4014,7 @@ const staffLineYCache = new WeakMap<Element, number>();
 	toVisTime,
 	audioFloor,
 });
-(window as unknown as { __mideeScene: unknown }).__mideeScene = () => {
+(window as unknown as { __lumiScene: unknown }).__lumiScene = () => {
 	// 诊断：遍历整个 scene，按 x 区间过滤（定位"X 方块"真身用）
 	const out: {
 		type: string;
@@ -3605,7 +4050,7 @@ const staffLineYCache = new WeakMap<Element, number>();
 	});
 	return out.slice(0, 120);
 };
-(window as unknown as { __mideeMesh: unknown }).__mideeMesh = () => {
+(window as unknown as { __lumiMesh: unknown }).__lumiMesh = () => {
 	const out: {
 		x: number;
 		y: number;
@@ -3707,7 +4152,7 @@ function parseTransformToMatrix(s: string | null): {
 	return { a, b, c, d, e, f };
 }
 
-/** SVG path 的 d → { shapes, pts, closed }（照搬 3dtest）
+/** SVG path 的 d → { shapes, pts, closed }
  *  groupWinding=true：<text> 转来的 path（data-text-path），按 nonzero 绕向 + 点在多边形内
  *    直接在本函数挂好孔（修复中文相交笔画"田/日/中/目"误填，见下）。
  *  groupWinding=false（默认）：Verovio 原始 path（谱号/升降号/拍号等 SMuFL），每个闭合环
@@ -3835,7 +4280,7 @@ function parseD(
 				pushT(cx, cy);
 				break;
 			case "C": {
-				let c1x, c1y, c2x, c2y, ex, ey;
+				let c1x = 0, c1y = 0, c2x = 0, c2y = 0, ex = 0, ey = 0;
 				if (rel) {
 					c1x = cx + rd();
 					c1y = cy + rd();
@@ -3856,7 +4301,7 @@ function parseD(
 			}
 			case "S":
 			case "Q": {
-				let c1x, c1y, ex, ey;
+				let c1x = 0, c1y = 0, ex = 0, ey = 0;
 				if (rel) {
 					c1x = cx + rd();
 					c1y = cy + rd();
@@ -3904,7 +4349,6 @@ function parseD(
 				break;
 			}
 			case "Z":
-			case "z":
 				if (cur) {
 					cur.closed = true;
 					pushT(sx, sy);
@@ -4082,7 +4526,7 @@ function screenRect(el: Element): {
 	return { x: r.left, y: r.top, w: r.width, h: r.height };
 }
 
-// ── SVG 解析（照搬 3dtest parseScore + 谱面 y 居中） ──────────
+// ── SVG 解析（parseScore + 谱面 y 居中） ─────────────────────
 // 入口预处理：<text> → <path>（用户方案，一步到位）：文字在进入解析管线前就
 // 转成字体轮廓 path，之后与拍号/三连音数字等 SMuFL 字形走**完全同一条 fill
 // 管线**（bbox→世界映射 + fillFlip + 裁剪 + 凸起 + 材质），不再有任何 text
@@ -4830,10 +5274,19 @@ function extractRepeats(xmlStr: string): RepeatInfo[] {
 }
 
 /** 演奏事件：唯一事件源 score/midiEvents（MIDI 精确时间/音高）；无 MIDI 时才从 XML 提取 */
+let midiEventsCache: { key: string; events: PlayEvent[] } | null = null;
+function cachedMidiEvents(): PlayEvent[] {
+	const key = playbackMidiB64() ?? "";
+	if (midiEventsCache?.key === key) return midiEventsCache.events;
+	const events = parseMidiEvents(key);
+	midiEventsCache = { key, events };
+	return events;
+}
+
 function loadPlayEvents(): PlayEvent[] {
-	const evs = parseMidiEvents(playbackMidiB64());
+	const evs = cachedMidiEvents();
 	if (evs.length) return evs;
-	const xml = sessionStorage.getItem("midee.xml");
+	const xml = sessionStorage.getItem("lumiscore.xml");
 	return xml ? extractXmlEvents(xml) : [];
 }
 
@@ -4849,133 +5302,59 @@ function publishPathColors(): void {
 	});
 }
 const targetMeshes = new Map<number, THREE.Mesh[]>(); // targetIdx → 它的所有 mesh（notehead/artic 等）
-interface LitBloomBatch {
-	pathIdx: number;
-	mesh: THREE.InstancedMesh;
-	mat: THREE.MeshBasicMaterial;
-	weight: number;
-}
-const litBloomBatches: LitBloomBatch[] = [];
-let litBloomBatchOf: number[] = [];
-let litBloomGeo: THREE.CircleGeometry | null = null;
-let bloomInstancesDirty = true;
+let bloomLayersDirty = true;
 let lastBloomLitCount = 0;
-const litBloomDummy = new THREE.Object3D();
-const litBloomColor = new THREE.Color();
-const litBloomSize = new THREE.Vector3();
-let litCount = 0; // 已点亮数量（递增/递减增量更新）
+const litBloomTargets = new Map<THREE.Mesh, number>();
+let litCount = 0; // 播放进度已经越过的目标数量（不等同于实际允许点亮的数量）
+/** 第三页确认「有漏音仍继续」后选择不再点亮的 MusicXML noteId。
+ *  每次 loadLinkTracks 都从当前存档重建，旧存档缺字段时为空集。 */
+let unlitNoteIds = new Set<string>();
 
-function disposeLitBloomBatches(): void {
-	for (const b of litBloomBatches) {
-		litBloomGroup.remove(b.mesh);
-		b.mesh.dispose();
-		b.mat.dispose();
-	}
-	litBloomBatches.length = 0;
-	litBloomBatchOf = [];
-	bloomInstancesDirty = true;
+/** 该目标是否被用户明确排除点亮；无 id 的目标不受 unlit 影响。 */
+function isUnlitTarget(i: number): boolean {
+	const id = playTargets[i]?.id;
+	return !!id && unlitNoteIds.has(id);
+}
+
+/** 进度已到、点亮开关打开且用户未将该音标为不点亮。 */
+function isNoteLit(i: number): boolean {
+	return surf.litEnabled && i < litCount && !isUnlitTarget(i);
+}
+
+function resetLitBloomLayers(): void {
+	for (const mesh of litBloomTargets.keys()) mesh.layers.disable(BLOOM_LAYER);
+	litBloomTargets.clear();
+	bloomLayersDirty = true;
 	lastBloomLitCount = 0;
 }
-function rebuildLitBloomBatches(): void {
-	disposeLitBloomBatches();
-	if (!playTargets.length) return;
-	if (!litBloomGeo) litBloomGeo = new THREE.CircleGeometry(0.5, 20);
-	const counts = new Map<number, number>();
-	for (let i = 0; i < playTargets.length; i++) {
-		const pathIdx = targetPath[i] ?? -1;
-		counts.set(pathIdx, (counts.get(pathIdx) ?? 0) + 1);
-	}
-	litBloomBatchOf = new Array<number>(playTargets.length).fill(-1);
-	for (const [pathIdx, capacity] of counts) {
-		const mat = new THREE.MeshBasicMaterial({
-			color: 0xffffff,
-			transparent: true,
-			opacity: 1,
-			depthTest: false,
-			depthWrite: false,
-			blending: THREE.AdditiveBlending,
-			toneMapped: false,
-			side: THREE.DoubleSide,
-		});
-		const mesh = new THREE.InstancedMesh(litBloomGeo, mat, capacity);
-		mesh.count = 0;
-		mesh.visible = false;
-		mesh.frustumCulled = false;
-		mesh.renderOrder = 10;
-		mesh.layers.set(BLOOM_LAYER);
-		mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-		litBloomGroup.add(mesh);
-		const bi = litBloomBatches.length;
-		litBloomBatches.push({ pathIdx, mesh, mat, weight: 0 });
-		for (let i = 0; i < playTargets.length; i++) if ((targetPath[i] ?? -1) === pathIdx) litBloomBatchOf[i] = bi;
-	}
-}
-function writeLitBloomInstance(i: number, b: LitBloomBatch): boolean {
-	if (b.weight <= 0) return false;
-	const src = targetMeshes.get(i)?.[0];
-	if (!src?.geometry) return false;
-	if (!src.geometry.boundingBox) src.geometry.computeBoundingBox();
-	src.geometry.boundingBox!.getSize(litBloomSize);
-	litBloomDummy.position.copy(src.position);
-	litBloomDummy.position.z += 0.002;
-	litBloomDummy.quaternion.copy(src.quaternion);
-	litBloomDummy.scale.set(litBloomSize.x * src.scale.x, litBloomSize.y * src.scale.y, 1);
-	litBloomDummy.updateMatrix();
-	const count = b.mesh.count;
-	b.mesh.setMatrixAt(count, litBloomDummy.matrix);
-	litBloomColor.setHex(litColorFor(i)).multiplyScalar(litGlowFor(i) / b.weight);
-	b.mesh.setColorAt(count, litBloomColor);
-	b.mesh.count = count + 1;
-	b.mesh.visible = true;
-	b.mesh.instanceMatrix.needsUpdate = true;
-	if (b.mesh.instanceColor) b.mesh.instanceColor.needsUpdate = true;
-	return true;
-}
-function rebuildLitBloomInstances(): void {
-	for (const b of litBloomBatches) {
-		b.weight = 0;
-		b.mesh.count = 0;
-		b.mesh.visible = false;
-	}
-	for (let i = 0; i < litCount; i++) {
-		const b = litBloomBatches[litBloomBatchOf[i] ?? -1];
-		if (b) b.weight = Math.max(b.weight, litGlowFor(i));
-	}
-	for (let i = 0; i < litCount; i++) {
-		const b = litBloomBatches[litBloomBatchOf[i] ?? -1];
-		if (b) writeLitBloomInstance(i, b);
-	}
-	lastBloomLitCount = litCount;
-	bloomInstancesDirty = false;
-}
-function updateLitBloomInstances(): void {
-	if (!litBloomBatches.length) return;
-	if (!surf.litEnabled) {
-		for (const b of litBloomBatches) { b.mesh.count = 0; b.mesh.visible = false; b.weight = 0; }
-		lastBloomLitCount = litCount;
-		bloomInstancesDirty = false;
-		return;
-	}
-	if (bloomInstancesDirty || litCount < lastBloomLitCount) {
-		rebuildLitBloomInstances();
-		return;
-	}
-	for (let i = lastBloomLitCount; i < litCount; i++) {
-		const b = litBloomBatches[litBloomBatchOf[i] ?? -1];
-		if (!b) continue;
-		if (litGlowFor(i) > b.weight) {
-			rebuildLitBloomInstances();
-			return;
+
+function setTargetBloomLayer(targetIdx: number, enabled: boolean): void {
+	for (const mesh of targetMeshes.get(targetIdx) ?? []) {
+		if (enabled) {
+			mesh.layers.enable(BLOOM_LAYER);
+			litBloomTargets.set(mesh, targetIdx);
+		} else {
+			mesh.layers.disable(BLOOM_LAYER);
+			litBloomTargets.delete(mesh);
 		}
-		writeLitBloomInstance(i, b);
 	}
+}
+
+/** 点亮符头直接进入 Bloom 层，不再使用圆形 InstancedMesh 代理。
+ *  普通渲染位（layer 0）始终保留；关闭点亮/光效或回退进度时只关闭 Bloom 位。 */
+function updateLitBloomLayers(): void {
+	if (!bloomLayersDirty && litCount === lastBloomLitCount) return;
+	for (const targetIdx of targetMeshes.keys())
+		setTargetBloomLayer(targetIdx, isNoteLit(targetIdx) && litGlowFor(targetIdx) > 0);
 	lastBloomLitCount = litCount;
+	bloomLayersDirty = false;
 }
 
 /** 播放进度 → 点亮状态（二分定位边界，只改变化的区间）。
  *  边界定位改成从上次边界 litCount 继续扫（playTargets 按 time 升序），只在进度
  *  回退（seek）时从 0 重扫——消除播放中每帧 O(litCount) 的全量线性扫描。 */
 function setLitProgress(t: number): void {
+	renderDirty = true;
 	// DIAG-TEMP 诊断锁定点亮数时跳过每帧重置，定位后删除
 	if ((globalThis as unknown as { __diagLitLock?: boolean }).__diagLitLock) return;
 	let k = litCount;
@@ -4987,8 +5366,10 @@ function setLitProgress(t: number): void {
 	if (k === litCount) return;
 	const from = Math.min(k, litCount);
 	const to = Math.max(k, litCount);
+	// 先同步进度边界：isNoteLit 只过滤视觉状态，不改变 k / litCount 的推进。
+	litCount = k;
 	for (let i = from; i < to; i++) {
-		const on = surf.litEnabled && i < k;
+		const on = isNoteLit(i);
 		for (const m of targetMeshes.get(i) ?? []) {
 			const mm = m.material as THREE.MeshStandardMaterial;
 			if (on) {
@@ -5007,15 +5388,15 @@ function setLitProgress(t: number): void {
 			}
 		}
 	}
-	litCount = k;
-	updateLitBloomInstances();
+	updateLitBloomLayers();
 }
 function refreshLitBloomLayers(): void {
-	bloomInstancesDirty = true;
-	for (const list of targetMeshes.values()) for (const m of list) m.layers.disable(BLOOM_LAYER);
-	updateLitBloomInstances();
+	renderDirty = true;
+	bloomLayersDirty = true;
+	updateLitBloomLayers();
 }
 function resetLit(): void {
+	renderDirty = true;
 	// DIAG-TEMP 诊断锁定点亮数时跳过，定位后删除
 	if ((globalThis as unknown as { __diagLitLock?: boolean }).__diagLitLock) return;
 	clearImpacts(); // 点亮重置 = 撞击（短闪列表 + 圆晕）一并清空
@@ -5036,7 +5417,7 @@ function resetLit(): void {
 		if (sh) sh.uniforms.uLitX.value = -1e9;
 	}
 	litCount = 0;
-	updateLitBloomInstances();
+	updateLitBloomLayers();
 }
 
 // ── 时间轴一致性：time 必须随画面 x 单调（残余音符 / 轨迹断裂的结构性根因） ──
@@ -5171,6 +5552,8 @@ function recomputeTimeline(): void {
 	if (ballTracks.length) initBalls(); // 用修正后的 time 重建球轨段（ta/tb）
 	clearAllTrailHist();
 	relightToCurrent();
+	derivedDirty = true;
+	queueSpecCommit("timeline");
 }
 
 
@@ -5204,8 +5587,8 @@ function bindTargetTimes(): void {
 	// timemap —— 那是第二时间源，网格对不上时会整段跑偏，正是「第五页球到端点
 	// 与点亮/音乐对不齐」的根因。现在改成逐个头绑，绑得上的全绑。
 	const headTime = new Map<string, number>();
-	const xml = sessionStorage.getItem("midee.xml") ?? "";
-	const midiEvs = parseMidiEvents(playbackMidiB64());
+	const xml = sessionStorage.getItem("lumiscore.xml") ?? "";
+	const midiEvs = cachedMidiEvents();
 	musicDuration = midiEvs.reduce((end, e) => Math.max(end, e.time + e.dur), 0);
 	const soundingHeads = xml
 		? parseXmlHeads(xml).filter(
@@ -5370,8 +5753,20 @@ function litColorFor(i: number): number {
 }
 /** 重刷当前进度已点亮的音符颜色（主题/模式/自定义色改变时；未点亮的保持黑） */
 function refreshLitColors(): void {
-	bloomInstancesDirty = true;
+	if (surf.renderMode === "toon") toonMaterials.restore(scene);
+	if (derivedScore) invalidateImpactEventCache(derivedScore);
+	bloomLayersDirty = true;
 	for (let i = 0; i < litCount; i++) {
+		if (!isNoteLit(i)) {
+			// 主题/路径色刷新不能把 unlit 等未实际点亮的音符重新点亮。
+			for (const m of targetMeshes.get(i) ?? []) {
+				const mm = m.material as THREE.MeshStandardMaterial;
+				mm.color.copy(inkMat.color);
+				mm.emissive.copy(inkMat.emissive);
+				mm.emissiveIntensity = inkMat.emissiveIntensity;
+			}
+			continue;
+		}
 		const color = litColorFor(i);
 		const b = litBrightFor(i);
 		for (const m of targetMeshes.get(i) ?? []) {
@@ -5381,7 +5776,7 @@ function refreshLitColors(): void {
 			mm.emissiveIntensity = b;
 		}
 	}
-	updateLitBloomInstances();
+	updateLitBloomLayers();
 }
 /** 预设点亮主题 → 音轨颜色表（音轨面板同步刷新）。key="auto" 跟随站点主题。 */
 function applyLitTheme(key: string): void {
@@ -5396,21 +5791,8 @@ function applyLitTheme(key: string): void {
 	updateBallMaterials(); // 小球表面色 / 轨迹光晕（pathDefaultColors 变了要等价重刷）
 	refreshLitColors(); // 符头
 	refreshElemColors(); // 连音线/圆滑线/指法/和弦标记/歌词 overlay（漏刷会让它们停在旧主题色，与符头不一致）
+	applyGuideStyles(); // 轨迹线默认「跟随路径色」，也要随主题色阶一起换
 	publishPathColors();
-}
-
-/** 首帧后弹出「第三页自定义路径色」同步弹窗：theme=auto 且检测到自定义时由
- *  loadLinkTracks 置位。关闭未选择 = 按「同步」（保持现状）处理。 */
-async function maybePromptSyncPaths(): Promise<void> {
-	if (!pendingSyncPaths || BENCH) return;
-	pendingSyncPaths = false;
-	const ok = await confirmDialog({
-		title: t("p4.syncPaths.title"),
-		message: t("p4.syncPaths.body"),
-		confirmText: t("p4.syncPaths.reset"),
-		cancelText: t("p4.syncPaths.sync"),
-	});
-	if (ok) applyLitTheme("auto"); // 恢复默认：重算 ramp、清覆盖、重刷
 }
 
 // ── 小球轨迹系统（每轨一主球 + 和弦并行球） ───────────────────────
@@ -5521,10 +5903,10 @@ let targetPaths: number[][] = [];
 // 单位）：第三页拖竖线、本页「路径」页拖滑轨，写的都是同一个数。
 let axisLead = Math.max(0.1, surf.flightMs / 1000);
 let axisTail = axisLead;
-/** 从 sessionStorage midee.links 读第三页的首尾偏移（无数据/旧格式用本页默认） */
+/** 从 sessionStorage lumiscore.links 读第三页的首尾偏移（无数据/旧格式用本页默认） */
 function readOffsets(): void {
 	try {
-		const raw = sessionStorage.getItem("midee.links");
+		const raw = sessionStorage.getItem("lumiscore.links");
 		if (!raw) return;
 		const o = JSON.parse(raw) as {
 			offStart?: number;
@@ -5548,18 +5930,19 @@ function readOffsets(): void {
 /** 把首尾偏移/首尾线距离写回第三页 store（只合并这几个字段，不动 paths/removed） */
 function writeOffsets(lead?: number, tail?: number): void {
 	try {
-		const raw = sessionStorage.getItem("midee.links");
+		const raw = sessionStorage.getItem("lumiscore.links");
 		const o = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 		if (lead !== undefined) o.offStart = lead;
 		if (tail !== undefined) o.offEnd = tail;
 		o.termStartGap = surf.termLeadGap;
 		o.termEndGap = surf.termTailGap;
-		sessionStorage.setItem("midee.links", JSON.stringify(o));
+		sessionStorage.setItem("lumiscore.links", JSON.stringify(o));
 	} catch {
 		/* 写不进就只在本地生效 */
 	}
 }
 let ballEnded = false; // 播放自然结束 → 球跳终点线并保持；重新播放/手动停止时重置
+let ballEndAudioClock = 0;
 const TERM_GAP_DEF = 90; // 默认起终点线「远离乐谱距离」（SVG 用户单位，=第三页 TERM_MARGIN）
 /** 起点/终点线「远离乐谱距离」（内部单位）：吃面板滑轨，与第三页竖线拖拽同一份数据。
  *  所有轨共用同一条竖线（下面的归一保证这一点）。 */
@@ -5601,14 +5984,25 @@ function setAxisLead(v: number): void {
 	axisLead = Math.min(5, Math.max(0.1, v));
 	surf.flightMs = Math.round(axisLead * 1000);
 	writeOffsets(axisLead);
+	queueSpecCommit("axis-lead");
 	scheduleTrackRebuild();
 }
 /** 尾偏移量（=第三页 offEnd）：所有尾球用这么久同时抵达终点线 */
 function setAxisTail(v: number): void {
 	axisTail = Math.min(5, Math.max(0.1, v));
 	writeOffsets(undefined, axisTail);
+	queueSpecCommit("axis-tail");
 	scheduleTrackRebuild();
 }
+
+editor = new TransactionalEditor(makeProjectSpec(), {
+	invalidate: () => { derivedDirty = true; },
+});
+editor.subscribe((_spec, tags) => {
+	derivedDirty = true;
+	renderDirty = true;
+	if (tags.includes("layout")) epoch.bump("spec-layout", "content");
+});
 /** 读回第三页的值之后，把首尾偏移量刷进顶栏下拉里的滑轨/数字框 */
 function syncAxisInputs(): void {
 	for (const [el, v] of [
@@ -5625,12 +6019,13 @@ function syncAxisInputs(): void {
 // 每个球一条 Points 拖尾：沿播放时间轴等间隔采样，越旧越淡。
 // 谱面是白底，不能用加色混合（彩色加到白上会变白消失），故用自定义
 // ShaderMaterial：per-vertex 颜色 + alpha，圆形软边点，普通 alpha 混合。
-const TRAIL_MAX_SEC = 2.0; // 滑杆 200% 时的最长拖尾时长（照搬测试台滑块上限 2s）
-const TRAIL_REF_SEC = 0.8; // 滑杆 100% 对应的拖尾时长（照搬测试台默认 0.8s）
+const TRAIL_MAX_PCT = 500; // 原 200% 上限提高 2.5 倍
+const TRAIL_MAX_SEC = 4.0; // 500% × 0.8s；容量仍有硬上限，避免无限增长
+const TRAIL_REF_SEC = 0.8; // 100% 对应 0.8s
 const TRAIL_SAMPLE_DT = 0.012; // 采样间隔（播放时间轴秒）：短抛物线也要有足够环数，否则拖尾成多边形
-const TRAIL_KEY = "midee.trailPct";
+const TRAIL_KEY = "lumiscore.trailPct";
 const TRAIL_PCT_MIN = 0;
-const TRAIL_PCT_MAX = 200;
+const TRAIL_PCT_MAX = TRAIL_MAX_PCT;
 // 恢复上次拖尾长度偏好（拖尾长度/强度由 3D 设置悬浮窗控制）
 try {
 	// 注意：Number(null) 和 Number("") 都是 0（不是 NaN），必须用 parseFloat 让空值返回 NaN
@@ -5643,6 +6038,9 @@ try {
 const TRAIL_CAPACITY = Math.ceil(TRAIL_MAX_SEC / TRAIL_SAMPLE_DT) + 2;
 const trailGroup = new THREE.Group();
 world.add(trailGroup);
+const toonOutlines = new ToonOutlineLayer();
+world.add(toonOutlines.group);
+const toonMaterials = new ToonMaterialOverride();
 
 /** 拖尾采样点回收池：hist.shift()/清空时把对象还回来，热路径不再产生垃圾 */
 const histPool: HistPt[] = [];
@@ -5653,64 +6051,40 @@ function recycleHist(list: HistPt[]): void {
 	for (const h of list) if (histPool.length < TRAIL_CAPACITY * 8) histPool.push(h);
 	list.length = 0;
 }
-/** 丢掉最老的环（回收对象，不产生临时数组） */
-function dropOldest(hist: HistPt[]): void {
-	const h = hist.shift();
-	if (h && histPool.length < TRAIL_CAPACITY * 8) histPool.push(h);
-}
 interface HistPt {
 	t: number;
 	p: THREE.Vector3;
 }
-/** 按固定时间间隔补点：低帧率时也在两点之间插值，拖尾不会只剩几节折线。 */
-function sampleHist(hist: HistPt[], time: number, pos: THREE.Vector3): void {
-	const last = hist.length ? hist[hist.length - 1]! : null;
-	if (!last) {
-		const h = takeHist();
-		h.t = time;
-		h.p.copy(pos);
-		hist.push(h);
-		return;
-	}
-	const dt = time - last.t;
-	if (dt <= 0) return;
-	if (dt < TRAIL_SAMPLE_DT) {
-		last.t = time;
-		last.p.copy(pos);
-		return;
-	}
-	const count = Math.min(TRAIL_CAPACITY - 1, Math.ceil(dt / TRAIL_SAMPLE_DT));
-	for (let k = 1; k <= count; k++) {
-		const h = takeHist();
-		const a = k / count;
-		h.t = last.t + dt * a;
-		h.p.lerpVectors(last.p, pos, a);
-		hist.push(h);
-	}
-	while (hist.length > TRAIL_CAPACITY) dropOldest(hist);
-}
-
 // 拖尾（照搬测试台：水滴形变截面 3D 管道——头大尾尖，实体网格）
 const TRAIL_RADIAL_SEGS = 24; // 横截面圆分段（14 段在球缩小后能看出一棱一棱的）
+const TRAIL_COS = Float32Array.from({ length: TRAIL_RADIAL_SEGS }, (_, k) =>
+	Math.cos((k / TRAIL_RADIAL_SEGS) * Math.PI * 2),
+);
+const TRAIL_SIN = Float32Array.from({ length: TRAIL_RADIAL_SEGS }, (_, k) =>
+	Math.sin((k / TRAIL_RADIAL_SEGS) * Math.PI * 2),
+);
 const TRAIL_TAPER_POWER = 1.6; // 锥度：越大尾越尖
-const TRAIL_JOIN_MAX_DIST = 2.0; // 段间拖尾继承的最大落点间距（世界单位）——音符连续时新段球接过前段拖尾，整条不断节
-const trailColorObj = new THREE.Color();
 const trailResolution = new THREE.Vector2(
 	window.innerWidth,
 	window.innerHeight,
 );
+type BallMaterial = THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
 interface TrailObj {
 	mesh: THREE.Mesh;
 	geo: THREE.BufferGeometry;
-	mat: THREE.MeshBasicMaterial;
+	/** 与所属小球共享同一材质引用；Toon 覆盖和材质重建也随球同步。 */
+	mat: BallMaterial;
 }
+const kernelTrailTargets = new Map<string, { trail: TrailObj; hist: HistPt[] }>();
 
 /** 为一个球创建水滴形拖尾管道（固定容量，drawRange 裁剪） */
-function makeTrail(): TrailObj {
+function makeTrail(mat: BallMaterial): TrailObj {
 	const capacity = TRAIL_CAPACITY;
 	const verts = new Float32Array(capacity * TRAIL_RADIAL_SEGS * 3);
+	const normals = new Float32Array(capacity * TRAIL_RADIAL_SEGS * 3);
 	const geo = new THREE.BufferGeometry();
 	geo.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+	geo.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
 	// 索引一次构建：相邻两圈之间三角化
 	const idx: number[] = [];
 	for (let i = 0; i < capacity - 1; i++) {
@@ -5724,12 +6098,6 @@ function makeTrail(): TrailObj {
 	}
 	geo.setIndex(idx);
 	geo.setDrawRange(0, 0);
-	const mat = new THREE.MeshBasicMaterial({
-		color: 0xffffff,
-		transparent: true,
-		opacity: Math.min(1, Math.max(0, surf.trailAlpha)),
-		// 实体 3D 管道；透明度由「透明度」滑杆控制
-	});
 	const mesh = new THREE.Mesh(geo, mat);
 	mesh.visible = false;
 	mesh.frustumCulled = false;
@@ -5743,8 +6111,8 @@ function disposeTrails(): void {
 	while (trailGroup.children.length) {
 		const mesh = trailGroup.children[0] as THREE.Mesh;
 		trailGroup.remove(mesh);
-		mesh.geometry.dispose();
-		(mesh.material as THREE.Material).dispose();
+		deferGeometry(mesh.geometry, "trail-geometry");
+		// 材质归球所有并由 ballGroup 统一释放；拖尾只共享引用，不能重复 dispose。
 	}
 }
 
@@ -5754,10 +6122,13 @@ const _tTan = new THREE.Vector3();
 const _tRight = new THREE.Vector3();
 const _tUp2 = new THREE.Vector3();
 const _tBent = new THREE.Vector3();
+const _tHead = new THREE.Vector3();
 // 环心暂存（预分配，逐帧只覆写有效前缀，不 new）
 const _ringX = new Float32Array(TRAIL_CAPACITY);
 const _ringY = new Float32Array(TRAIL_CAPACITY);
 const _ringZ = new Float32Array(TRAIL_CAPACITY);
+const _ringDist = new Float32Array(TRAIL_CAPACITY);
+const _ringRadius = new Float32Array(TRAIL_CAPACITY);
 
 /** 会合处折回参数（方案一）：副球并回主球后，拖尾不截断，而是按「点龄」把每一环
  *  逐步折到主球同一时刻的位置上 —— 折完的那一段与主球拖尾完全重合，就不再画。 */
@@ -5768,13 +6139,13 @@ interface TrailBend {
 }
 const _bend: TrailBend = { bt: null as unknown as BallTrack, joinT: 0, now: 0 };
 
-/** 主球在任意时刻的位置：按时间选段 + 弧长参数二分重算，不遍历主球历史数组 */
+/** 主球在任意时刻的位置：按时间选段，沿用实时球的水平匀速参数，不遍历主球历史数组 */
 function mainBallPosAt(bt: BallTrack, sp: SplitState, time: number, out: THREE.Vector3): void {
 	const s4 = bt.segs[sp.mainSeg2];
 	const s = (s4 && time >= s4.ta ? s4 : bt.segs[sp.mainSeg])!;
-	const dist = Math.hypot(s.bx - s.ax, s.by - s.ay);
-	const par = Math.min(1, Math.max(0, (time - s.ta) / Math.max(1e-6, s.tb - s.ta)));
-	const u = arcParamAt(segArc(s, dist), par);
+	const dist = s.dist ??= Math.hypot(s.bx - s.ax, s.by - s.ay);
+	const par = Math.min(1, Math.max(0, (time - s.ta) / (s.span ??= Math.max(1e-6, s.tb - s.ta))));
+	const u = par;
 	out.set(
 		s.ax + (s.bx - s.ax) * u,
 		s.ay + (s.by - s.ay) * u,
@@ -5787,8 +6158,6 @@ function renderTrailPipe(
 	hist: HistPt[],
 	headR: number,
 	headScale: number,
-	followColor: THREE.Color | null,
-	fallbackColor: number,
 	bend?: TrailBend,
 ): void {
 	const n = hist.length;
@@ -5796,11 +6165,7 @@ function renderTrailPipe(
 		trail.mesh.visible = false;
 		return;
 	}
-	// 拖尾颜色：跟随小球色（测试页同款）或自定义；强度同时控制亮度与透明度
-	if (followColor) trail.mat.color.copy(followColor);
-	else trail.mat.color.copy(trailColorObj.setHex(fallbackColor));
-	trail.mat.color.multiplyScalar(Math.max(0, surf.trailIntensity));
-	trail.mat.opacity = Math.min(1, Math.max(0, surf.trailAlpha));
+	// 材质引用由所属球共享：颜色、亮度、透明度、预设与 Toon 效果均无需在此复制。
 
 	// hist 按 t 升序 ⇒ 点龄 a=joinT-t 降序 ⇒ "已折完"总是靠头的一段后缀，二分找分界
 	let rings = n;
@@ -5840,12 +6205,58 @@ function renderTrailPipe(
 		_ringY[j] = y;
 		_ringZ[j] = z;
 	}
+	_ringDist[rings - 1] = 0;
+	for (let j = rings - 2; j >= 0; j--) {
+		const dx = _ringX[j + 1]! - _ringX[j]!;
+		const dy = _ringY[j + 1]! - _ringY[j]!;
+		const dz = _ringZ[j + 1]! - _ringZ[j]!;
+		_ringDist[j] = _ringDist[j + 1]! + Math.sqrt(dx * dx + dy * dy + dz * dz);
+	}
 
 	// ──  横截面：平行输运 ──
 	// 每环 cross(切线, 固定参考轴) 在切线转向参考轴时会退化（叉积→0，归一化出 NaN/翻转），
 	// 这就是原来一棱一棱和折痕的来源；改成把上一环的 right 投到新切平面上连续搬运。
 	const posAttr = trail.geo.attributes.position as THREE.BufferAttribute;
-	for (let j = 0; j < rings; j++) {
+	const normalAttr = trail.geo.attributes.normal as THREE.BufferAttribute;
+	const Rh = headR * headScale;
+	const pathLen = _ringDist[0] ?? 0;
+	// 普通拖尾：只有轨迹伸出球外才需要绘制。切点 x0=R²/L；
+	// 锥率 m=R/√(L²-R²)，在该点与球面截面的半径和导数一致。
+	const tangentDist = (Rh * Rh) / Math.max(pathLen, 1e-6);
+	const coneSlope = pathLen > Rh ? Rh / Math.sqrt(Math.max(1e-12, pathLen * pathLen - Rh * Rh)) : 0;
+	const hasBallHead = !bend && headScale >= 0.999999;
+	let contactIndex = rings - 1;
+	let frameRings = rings;
+	if (hasBallHead) {
+		if (rings < 3 || pathLen <= Rh) {
+			trail.mesh.visible = false;
+			return;
+		}
+		let firstInside = -1;
+		for (let j = 0; j < rings; j++) {
+			if (_ringDist[j]! < tangentDist) { firstInside = j; break; }
+		}
+		contactIndex = firstInside > 0 ? firstInside - 1 : rings - 1;
+		// 接触环之前至少还要有一个环，否则形成不了可见锥面。
+		if (contactIndex < 1) {
+			trail.mesh.visible = false;
+			return;
+		}
+		frameRings = contactIndex + 1;
+
+		// 用当前头部切线把接触圆精确放到球面上，而不是落在相邻两个历史采样点之间。
+		const head = rings - 1;
+		_tHead.set(_ringX[head]! - _ringX[head - 1]!, _ringY[head]! - _ringY[head - 1]!, _ringZ[head]! - _ringZ[head - 1]!);
+		if (_tHead.lengthSq() < 1e-12) _tHead.set(_ringX[head - 1]! - _ringX[head - 2]!, _ringY[head - 1]! - _ringY[head - 2]!, _ringZ[head - 1]! - _ringZ[head - 2]!);
+		if (_tHead.lengthSq() > 1e-12) _tHead.normalize();
+		else _tHead.set(1, 0, 0);
+		_ringX[contactIndex] = _ringX[head]! - _tHead.x * tangentDist;
+		_ringY[contactIndex] = _ringY[head]! - _tHead.y * tangentDist;
+		_ringZ[contactIndex] = _ringZ[head]! - _tHead.z * tangentDist;
+		_ringDist[contactIndex] = tangentDist;
+		// 更老环的累计路径长度保持不变；contact 的微小位置修正不重算整段参数。
+	}
+	for (let j = 0; j < frameRings; j++) {
 		const i0 = j === 0 ? 0 : j - 1;
 		const i1 = j === rings - 1 ? rings - 1 : j + 1;
 		_tTan.set(
@@ -5854,6 +6265,7 @@ function renderTrailPipe(
 			_ringZ[i1]! - _ringZ[i0]!,
 		);
 		if (_tTan.lengthSq() > 1e-12) _tTan.normalize(); // 重合点（暂停/折回末端）沿用上一环切线
+		if (hasBallHead && j === contactIndex) _tTan.copy(_tHead);
 		if (j === 0) {
 			_tRight.crossVectors(_tTan, _tUp);
 			if (_tRight.lengthSq() < 1e-8) _tRight.set(1, 0, 0);
@@ -5864,42 +6276,52 @@ function renderTrailPipe(
 			_tRight.normalize();
 		}
 		_tUp2.crossVectors(_tRight, _tTan).normalize();
-		const t = j / (n - 1); // 0=尾，1=头（按原始环数归一，折完掉点不再改变轮廓形状）
-		const taper = headR * Math.pow(t, TRAIL_TAPER_POWER);
-		// 头几环贴球轮廓：管道半径取「锥度」与「球在该环平面的截面」的较大值，
-		// 于是拖尾是从球体表面连续长出来的水滴，而不是比球细一截的管子。
-		let d = 0;
-		for (let k = j + 1; k < rings; k++) {
-			const dx = _ringX[k]! - _ringX[k - 1]!;
-			const dy = _ringY[k]! - _ringY[k - 1]!;
-			const dz = _ringZ[k]! - _ringZ[k - 1]!;
-			d += Math.sqrt(dx * dx + dy * dy + dz * dz);
-			if (d > headR) break;
+		const d = _ringDist[j]!; // 距最新球头的向后路径长度
+		let r: number;
+		let drds: number; // dr/ds，s 从尾指向头；用于解析法线
+		if (!hasBallHead) {
+			// 折回态或球已消失的衰退段没有完整球头，保留原锥度与主拖尾对接。
+			const t = j / (n - 1); // 0=尾，1=头（按原始环数归一，折完掉点不改轮廓）
+			r = Math.max(0.001, Rh * Math.pow(t, TRAIL_TAPER_POWER));
+			const segLen = j > 0 ? Math.max(1e-6, _ringDist[j - 1]! - _ringDist[j]!) : 1;
+			drds = j > 0 ? (r - _ringRadius[j - 1]!) / segLen : 0;
+		} else {
+			// 直锥从历史尾尖延伸到球面切点。切点处 r=R√(1-(R/L)²)，
+			// 且 dr/ds=R/√(L²-R²)，与球面截面的半径和导数完全相同。
+			r = Math.max(0.001, coneSlope * (pathLen - d));
+			drds = coneSlope;
 		}
-		const Rh = headR * headScale;
-		// 折回态下画出来的末端不是球头（头环已经并进主拖尾），不能再按球轮廓撑一个整圆
-		// 截面，否则会鼓出一块；那里只让锥度接管，半径自然和主拖尾对齐。
-		const sph =
-			bend || d >= Rh ? 0 : Math.sqrt(Math.max(0, Rh * Rh - d * d));
-		const r = Math.max(0.001, Math.max(sph, taper * headScale));
+		_ringRadius[j] = r;
 		for (let k = 0; k < TRAIL_RADIAL_SEGS; k++) {
-			const ang = (k / TRAIL_RADIAL_SEGS) * Math.PI * 2;
-			const ox = Math.cos(ang) * r;
-			const oy = Math.sin(ang) * r;
+			const cx = TRAIL_COS[k]!;
+			const sy = TRAIL_SIN[k]!;
+			const ox = cx * r;
+			const oy = sy * r;
+			const vi = j * TRAIL_RADIAL_SEGS + k;
 			posAttr.setXYZ(
-				j * TRAIL_RADIAL_SEGS + k,
+				vi,
 				_ringX[j]! + _tRight.x * ox + _tUp2.x * oy,
 				_ringY[j]! + _tRight.y * ox + _tUp2.y * oy,
 				_ringZ[j]! + _tRight.z * ox + _tUp2.z * oy,
 			);
+			// 圆锥/球面的法线 = 径向方向 - 半径沿前进方向的变化率 × 切线。
+			// 只写法线而不依赖 computeVertexNormals，避免每帧遍历全部三角形。
+			const nx = _tRight.x * cx + _tUp2.x * sy - _tTan.x * drds;
+			const ny = _tRight.y * cx + _tUp2.y * sy - _tTan.y * drds;
+			const nz = _tRight.z * cx + _tUp2.z * sy - _tTan.z * drds;
+			const inv = 1 / Math.max(1e-8, Math.hypot(nx, ny, nz));
+			normalAttr.setXYZ(vi, nx * inv, ny * inv, nz * inv);
 		}
 	}
 	posAttr.needsUpdate = true;
-	trail.geo.setDrawRange(0, (rings - 1) * TRAIL_RADIAL_SEGS * 6);
+	normalAttr.needsUpdate = true;
+	const visibleRings = hasBallHead ? contactIndex + 1 : rings;
+	trail.geo.setDrawRange(0, (visibleRings - 1) * TRAIL_RADIAL_SEGS * 6);
 	trail.mesh.visible = true;
 }
 
 function clearAllTrailHist(): void {
+	renderDirty = true;
 	clearImpacts(); // seek/重定位与拖尾同源清空：撞击短闪与圆晕一并清掉
 	followBallRef = null;
 	for (const bt0 of ballTracks) {
@@ -5930,160 +6352,10 @@ function clearAllTrailHist(): void {
 	}
 }
 
-let prevTrailT: number | null = null;
-
-/** 每帧：记录可见球的历史位置，按当前拖尾时长重画水滴管道（照搬测试页逻辑） */
-function updateTrails(time: number, active: boolean, frozen = false): void {
-	// 跳转/切歌 → 旧轨迹会横穿画面，直接清空。前向大跳由 animate 的 1.5s 闸门处理，
-	// 这里只兜底回退，避免低帧率把刚触发的圆晕/火花当 seek 清掉。
-	if (prevTrailT !== null && time < prevTrailT - 0.05) {
-		clearAllTrailHist();
-	}
-	prevTrailT = time;
-	// 照搬测试台"暂停冻结"：paused 时 tick 直接 return，拖尾不采样、不老化、不裁剪，
-	// 原地保留（测试台暂停尾巴还在，主项目此前暂停态仍走老化路径 → 尾巴消失）
-	if (frozen) return;
-	for (const bt0 of ballTracks) {
-		// 拖尾时长逐路径一份（照搬测试页滑块：0~2s，默认 0.8）
-		const sec = (effNum("trailPct", bt0.pathIdx) / 100) * TRAIL_REF_SEC;
-		// 水滴头部半径 = 该路径的球半径（照搬测试台 headR=BALL_RADIUS*scale；大小逐路径一份）
-		const headR = ballRadiusOf(bt0.pathIdx);
-		for (let bi = 0; bi < bt0.pool.length; bi++) {
-			const ball = bt0.pool[bi]!;
-			const hist = ball.userData.hist as HistPt[] | undefined;
-			const trail = ball.userData.trail as TrailObj | undefined;
-			if (!hist || !trail) continue;
-			if (!ball.visible && hist.length === 0) {
-				trail.mesh.visible = false;
-				continue;
-			}
-			if (!active || sec <= 0.001) {
-				recycleHist(hist);
-				trail.mesh.visible = false;
-				continue;
-			}
-			// 采样按绝对时间间隔（见 sampleHist）：帧率变了环距不变，拖尾长度也不会随帧率缩水
-			let headScale = 1;
-			if (ball.visible) {
-				// 段间拖尾继承（照搬测试台"单球连续拖尾"）：新段球第一帧把前一段球的
-				// 采样接过来，音符连续时整条路径的拖尾不断节（原来每段独立重长 = 一节一节）
-				if (hist.length === 0) {
-					// 上游段按节点身份查（prevSeg），不再只看 pool[bi-1]：head 段原先追加在
-					// 数组尾，和它自己的第一条 edge 永不相邻，起点线→首音那一段拖尾必断
-					const pi = bt0.prevSeg[bi] ?? -1;
-					const prev = pi >= 0 ? bt0.pool[pi] : null;
-					const ph = prev?.userData.hist as HistPt[] | undefined;
-					if (ph && ph.length > 0) {
-						const lastP = ph[ph.length - 1]!.p;
-						if (lastP.distanceTo(ball.position) < TRAIL_JOIN_MAX_DIST) {
-							for (const h of ph) hist.push(h);
-							ph.length = 0; // 移交后前段不再渲染自己的拖尾
-							const pt = prev!.userData.trail as TrailObj | undefined;
-							if (pt) pt.mesh.visible = false;
-						}
-					}
-				}
-				sampleHist(hist, time, ball.position);
-			} else {
-				// 球 hidden：不采样，headR 按剩余寿命整体缩小消失（测试页 pos=null 逻辑）
-				if (hist.length > 0) {
-					const age = time - hist[hist.length - 1]!.t; // 头部（最新采样）已存在时间（照搬测试台 times[0]=头部）
-					const remain = Math.max(0, 1 - age / Math.max(sec, 1e-6));
-					headScale = remain;
-				}
-			}
-			// 按时间窗口裁剪旧点
-			const cutoff = time - sec;
-			while (hist.length > 1 && hist[0]!.t < cutoff) dropOldest(hist);
-			const n = hist.length;
-			if (n < 2 || headScale < 0.01) {
-				// 注意：n<2 时不能清空 hist（测试页同款）——每帧只采到 1 个点，
-				// 清了就永远凑不齐 2 个点，拖尾永远画不出来（自我死锁）
-				trail.mesh.visible = false;
-				continue;
-			}
-			// 水滴管道渲染（公共函数，测试台副球同款）
-			renderTrailPipe(
-				trail,
-				hist,
-				headR,
-				headScale,
-				surf.trailFollowBall
-					? (ball.material as THREE.MeshStandardMaterial).color
-					: null,
-				surf.trailColor,
-			);
-		}
-	}
-	// ── 副球拖尾：分裂期正常采样；会合后不截断，按点龄把管道折回主球路径（方案一） ──
-	for (const bt0 of ballTracks) {
-		const sp = bt0.split;
-		if (!sp) continue;
-		const sec = (effNum("trailPct", bt0.pathIdx) / 100) * TRAIL_REF_SEC;
-		const headR = ballRadiusOf(bt0.pathIdx);
-		if (!active || sec <= 0.001) {
-			if (sp.histB.length) recycleHist(sp.histB);
-			sp.trailB.mesh.visible = false;
-			sp.joinT = -1;
-			continue;
-		}
-		let bend: TrailBend | undefined;
-		if (sp.splitBall.visible) {
-			sampleHist(sp.histB, time, sp.splitBall.position);
-		} else if (sp.histB.length > 0 && sp.joinT >= 0) {
-			// 全部环都已折完（最老一环的点龄也追平了）→ 整条交给主球拖尾，副球管收工
-			if (time - sp.joinT >= sp.joinT - sp.histB[0]!.t) {
-				recycleHist(sp.histB);
-				sp.joinT = -1;
-				sp.trailB.mesh.visible = false;
-				continue;
-			}
-			_bend.bt = bt0;
-			_bend.joinT = sp.joinT;
-			_bend.now = time;
-			bend = _bend;
-		} else if (sp.histB.length > 0) {
-			// 没记录到合并时刻（seek/重建后落入）：退回老逻辑，按剩余寿命整体收缩消失
-			const age = time - sp.histB[sp.histB.length - 1]!.t;
-			renderTrailPipe(
-				sp.trailB,
-				sp.histB,
-				headR,
-				Math.max(0, 1 - age / Math.max(sec, 1e-6)),
-				surf.trailFollowBall
-					? (sp.splitBall.material as THREE.MeshStandardMaterial).color
-					: null,
-				surf.trailColor,
-			);
-			continue;
-		}
-		// 按时间窗口裁剪旧点
-		const cutoff = time - sec;
-		while (sp.histB.length > 1 && sp.histB[0]!.t < cutoff) dropOldest(sp.histB);
-		renderTrailPipe(
-			sp.trailB,
-			sp.histB,
-			headR,
-			1,
-			surf.trailFollowBall
-				? (sp.splitBall.material as THREE.MeshStandardMaterial).color
-				: null,
-			surf.trailColor,
-			bend,
-		);
-	}
-}
-
 // ── 撞击特效（短闪 + 高斯软边圆晕）：小球落到符头点亮瞬间触发 ──
 // 短闪：落点符头材质色向白 lerp（0.18s 衰减）；圆晕：池化平面 + shader 画高斯软边环带
 // （照搬测试台 RING shader，火花/粒子不做）。两者都跟随该音的点亮色 litColorFor。
-const IMPACT_FLASH_DUR = 0.18; // 短闪时长（秒）
-const IMPACT_FLASH_MAX = 16; // 撞击中列表上限，超了挤最老
-interface ImpactFlash {
-	targetIdx: number; // playTarget 下标
-	t: number; // 已进行时间（秒）
-}
-const impactFlashes: ImpactFlash[] = [];
+const IMPACT_FLASH_DUR = 0.18; // 内核撞击短闪时长（秒）
 
 const RING_VS = /* glsl */ `
 	varying vec2 vLocal;
@@ -6158,9 +6430,7 @@ for (let ri = 0; ri < 8; ri++) {
 const SPARK_MAX = 360;
 const sparkPos = new Float32Array(SPARK_MAX * 3);
 const sparkCol = new Float32Array(SPARK_MAX * 3);
-const sparkVel = new Float32Array(SPARK_MAX * 3);
 const sparkLife = new Float32Array(SPARK_MAX);
-const sparkMax = new Float32Array(SPARK_MAX);
 const sparkCanvas = document.createElement("canvas");
 sparkCanvas.width = sparkCanvas.height = 64;
 const sparkCtx = sparkCanvas.getContext("2d")!;
@@ -6188,67 +6458,6 @@ sparkPoints.frustumCulled = false;
 sparkPoints.visible = false;
 world.add(sparkPoints);
 
-function spawnSparks(x: number, y: number): void {
-	if (!surf.fx.sparkEnabled) return;
-	const count = Math.round(surf.fx.sparkCount);
-	if (count <= 0) return;
-	let spawned = 0;
-	for (let i = 0; i < SPARK_MAX && spawned < count; i++) {
-		if (sparkLife[i]! > 0) continue;
-		const a = Math.random() * Math.PI * 2;
-		const rr = Math.random() * 0.15;
-		const i3 = i * 3;
-		sparkPos[i3] = x + Math.cos(a) * rr;
-		sparkPos[i3! + 1] = y + Math.sin(a) * rr;
-		sparkPos[i3! + 2] = 0.02;
-		const az = Math.random() * Math.PI * 2;
-		const hs = (0.4 + Math.random() * 1.2) * surf.fx.sparkSpeed;
-		sparkVel[i3] = Math.cos(az) * hs;
-		sparkVel[i3! + 1] = Math.sin(az) * hs;
-		sparkVel[i3! + 2] = (0.8 + Math.random() * 1.6) * surf.fx.sparkSpeed;
-		sparkMax[i] = sparkLife[i] = 0.4 + Math.random() * 0.5;
-		spawned++;
-	}
-	sparkMat.size = surf.fx.sparkSize;
-	sparkPoints.visible = true;
-}
-
-function updateSparks(dt: number): void {
-	if (!surf.fx.sparkEnabled) {
-		if (sparkPoints.visible) clearSparks();
-		return;
-	}
-	let any = false;
-	for (let i = 0; i < SPARK_MAX; i++) {
-		if (sparkLife[i]! <= 0) continue;
-		any = true;
-		sparkLife[i] = sparkLife[i]! - dt;
-		const i3 = i * 3;
-		sparkVel[i3! + 2] = sparkVel[i3! + 2]! - 6 * dt;
-		sparkPos[i3] = sparkPos[i3]! + sparkVel[i3]! * dt;
-		sparkPos[i3! + 1] = sparkPos[i3! + 1]! + sparkVel[i3! + 1]! * dt;
-		sparkPos[i3! + 2] = sparkPos[i3! + 2]! + sparkVel[i3! + 2]! * dt;
-		if (sparkPos[i3! + 2]! < 0.02 && sparkVel[i3! + 2]! < 0) {
-			sparkPos[i3! + 2] = 0.02;
-			sparkVel[i3! + 2] = sparkVel[i3! + 2]! * -0.35;
-			sparkVel[i3] = sparkVel[i3]! * 0.6;
-			sparkVel[i3! + 1] = sparkVel[i3! + 1]! * 0.6;
-			if (Math.abs(sparkVel[i3! + 2]!) < 0.25) sparkVel[i3! + 2] = 0;
-		}
-		const k = Math.max(0, sparkLife[i]! / Math.max(1e-6, sparkMax[i]!));
-		const glow = Math.pow(k, 1.2) * 1.8;
-		sparkCol[i3] = glow;
-		sparkCol[i3! + 1] = glow * (0.75 + 0.25 * k);
-		sparkCol[i3! + 2] = glow * (0.45 + 0.55 * k);
-		if (sparkLife[i]! <= 0) sparkCol[i3] = sparkCol[i3! + 1] = sparkCol[i3! + 2] = 0;
-	}
-	sparkPoints.visible = any;
-	if (any) {
-		sparkGeo.attributes.position!.needsUpdate = true;
-		sparkGeo.attributes.color!.needsUpdate = true;
-	}
-}
-
 function clearSparks(): void {
 	sparkLife.fill(0);
 	sparkCol.fill(0);
@@ -6256,135 +6465,11 @@ function clearSparks(): void {
 	sparkPoints.visible = false;
 }
 
-/** 在谱面某处生成一圈扩散圆晕（池满抢最老的） */
-function spawnRing(targetIdx: number, x: number, y: number, color: number): void {
-	if (!surf.fx.ringEnabled || surf.fx.ring <= 0) return;
-	let slot: RingSlot | null = null;
-	for (const r of ringPool)
-		if (!r.mesh.visible || r.t >= surf.fx.ringDur) {
-			slot = r;
-			break;
-		}
-	if (!slot) slot = ringPool[0]!;
-	slot.t = 0;
-	slot.targetIdx = targetIdx;
-	slot.r0 = staffSpace * 0.5;
-	slot.color.setHex(color);
-	slot.mesh.position.set(x, y, 0.002); // 略高于谱面，避免 z-fighting
-	slot.mesh.visible = true;
-	// 起始帧先给好初值，避免触发当帧用到上一轮残留半径
-	const half = staffSpace * RING_SPAN_MUL;
-	const u = slot.u;
-	u.uR.value = slot.r0 / half;
-	u.uW.value = (surf.fx.ringWidth * staffSpace) / half;
-	u.uP.value = surf.fx.ringSoft;
-	u.uAlpha.value = surf.fx.ring;
-}
-
-/** 触发一次撞击：该符头短闪 + 在其位置生成扩散圆晕（颜色 = 该音点亮色） */
-function triggerImpact(targetIdx: number, x: number, y: number, color: number): void {
-	if (surf.fx.flashEnabled && surf.fx.flash > 0) {
-		const exist = impactFlashes.find((f) => f.targetIdx === targetIdx);
-		if (exist) exist.t = 0;
-		else {
-			if (impactFlashes.length >= IMPACT_FLASH_MAX) impactFlashes.shift();
-			impactFlashes.push({ targetIdx, t: 0 });
-		}
-	}
-	spawnRing(targetIdx, x, y, color);
-	spawnSparks(x, y);
-}
-
-/** 圆晕推进：k=t/ringDur，ease=1-(1-k)^2；扩散 + 淡出，k>=1 隐藏 */
-function updateRings(dt: number): void {
-	const half = staffSpace * RING_SPAN_MUL;
-	for (const r of ringPool) {
-		if (!r.mesh.visible) continue;
-		if (!surf.fx.ringEnabled || surf.fx.ring <= 0) {
-			r.mesh.visible = false;
-			r.u.uAlpha.value = 0;
-			continue;
-		}
-		r.t += dt;
-		const dur = Math.max(1e-4, surf.fx.ringDur);
-		if (r.t >= dur) {
-			r.mesh.visible = false;
-			r.u.uAlpha.value = 0;
-			continue;
-		}
-		const k = r.t / dur;
-		const ease = 1 - (1 - k) * (1 - k);
-		const u = r.u;
-		u.uR.value = (r.r0 * (1 + surf.fx.ringSpread * ease)) / half;
-		u.uW.value =
-			(surf.fx.ringWidth * staffSpace * (1 + surf.fx.ringWave * ease * 3)) / half;
-		u.uP.value = surf.fx.ringSoft;
-		u.uAlpha.value = surf.fx.ring * Math.pow(1 - k, 1.5);
-	}
-}
-
 const flashWhite = new THREE.Color(0xffffff);
 const flashBase = new THREE.Color();
-/** 撞击推进：短闪 lerp 到白 + 圆晕扩散（dt=0 = 暂停冻结） */
-function updateImpacts(dt: number): void {
-	// 短闪：0~0.18s 内把符头颜色向白 lerp（flash × (1-t/0.18)），结束恢复当前应有颜色
-	for (let i = impactFlashes.length - 1; i >= 0; i--) {
-		const f = impactFlashes[i]!;
-		f.t = surf.fx.flashEnabled && surf.fx.flash > 0 ? f.t + dt : IMPACT_FLASH_DUR;
-		const meshes = targetMeshes.get(f.targetIdx);
-		if (!meshes) {
-			impactFlashes.splice(i, 1);
-			continue;
-		}
-		const lit = f.targetIdx < litCount;
-		if (f.t >= IMPACT_FLASH_DUR) {
-			// 结束：恢复该音当前应有的点亮色 / 未点亮 inkMat 色
-			if (lit) {
-				const color = litColorFor(f.targetIdx);
-				const b = litBrightFor(f.targetIdx);
-				for (const m of meshes) {
-					const mm = m.material as THREE.MeshStandardMaterial;
-					mm.color.setHex(color);
-					mm.emissive.setHex(color);
-					mm.emissiveIntensity = b;
-				}
-			} else {
-				for (const m of meshes) {
-					const mm = m.material as THREE.MeshStandardMaterial;
-					mm.color.copy(inkMat.color);
-					mm.emissive.copy(inkMat.emissive);
-					mm.emissiveIntensity = inkMat.emissiveIntensity;
-				}
-			}
-			impactFlashes.splice(i, 1);
-			continue;
-		}
-		const w = surf.fx.flash * (1 - f.t / IMPACT_FLASH_DUR);
-		if (w <= 0) continue;
-		for (const m of meshes) {
-			const mm = m.material as THREE.MeshStandardMaterial;
-			// 每帧先写回基础色再向白 lerp（幂等，避免越乘越白）
-			if (lit) {
-				const color = litColorFor(f.targetIdx);
-				flashBase.setHex(color);
-				mm.emissive.setHex(color);
-				mm.emissiveIntensity = litBrightFor(f.targetIdx);
-			} else {
-				flashBase.copy(inkMat.color);
-				mm.emissive.copy(inkMat.emissive);
-				mm.emissiveIntensity = inkMat.emissiveIntensity;
-			}
-			mm.color.copy(flashBase).lerp(flashWhite, w);
-			mm.emissive.lerp(flashWhite, w); // emissive 上面已写回基础色
-		}
-	}
-	updateRings(dt);
-	updateSparks(dt);
-}
 
 /** 清空撞击（短闪列表 + 圆晕）：seek / 重定位 / 切歌时调用 */
 function clearImpacts(): void {
-	impactFlashes.length = 0;
 	clearSparks();
 	for (const r of ringPool) {
 		r.mesh.visible = false;
@@ -6413,6 +6498,8 @@ interface BallSeg {
 	lineBuf?: Float32Array;
 	ta: number;
 	tb: number; // ta/tb 均为视觉时间（MIDI 时间 + 音画偏移）
+	dist?: number;
+	span?: number;
 	ax: number;
 	ay: number; // 起点（平躺 XZ 平面）
 	bx: number;
@@ -6424,6 +6511,8 @@ interface BallSeg {
 }
 interface LinkTrack {
 	color: string;
+	/** 该路径在所有连线中的序号；轨迹线颜色随主题刷新时用它取当前 pathColorFor */
+	pathIdx: number;
 	segs: BallSeg[]; // 供球走的段：每条真实连线一条 + 无入边头段 + 无出边尾段（按 ta 排序）
 	/** segs[i] 的上游段下标（同一 track 里 bNode === segs[i].aNode 的那一段；-1 = 没有）。
 	 *  拖尾段间接力用它找"前一颗球"，head→edge、edge→tail 才不会断。 */
@@ -6446,6 +6535,8 @@ interface LinkTrack {
  *  沿两端点时间匀速插值；无入边头端点从起点线飞入、无出边尾端点飞向终点线。
  *  不做 DFS/声线猜测：分叉/合并/琶音完全由连线本身决定。 */
 function loadLinkTracks(): LinkTrack[] {
+	// 每次读取都先清空：无 links / JSON 解析失败时不能沿用上一张谱的 unlit。
+	unlitNoteIds = new Set<string>();
 	// 下面多处提前 return（没 links 数据/解析失败），先把跟随窗清掉，
 	// 否则上一张谱的窗口会留着把镜头冻在错误的时间段。
 	mainWin = null;
@@ -6456,12 +6547,12 @@ function loadLinkTracks(): LinkTrack[] {
 	});
 	let raw: string | null = null;
 	try {
-		raw = sessionStorage.getItem("midee.links");
+		raw = sessionStorage.getItem("lumiscore.links");
 	} catch {
 		/* noop */
 	}
 	if (!raw) {
-		console.warn("[球轨] sessionStorage 无 midee.links");
+		console.warn("[球轨] sessionStorage 无 lumiscore.links");
 		return [];
 	}
 	let store: {
@@ -6473,30 +6564,43 @@ function loadLinkTracks(): LinkTrack[] {
 			/** 第三页起点/终点竖线上的锚点 Y（用户可拖拽，球从这里起飞/抵达） */
 			ayStart?: number[];
 			ayEnd?: number[];
+			anchorIdsStart?: string[];
+			anchorIdsEnd?: string[];
+			startLinks?: Record<string, string>;
+			endLinks?: Record<string, string>;
+			linksMigrated?: boolean;
 		}[];
 		removed?: [string, string][];
+		/** 用户确认漏音后不再点亮的 MusicXML noteId；旧存档没有此字段 */
+		unlit?: string[];
 	};
 	try {
 		store = JSON.parse(raw);
 	} catch {
-		console.warn("[球轨] midee.links JSON 解析失败");
+		console.warn("[球轨] lumiscore.links JSON 解析失败");
 		return [];
+	}
+	// 只接受字符串数组；缺失/类型异常均按空集合处理，避免污染点亮判定。
+	if (Array.isArray(store.unlit)) {
+		for (const id of store.unlit) {
+			if (typeof id === "string") unlitNoteIds.add(id);
+		}
 	}
 	const removed = new Set((store.removed ?? []).map((r) => r[0] + "|" + r[1]));
 	const departT = visualStart();
 	const arriveT = visualEnd();
-	// 第三页起点/终点竖线上每个路径可拖拽的锚点 Y：球从最近的锚点起飞/抵达
-	// （与第三页 ballPositionsAt 的 nearestAnchor 同一口径）。没有锚点时退回音符自身 Y。
+	// 第三页起点/终点竖线上的锚点 Y：优先按显式 startLinks/endLinks 选择，
+	// 旧存档没有连接表时才退回最近锚点。没有锚点时退回音符自身 Y。
+	const toWorldAnchorY = (svgY: number): number =>
+		anchorYMap ? anchorYMap.a * svgY + anchorYMap.b : svgY;
 	const nearestY = (ys: number[] | undefined, y: number): number => {
 		if (!ys || !ys.length) return y;
 		// 锚点是第三页 SVG 用户 Y，先换算成本页世界 Y 再与符头 Y 比较/取值，
 		// 否则头/尾段竖直跨度混入 SVG 量纲（弧高与竖线范围暴涨）。
-		const toWorldY = (svgY: number): number =>
-			anchorYMap ? anchorYMap.a * svgY + anchorYMap.b : svgY;
-		let best = toWorldY(ys[0]!);
+		let best = toWorldAnchorY(ys[0]!);
 		let bd = Infinity;
 		for (const a of ys) {
-			const aw = toWorldY(a);
+			const aw = toWorldAnchorY(a);
 			const d = Math.abs(aw - y);
 			if (d < bd) {
 				bd = d;
@@ -6504,6 +6608,25 @@ function loadLinkTracks(): LinkTrack[] {
 			}
 		}
 		return best;
+	};
+	/** 多锚点时必须使用第三页显式 noteId→anchorId 连接；旧存档缺字段才退回最近锚点。 */
+	const linkedY = (
+		p: NonNullable<typeof store.paths>[number],
+		which: "start" | "end",
+		noteId: string | null | undefined,
+		fallbackY: number,
+	): number | null => {
+		const ys = which === "start" ? p.ayStart : p.ayEnd;
+		if (!ys?.length) return p.linksMigrated === true ? null : fallbackY;
+		const ids = which === "start" ? p.anchorIdsStart : p.anchorIdsEnd;
+		const links = which === "start" ? p.startLinks : p.endLinks;
+		const anchorId = noteId ? links?.[noteId] : undefined;
+		const index = anchorId && ids ? ids.indexOf(anchorId) : -1;
+		if (index >= 0 && ys[index] !== undefined) return toWorldAnchorY(ys[index]!);
+		// 新存档（含已完成迁移的旧档）里没有显式连接 = 第三页认定的漏音。
+		// 不能再退回 nearestY 偷偷生成头/尾飞行段；只有尚未迁移的旧档保留旧行为。
+		if (p.linksMigrated === true || links) return null;
+		return nearestY(ys, fallbackY);
 	};
 	const out: LinkTrack[] = [];
 	for (const p of store.paths ?? []) {
@@ -6552,12 +6675,14 @@ function loadLinkTracks(): LinkTrack[] {
 		for (const ni of nodes) {
 			const E = playTargets[ni]!;
 			if (!indeg.has(ni)) {
-				segs.push({
+				const ay = linkedY(p, "start", playTargets[ni]?.id, E.y);
+				// 明确漏接：不生成从起点线飞入的段，和第三页 ballPositionsAt 一致。
+				if (ay !== null) segs.push({
 					kind: "head",
 					ta: departT,
 					tb: Math.max(departT, scoreTimeToVis(E.time)),
 					ax: E.x - gapLeadU(),
-					ay: nearestY(p.ayStart, E.y),
+					ay,
 					bx: E.x,
 					by: E.y,
 					aNode: -1, // 起点线不是音符
@@ -6565,14 +6690,15 @@ function loadLinkTracks(): LinkTrack[] {
 				});
 			}
 			if (!outdeg.has(ni)) {
-				segs.push({
+				const by = linkedY(p, "end", playTargets[ni]?.id, E.y);
+				if (by !== null) segs.push({
 					kind: "tail",
 					ta: Math.min(scoreTimeToVis(E.time), arriveT),
 					tb: arriveT,
 					ax: E.x,
 					ay: E.y,
 					bx: E.x + gapTailU(),
-					by: nearestY(p.ayEnd, E.y),
+					by,
 					aNode: ni,
 					bNode: -1, // 终点线不是音符
 				});
@@ -6590,7 +6716,7 @@ function loadLinkTracks(): LinkTrack[] {
 		const prevSeg = segs.map((s) =>
 			s.aNode >= 0 ? (byB.get(s.aNode) ?? -1) : -1,
 		);
-		out.push({ color: p.color ?? "#888", segs, prevSeg, edges, manualEdges });
+		out.push({ color: p.color ?? "#888888", pathIdx: out.length, segs, prevSeg, edges, manualEdges });
 	}
 	// 只选择时间严格向前的有效分裂；同时发声的和弦/反向边不构成分裂动画。
 	for (const t of out) {
@@ -6898,7 +7024,7 @@ function setLineMaterial(
 	const isDashed =
 		(cur as { isLineDashedMaterial?: boolean }).isLineDashedMaterial === true;
 	if (style === "dashed" && !isDashed) {
-		cur.dispose(); // 反复切换线形时释放旧材质，避免材质泄漏
+		deferMaterial(cur, "guide-material");
 		line.material = new THREE.LineDashedMaterial({
 			color,
 			transparent: true,
@@ -6908,7 +7034,7 @@ function setLineMaterial(
 		});
 		line.computeLineDistances();
 	} else if (style === "solid" && isDashed) {
-		cur.dispose();
+		deferMaterial(cur, "guide-material");
 		line.material = new THREE.LineBasicMaterial({
 			color,
 			transparent: true,
@@ -6922,6 +7048,7 @@ function setLineMaterial(
 }
 /** 按 surf 设置刷新三类辅助线（轨迹线 / 起点线 / 终点线）的线形/透明度/颜色 */
 function applyGuideStyles(): void {
+	renderDirty = true;
 	for (const ch of ballGroup.children) {
 		const kind = ch.userData.kind as string;
 		if (kind !== "trackArc" && kind !== "startLine" && kind !== "endLine")
@@ -6935,7 +7062,7 @@ function applyGuideStyles(): void {
 					: surf.endLine;
 		const color =
 			kind === "trackArc" && surf.trackLine.followTrack
-				? (line.userData.trackColor as number)
+				? pathColorFor((line.userData.pathIdx as number) ?? -1)
 				: g.color;
 		setLineMaterial(line, g.style, color, g.opacity);
 	}
@@ -6945,7 +7072,10 @@ function applyGuideStyles(): void {
 const BALL_GEO_R = 0.035; // 共享球几何的固定半径：尺寸一律靠 scale，避免几何半径和 scale 双重放大
 let sharedBallGeo: THREE.SphereGeometry | null = null;
 function ensureBallGeo(): THREE.SphereGeometry {
-	if (!sharedBallGeo) sharedBallGeo = new THREE.SphereGeometry(BALL_GEO_R, 32, 32); // 照搬测试台分段
+	if (!sharedBallGeo) {
+		sharedBallGeo = new THREE.SphereGeometry(BALL_GEO_R, 32, 32); // 照搬测试台分段
+		retainedGeometries.add(sharedBallGeo);
+	}
 	return sharedBallGeo;
 }
 let ballHaloTex: THREE.CanvasTexture | null = null;
@@ -6989,6 +7119,10 @@ function attachBallHalo(ball: THREE.Mesh, mat: THREE.SpriteMaterial): void {
 function syncBallHaloScale(ball: THREE.Mesh, pathIdx: number): void {
 	const halo = ball.userData.halo as THREE.Sprite | undefined;
 	if (!halo) return;
+	if (surf.renderMode === "toon") {
+		halo.visible = false;
+		return;
+	}
 	const glow = effNum("glowBall", pathIdx);
 	const diameter = ballRadiusOf(pathIdx) * (5 + glow * 4);
 	halo.scale.setScalar(diameter / Math.max(1e-6, ball.scale.x));
@@ -7003,51 +7137,64 @@ function syncAllBallHaloScales(): void {
 /** 球大小改变 → 重建共享球几何 + 弧线落点高度（拖尾宽度每帧按半径刷新） */
 function applyBallSize(): void {
 	if (sharedBallGeo) {
-		sharedBallGeo.dispose();
+		const old = sharedBallGeo;
+		retainedGeometries.delete(old);
 		sharedBallGeo = null;
+		deferGeometry(old, "shared-ball-geometry");
 	}
 	recalcBallBaseZ();
 	initBalls();
 }
 
 function initBalls(): void {
+	// 先恢复原材质：下面的旧球/拖尾释放必须拿到 PBR 原材质，而不是临时 Toon 副本。
+	if (surf.renderMode === "toon") toonMaterials.restore(scene);
+	kernelTrailTargets.clear();
 	const geos = new Set<THREE.BufferGeometry>();
 	const mats = new Set<THREE.Material>();
 	for (const child of ballGroup.children) {
 		const m = child as THREE.Mesh;
 		ballGroup.remove(m);
 		if (m.geometry) geos.add(m.geometry);
-		if (m.material)
-			Array.isArray(m.material)
-				? m.material.forEach((x) => mats.add(x))
-				: mats.add(m.material);
+		if (m.material) {
+			if (Array.isArray(m.material)) {
+				m.material.forEach((x) => { mats.add(x); });
+			} else {
+				mats.add(m.material);
+			}
+		}
 	}
-	geos.forEach((g) => {
-		if (g !== sharedBallGeo) g.dispose(); // 共享球几何跨重建复用
-	});
-	mats.forEach((m) => m.dispose());
+	geos.forEach((g) => { deferGeometry(g, "ball-geometry"); });
+	mats.forEach((m) => { deferMaterial(m, "ball-material"); });
 	followBallRef = null; // 旧球池要没了，别留着引用
 	// 旧路径的点光源摘出场景（Light 无 GPU 资源，摘掉即可被回收）
 	for (const bt of ballTracks) {
 		world.remove(bt.light);
 		world.remove(bt.splitLight);
-		bt.haloMat.dispose();
+		deferMaterial(bt.haloMat, "ball-halo-material");
 	}
 	disposeTrails();
+	toonOutlines.clear();
+	toonMaterials.invalidate();
 	ballTracks = [];
 	targetPath = new Array<number>(playTargets.length).fill(-1);
 	targetPaths = Array.from({ length: playTargets.length }, () => [] as number[]);
-	disposeLitBloomBatches();
+	resetLitBloomLayers();
 	// 重建一开始就清掉旧的主路径时间窗：下面任一 early-return（无符头/无连线）若
 	// 留着旧 mainWin，updateFollowFocus 会以为还有主路径却取不到球（followBallX=null）
 	// → 镜头原地冻住（用户反馈「改设置后镜头不跟随」）。loadLinkTracks 成功时重新算回。
 	mainWin = null;
-	if (!playTargets.length) return;
+	if (!playTargets.length) {
+		// 空谱/无播放目标也不能留下被 clear 后的空三渲二轮廓层。
+		if (surf.renderMode === "toon") toonOutlines.rebuild(stage, ballGroup, trailGroup);
+		return;
+	}
 
 	const linkTracks = loadLinkTracks();
 	if (!linkTracks.length) {
-		rebuildLitBloomBatches();
-		updateLitBloomInstances();
+		updateLitBloomLayers();
+		// 无连线/无球轨也要恢复乐谱静态轮廓，不能在上面的 clear 后留下空三渲二。
+		if (surf.renderMode === "toon") toonOutlines.rebuild(stage, ballGroup, trailGroup);
 		return;
 	}
 
@@ -7055,6 +7202,7 @@ function initBalls(): void {
 	const makeTrackLine = (
 		s: BallSeg,
 		trackColor: number,
+		pathIdx: number,
 		worldX0: number,
 		worldX1: number,
 	): THREE.Line => {
@@ -7079,6 +7227,7 @@ function initBalls(): void {
 		s.lineBuf = buf;
 		line.userData.kind = "trackArc";
 		line.userData.trackColor = trackColor;
+		line.userData.pathIdx = pathIdx;
 		line.userData.worldX0 = worldX0; // 视野裁剪：区间重叠判据
 		line.userData.worldX1 = worldX1;
 		ballGroup.add(line);
@@ -7107,12 +7256,12 @@ function initBalls(): void {
 			surf.pathDefaultColors = linkTracks.map((_, i) => curThemeRamp[i % curThemeRamp.length]!);
 			surf.pathColors = linkTracks.map(() => null);
 		} else {
-			// auto 且有自定义：先按旧逻辑构建（第三页颜色即时生效），首帧后弹窗问是否恢复默认
+			// auto 且有自定义：第三页颜色直接作为第五页路径默认色，不再弹同步确认。
+			// 保留第五页已有的逐路径覆盖；没有覆盖的路径使用第三页颜色。
 			surf.pathDefaultColors = linkTracks.map((lt) =>
 				parseColorHex(lt.color, curThemeRamp[0] ?? hexToNum("#4aa3ff")),
 			);
 			surf.pathColors = linkTracks.map((_, i) => surf.pathColors[i] ?? null);
-			pendingSyncPaths = true;
 		}
 		themeResolved = true;
 	} else {
@@ -7126,11 +7275,11 @@ function initBalls(): void {
 	const ballGeo = ensureBallGeo();
 	for (let pi = 0; pi < linkTracks.length; pi++) {
 	const lt = linkTracks[pi]!;
-		const c = parseColorHex(lt.color, 0x4aa3ff);
+		const c = parseColorHex(lt.color, curThemeRamp[pi] ?? curThemeRamp[0] ?? 0x888888);
 		// 轨迹线：逐段画抛物轨迹（连线整弧 + 起点落弧 + 终点抛弧），球严格沿它走。
 		// 这是“从头到尾连接所有音符的小球轨迹”，与拖尾（运动残影）是两个东西。
 		for (const s of lt.segs) {
-			makeTrackLine(s, c, Math.min(s.ax, s.bx), Math.max(s.ax, s.bx));
+			makeTrackLine(s, c, pi, Math.min(s.ax, s.bx), Math.max(s.ax, s.bx));
 		}
 		const mat = makeBallMaterial(
 			effStr("ballPreset", pi) as AnyPreset,
@@ -7161,7 +7310,8 @@ function initBalls(): void {
 			haloMat,
 		};
 		// 每个运动段一个球（每条连线一个），常驻、仅在其时间窗内可见
-		for (const s of lt.segs) {
+		for (let segIndex = 0; segIndex < lt.segs.length; segIndex++) {
+			const s = lt.segs[segIndex]!;
 			const ball = new THREE.Mesh(ballGeo, mat);
 			// 共享几何体半径是固定基准，必须在这里就按该路径的半径缩放：
 			// 以前只有拖滑轨那条分支会设 scale，于是首屏/重建后球恒为旧基准 0.035，
@@ -7174,7 +7324,13 @@ function initBalls(): void {
 			ball.userData.segKind = s.kind; // 镜头只跟主路径（edge）球，见 followBall()
 			ball.layers.enable(BLOOM_LAYER); // Bloom 开启时与测试台一致，关闭时走 sprite 回退
 			ball.userData.hist = [] as HistPt[];
-			ball.userData.trail = makeTrail();
+			ball.userData.trail = makeTrail(mat);
+			const kernelId = `track-${pi}:seg-${segIndex}`;
+			ball.userData.kernelId = kernelId;
+			kernelTrailTargets.set(kernelId, {
+				trail: ball.userData.trail as TrailObj,
+				hist: ball.userData.hist as HistPt[],
+			});
 			ball.userData.hit = false; // 到达端点已触发撞击（一次/段）
 			ball.userData.prevT = null;
 			ballGroup.add(ball);
@@ -7196,12 +7352,16 @@ function initBalls(): void {
 				splitBall.userData.active = false;
 				splitBall.userData.prevT = null;
 				ballGroup.add(splitBall);
+				const splitKernelId = `track-${pi}:split`;
+				splitBall.userData.kernelId = splitKernelId;
+				const splitTrail = makeTrail(mat);
+				kernelTrailTargets.set(splitKernelId, { trail: splitTrail, hist: [] });
 				bt.split = {
 					phase: "normal",
 					triggered: false,
 					splitBall,
-					trailB: makeTrail(),
-					histB: [],
+					trailB: splitTrail,
+					histB: kernelTrailTargets.get(splitKernelId)!.hist,
 					centerPos,
 					splitFrom: new THREE.Vector3(),
 					splitTo: new THREE.Vector3(),
@@ -7242,7 +7402,7 @@ function initBalls(): void {
 		playTargets.forEach((t, i) => {
 			if (t.id) idIdx.set(t.id, i);
 		});
-		const xml = sessionStorage.getItem("midee.xml") ?? "";
+		const xml = sessionStorage.getItem("lumiscore.xml") ?? "";
 		if (xml && idIdx.size) {
 			for (const [contId, headId] of tieSourceById(xml)) {
 				const ci = idIdx.get(contId);
@@ -7259,8 +7419,7 @@ function initBalls(): void {
 	// targetPath / targetPaths 此刻才填好（含同音连音线延续音挂回路径），连音线 / 符尾等
 	// 覆盖层点亮色必须在此之后取；放早了会拿到 Dark 主题兜底色（红蓝），与音符实际颜色不符。
 	refreshElemColors();
-	rebuildLitBloomBatches();
-	updateLitBloomInstances();
+	updateLitBloomLayers();
 
 	// 起点线 / 终点线：loadLinkTracks 已把所有 head/tail 段归一到 MIDI 最早/最晚
 	// 发音符头位置（用户规则：不管前面空多少休止，只画一条起点/终点线），这里
@@ -7319,6 +7478,311 @@ function initBalls(): void {
 	}
 
 	applyGuideStyles();
+	if (surf.renderMode === "toon") {
+		toonMaterials.restore(scene);
+		applyToonPresentation();
+		toonOutlines.rebuild(stage, ballGroup, trailGroup);
+	}
+}
+
+function captureDerivedScore(spec: ProjectSpec): DerivedScore {
+	return {
+		scoreId: spec.scoreId,
+		duration: timelineDuration(),
+		visualStart: visualStart(),
+		visualEnd: visualEnd(),
+		total: dispTotal(),
+		trackLength,
+		staffSpace,
+		ballRadius,
+		ballZ: BALL_Z,
+		avOffset,
+		bloomPeak: bloom.peakLuma(),
+		targets: playTargets.map((target, i) => ({
+			id: target.id ?? `target-${i}`,
+			time: target.time,
+			x: target.x,
+			y: target.y,
+			pathIdx: targetPath[i] ?? -1,
+			color: litColorFor(i),
+			brightness: litBrightFor(i),
+		})),
+		tracks: ballTracks.map((track, trackIndex) => ({
+			id: `track-${trackIndex}`,
+			pathIdx: track.pathIdx,
+			color: track.color,
+			prevSeg: [...track.prevSeg],
+			segs: track.segs.map((seg, segIndex) => ({
+				id: `track-${trackIndex}:seg-${segIndex}`,
+				kind: seg.kind,
+				ta: seg.ta,
+				tb: seg.tb,
+				ax: seg.ax,
+				ay: seg.ay,
+				bx: seg.bx,
+				by: seg.by,
+				aNode: seg.aNode,
+				bNode: seg.bNode,
+				dist: seg.dist ?? Math.hypot(seg.bx - seg.ax, seg.by - seg.ay),
+			})),
+			...(track.split
+				? {
+					split: {
+						mainSeg: track.split.mainSeg,
+						mainSeg2: track.split.mainSeg2,
+						branchSeg: track.split.branchSeg,
+						centerNode: track.split.centerNode,
+						joinNode: track.split.joinNode,
+						p3: [track.split.p3.x, track.split.p3.y, track.split.p3.z] as const,
+						center: [track.split.centerPos.x, track.split.centerPos.y, track.split.centerPos.z] as const,
+						p5: [track.split.p5.x, track.split.p5.y, track.split.p5.z] as const,
+					},
+				}
+				: {}),
+		})),
+		mainWindow: mainWin ? { lo: mainWin.lo, hi: mainWin.hi } : null,
+	};
+}
+
+function ensureDerivedScore(spec: ProjectSpec): DerivedScore {
+	if (!derivedScore || derivedDirty || derivedScore.scoreId !== spec.scoreId) {
+		derivedScore = captureDerivedScore(spec);
+		derivedDirty = false;
+	}
+	return derivedScore;
+}
+
+let lastLitRevision = -1;
+let lastLitBoundary = -1;
+let lastLitEnabled = false;
+const previousFlashTargets = new Set<number>();
+const sceneCameraEuler = new THREE.Euler();
+
+function applyTargetBase(
+	i: number,
+	on: boolean,
+	derived: DerivedScore,
+): void {
+	// 调用方仍按 litBoundary 推进时间轴；unlit 只覆盖这里的视觉开关。
+	on = on && !isUnlitTarget(i);
+	const target = derived.targets[i];
+	for (const mesh of targetMeshes.get(i) ?? []) {
+		const mat = mesh.material as THREE.MeshStandardMaterial;
+		if (on && target) {
+			mat.color.setHex(target.color);
+			mat.emissive.setHex(target.color);
+			mat.emissiveIntensity = target.brightness;
+		} else {
+			mat.color.copy(inkMat.color);
+			mat.emissive.copy(inkMat.emissive);
+			mat.emissiveIntensity = inkMat.emissiveIntensity;
+		}
+		// Bloom 层位由 updateLitBloomLayers() 统一管理；这里只恢复材质颜色。
+	}
+}
+
+function applySceneState(state: SceneState, spec: ProjectSpec, derived: DerivedScore): void {
+	// 点亮/撞击/透明度等状态写回原 PBR 材质；Toon 只在实际渲染前临时替换。
+	if (surf.renderMode === "toon") toonMaterials.restore(scene);
+	toonOutlines.group.visible = surf.renderMode === "toon";
+	for (const ball of state.balls) {
+		const trackIndex = Number(ball.trackId.slice("track-".length));
+		const track = ballTracks[trackIndex];
+		if (!track) continue;
+		const mesh = ball.split ? track.split?.splitBall : track.pool[ball.segIndex];
+		if (!mesh) continue;
+		mesh.position.set(ball.position[0], ball.position[1], ball.position[2]);
+		mesh.visible = ball.visible;
+		mesh.userData.active = ball.active;
+		mesh.userData.prevT = state.visualTime;
+		mesh.scale.setScalar(ball.radius / BALL_GEO_R);
+		if (ball.split) mesh.userData.segKind = "edge";
+	}
+	syncAllBallHaloScales();
+	toonOutlines.updateDynamic();
+	for (let trackIndex = 0; trackIndex < ballTracks.length; trackIndex++) {
+		const track = ballTracks[trackIndex]!;
+		let last: THREE.Mesh | null = null;
+		for (const ball of track.pool) if (ball.userData.active) last = ball;
+		const gain = effNum("ballLightIntensity", track.pathIdx);
+		track.light.visible = !!last && gain > 0;
+		if (last) {
+			track.light.intensity = gain * 40;
+			track.light.position.copy(last.position);
+		}
+		const split = track.split?.splitBall;
+		track.splitLight.visible = !!split?.visible && !!split.userData.active && gain > 0;
+		if (split && track.splitLight.visible) {
+			track.splitLight.intensity = gain * 40;
+			track.splitLight.position.copy(split.position);
+		}
+	}
+
+	for (const trailState of state.trails) {
+		const target = kernelTrailTargets.get(trailState.ballId);
+		if (!target) continue;
+		if (trailState.count < 2 || trailState.headScale < 0.01) {
+			target.trail.mesh.visible = false;
+			continue;
+		}
+		recycleHist(target.hist);
+		for (let i = 0; i < trailState.count; i++) {
+			const point = takeHist();
+			point.t = trailState.times[i]!;
+			point.p.set(
+				trailState.positions[i * 3]!,
+				trailState.positions[i * 3 + 1]!,
+				trailState.positions[i * 3 + 2]!,
+			);
+			target.hist.push(point);
+		}
+		renderTrailPipe(target.trail, target.hist, trailState.radius, trailState.headScale);
+	}
+
+	camMode = state.camera.mode;
+	focusX = state.camera.focusX;
+	focusY = state.camera.focusY;
+	radius = state.camera.radius;
+	rotX = state.camera.rot[0];
+	rotY = state.camera.rot[1];
+	rotZ = state.camera.rot[2];
+	camAnchorX = focusX;
+	camCenterOffset = spec.camera.off;
+	camCenterOffsetY = spec.camera.offY;
+	if (camMode === "free") {
+		const pose = state.camera.freePose;
+		camera.position.set(pose[0] ?? 0, pose[1] ?? 300, pose[2] ?? 300);
+		sceneCameraEuler.set(
+			-deg2rad(pose[4] ?? 0),
+			deg2rad(pose[3] ?? 0),
+			deg2rad(pose[5] ?? 0),
+			"YXZ",
+		);
+		camera.quaternion.setFromEuler(sceneCameraEuler);
+	} else {
+		freeTouched = false;
+		applyCam(false);
+	}
+	water?.setCenterX(focusX);
+	water?.setPhase(state.water.phase);
+	bgGround.position.x = focusX;
+	if (surf.rt) keyLight.target.position.x = focusX * SCORE_SCALE;
+	applyViewCrop();
+
+	const litBoundary = state.lights.litBoundary;
+	const boundaryChanged = litBoundary !== lastLitBoundary;
+	const fullLit = lastLitRevision !== spec.revision || lastLitEnabled !== spec.surf.litEnabled;
+	const from = fullLit ? 0 : Math.min(lastLitBoundary, litBoundary);
+	const to = fullLit ? playTargets.length : Math.max(lastLitBoundary, litBoundary);
+	for (let i = from; i < to; i++)
+		applyTargetBase(i, spec.surf.litEnabled && i < litBoundary, derived);
+	// litCount 仍只记录时间轴边界；unlit 过滤发生在 applyTargetBase / bloom 中。
+	litCount = litBoundary;
+	lastLitRevision = spec.revision;
+	lastLitBoundary = litBoundary;
+	lastLitEnabled = spec.surf.litEnabled;
+	if (fullLit || boundaryChanged) bloomLayersDirty = true;
+	updateLitBloomLayers();
+	updateElemLights(state.scoreTime);
+
+	for (const ring of ringPool) {
+		ring.mesh.visible = false;
+		ring.u.uAlpha.value = 0;
+	}
+	for (const ring of state.impacts.rings) {
+		const slot = ringPool[ring.slot];
+		if (!slot || surf.renderMode === "toon" || !spec.surf.fx.ringEnabled || spec.surf.fx.ring <= 0) continue;
+		const dur = Math.max(1e-4, spec.surf.fx.ringDur);
+		if (ring.age >= dur) continue;
+		const k = ring.age / dur;
+		const ease = 1 - (1 - k) * (1 - k);
+		const half = staffSpace * RING_SPAN_MUL;
+		slot.mesh.visible = true;
+		slot.mesh.position.set(ring.position[0], ring.position[1], 0.002);
+		slot.targetIdx = ring.targetIdx;
+		slot.t = ring.age;
+		slot.r0 = staffSpace * 0.5;
+		slot.color.setHex(ring.color);
+		slot.u.uR.value = (slot.r0 * (1 + spec.surf.fx.ringSpread * ease)) / half;
+		slot.u.uW.value = (spec.surf.fx.ringWidth * staffSpace * (1 + spec.surf.fx.ringWave * ease * 3)) / half;
+		slot.u.uP.value = spec.surf.fx.ringSoft;
+		slot.u.uAlpha.value = spec.surf.fx.ring * Math.pow(1 - k, 1.5);
+	}
+
+	sparkLife.fill(0);
+	sparkCol.fill(0);
+	for (const spark of state.impacts.sparks) {
+		const i3 = spark.slot * 3;
+		sparkPos[i3] = spark.position[0];
+		sparkPos[i3 + 1] = spark.position[1];
+		sparkPos[i3 + 2] = spark.position[2];
+		sparkCol[i3] = spark.color[0];
+		sparkCol[i3 + 1] = spark.color[1];
+		sparkCol[i3 + 2] = spark.color[2];
+		sparkLife[spark.slot] = spark.life;
+	}
+	sparkPoints.visible = surf.renderMode !== "toon" && state.impacts.sparks.length > 0 && spec.surf.fx.sparkEnabled;
+	sparkMat.size = spec.surf.fx.sparkSize;
+	sparkGeo.attributes.position!.needsUpdate = true;
+	sparkGeo.attributes.color!.needsUpdate = true;
+
+	const currentFlashTargets = new Set<number>();
+	for (const flash of state.impacts.flashes) {
+		currentFlashTargets.add(flash.targetIdx);
+		if (flash.age >= IMPACT_FLASH_DUR || !spec.surf.fx.flashEnabled || spec.surf.fx.flash <= 0) continue;
+		if (isUnlitTarget(flash.targetIdx)) {
+			// 即使内核仍按时间轴产生撞击事件，也不给 unlit 符头叠加点亮短闪。
+			applyTargetBase(flash.targetIdx, false, derived);
+			continue;
+		}
+		const weight = spec.surf.fx.flash * (1 - flash.age / IMPACT_FLASH_DUR);
+		for (const mesh of targetMeshes.get(flash.targetIdx) ?? []) {
+			const mat = mesh.material as THREE.MeshStandardMaterial;
+			flashBase.setHex(flash.color);
+			mat.color.copy(flashBase).lerp(flashWhite, weight);
+			mat.emissive.setHex(flash.color).lerp(flashWhite, weight);
+			mat.emissiveIntensity = flash.brightness;
+		}
+	}
+	for (const targetIndex of previousFlashTargets)
+		if (!currentFlashTargets.has(targetIndex))
+			applyTargetBase(targetIndex, spec.surf.litEnabled && targetIndex < litBoundary, derived);
+	previousFlashTargets.clear();
+	for (const targetIndex of currentFlashTargets) previousFlashTargets.add(targetIndex);
+
+	bloom.glow.sky = spec.surf.glowSky;
+	bloom.selective = spec.surf.selectiveBloom;
+	bloom.setParams({
+		strength: spec.surf.bloomStrength,
+		radius: spec.surf.bloomRadius,
+		threshold: state.fx.bloomThreshold,
+	});
+	if (state.fx.shadowDirty) renderer.shadowMap.needsUpdate = true;
+	toonOutlines.updateVisibility();
+	bar?.setProgress(
+		Math.max(0, Math.min(derived.total, state.visualTime - derived.visualStart)),
+		derived.total,
+	);
+}
+
+function renderOnce(
+	state: SceneState,
+	spec: ProjectSpec,
+	derived: DerivedScore,
+	present = true,
+): void {
+	applySceneState(state, spec, derived);
+	if (present) {
+		if (surf.renderMode === "toon") {
+			try {
+				toonMaterials.begin(scene, surf.toonLevels ?? 3);
+				camera.layers.set(0);
+				renderer.render(scene, camera);
+			} finally {
+				toonMaterials.restore(scene);
+			}
+		} else bloom.renderFrame();
+	}
 }
 
 /** t 与所有段的 ta/tb 都使用视觉秒；每条连线一个球，水平方向按时间匀速。 */
@@ -7335,18 +7799,8 @@ function updateBalls(t: number): void {
 				continue;
 			}
 			const active = t >= s.ta - 1e-6 && t <= s.tb + 1e-6;
-			// 先做落点跨越判定，再处理 active：低帧率下当前帧可能已经越过 tb，
-			// 若先进入 !active 分支就永远看不到 landing。
-			const prevT = b.userData.prevT as number | null;
-			const landed = prevT !== null && prevT < s.tb - 1e-6 && t >= s.tb - 1e-6;
-			if (!b.userData.hit && s.bNode >= 0 && landed) {
-				b.userData.hit = true;
-				const ms = targetMeshes.get(s.bNode);
-				if (ms && ms.length) {
-					const p = ms[0]!.position;
-					triggerImpact(s.bNode, p.x, p.y, litColorFor(s.bNode));
-				}
-			}
+			// 撞击/点亮统一由确定性内核的 impacts 状态驱动；手动摆放球只更新位置，
+			// 不再在刷新/重建时额外触发一次圆晕、火花或闪白。
 			b.userData.active = active;
 			if (!active) {
 				// 保留上一帧时间，低帧率从 ta 前直接跨到 tb 后仍能判定落地。
@@ -7356,7 +7810,7 @@ function updateBalls(t: number): void {
 				// 看见球停在起点线上（否则到 ta 那一帧球会从空气里冒出来）。
 				// 只看播放头是否还没进音乐，中途 seek 进来不会在起点线上留一颗残球。
 				if (s.kind === "head" && (player?.currentTime ?? 0) <= 0) {
-					const dist = Math.hypot(s.bx - s.ax, s.by - s.ay);
+					const dist = s.dist ??= Math.hypot(s.bx - s.ax, s.by - s.ay);
 					b.visible = true;
 					b.position.set(s.ax, s.ay, BALL_Z + arcHeightAt(s.kind, 0, dist));
 					continue;
@@ -7364,8 +7818,8 @@ function updateBalls(t: number): void {
 				b.visible = false;
 				continue;
 			}
-			const dist = Math.hypot(s.bx - s.ax, s.by - s.ay);
-			const span = Math.max(1e-6, s.tb - s.ta);
+			const dist = s.dist ??= Math.hypot(s.bx - s.ax, s.by - s.ay);
+			const span = s.span ??= Math.max(1e-6, s.tb - s.ta);
 			// 水平匀速：曲线参数 u 直接 = 时间比例 par（球 x 随时间线性推进）。
 			// 原来用 arcParamAt 做「弧长匀速」：抛物线两端陡峭处水平慢、弧顶水平快，
 			// 球视觉上提前贴近终点符头，而点亮按 MIDI 时间累计 → 「发光和小球位置不符」。
@@ -7389,8 +7843,8 @@ function updateBalls(t: number): void {
 		const s3 = bt.segs[sp.mainSeg];
 		const s4 = bt.segs[sp.mainSeg2];
 		if (!s3 || !s4) continue;
-		const span3 = Math.max(1e-6, s3.tb - s3.ta);
-		const span4 = Math.max(1e-6, s4.tb - s4.ta);
+		const span3 = s3.span ??= Math.max(1e-6, s3.tb - s3.ta);
+		const span4 = s4.span ??= Math.max(1e-6, s4.tb - s4.ta);
 		if (sp.phase === "normal" && t >= s3.ta - 1e-6 && !sp.triggered) {
 			sp.triggered = true;
 			if (t >= s4.tb) {
@@ -7428,7 +7882,7 @@ function updateBalls(t: number): void {
 				sp.phase = "split2";
 				sp.splitFrom.copy(sp.centerPos);
 				sp.splitTo.copy(sp.p5);
-				triggerImpact(sp.centerNode, sp.centerPos.x, sp.centerPos.y, litColorFor(sp.centerNode));
+				// 中心落点撞击同样由内核 impacts 输出，这里不重复触发。
 			}
 		} else if (sp.phase === "split2") {
 			const par = Math.min(1, Math.max(0, (t - s4.ta) / span4));
@@ -7606,7 +8060,7 @@ function xToTime(x: number): number | null {
 	return visualToAudio(visualStart() + disp);
 }
 
-// ── 3D 构建（照搬 3dtest：ribbon / 轮廓挤出 / 文字薄片） ──────
+// ── 3D 构建（ribbon / 轮廓挤出 / 文字薄片） ──────────────────
 // 谱面线/面材质：跟随 surf.mat.score 的 PBR 质感（makeInkMaterial）；
 // 点亮音符单独建材质（见 buildAll 里 notehead 分支）。
 let inkMat: THREE.MeshStandardMaterial = makeInkMaterial(surf.mat.score.preset);
@@ -7864,7 +8318,7 @@ let cjkFont: import("opentype.js").Font | null = null;
 let fontsTried = false;
 async function loadOtf(url: string): Promise<import("opentype.js").Font | null> {
 	try {
-		const resp = await fetch(new URL(url, document.baseURI).href)
+		const resp = await fetch(new URL(url, PUB_ROOT).href)
 		if (!resp.ok) return null
 		const ot = await import("opentype.js")
 		return ot.parse(await resp.arrayBuffer())
@@ -7876,9 +8330,9 @@ async function ensureTextFont(): Promise<boolean> {
 	if (textFont || fontsTried) return !!textFont
 	fontsTried = true
 	const [latin, music, cjk] = await Promise.all([
-		loadOtf("../../fonts/Liberation.ttf"),
-		loadOtf("../../fonts/leland.otf"),
-		loadOtf("../../fonts/noto-7000.ttf"),
+		loadOtf("fonts/Liberation.ttf"),
+		loadOtf("fonts/leland.otf"),
+		loadOtf("fonts/noto-7000.ttf"),
 	])
 	textFont = latin
 	musicFont = music
@@ -8142,7 +8596,7 @@ function makeTextPlane(el: MappedEl, r: number): THREE.Mesh {
 	return mesh;
 }
 
-// ── 全量构建（无 LOD、无底纹理；照搬 3dtest build） ──────────
+// ── 全量构建（无 LOD、无底纹理） ─────────────────────────────
 // ── 连音线（tie/slur）流式点亮 ──────────────────────────────────
 // 连音线在 Verovio SVG 里是 <g class="tie/slur"> 下的曲线（闭合填充透镜形或开放 stroke），
 // 与谱线/符干共用 inkMat，没有 noteId。给每条连音线叠一层「点亮 overlay」（克隆几何 +
@@ -8272,6 +8726,7 @@ function elemCategoryOf(el: MappedEl): ElemCategory | null {
 	return null;
 }
 function refreshElemColors(): void {
+	renderDirty = true;
 	for (const tl of elemLights) {
 		const c = litColorFor(tl.ai);
 		tl.mat.color.setHex(c);
@@ -8335,7 +8790,7 @@ function updateElemLights(t: number): void {
 	const hi = focusX + r;
 	for (const el of elemLights) {
 		const mode: LitMode = surf.litEnabled ? surf[litModeKeyOf(el.category)] : "off";
-		if (mode === "off") {
+		if (mode === "off" || el.wx1 < lo || el.wx0 > hi) {
 			el.overlay.visible = false;
 			continue;
 		}
@@ -8405,7 +8860,7 @@ function mergeStaticScoreMeshes(): void {
 		mesh.userData.worldX1 = x1;
 		for (const old of list) {
 			stage.remove(old);
-			old.geometry.dispose();
+			deferGeometry(old.geometry, "merged-source-geometry");
 		}
 		stage.add(mesh);
 	}
@@ -8414,25 +8869,19 @@ function mergeStaticScoreMeshes(): void {
 function buildAll(): void {
 	recalcBallBaseZ(); // 凸起高度影响弧线落点/起终点线基准
 	clearImpacts();
+	toonMaterials.disposeAll();
+	toonMaterials.invalidate();
+	toonOutlines.clear();
 	for (const child of [...stage.children]) {
 		if (child === backplate) continue;
 		stage.remove(child);
 		const m = child as THREE.Mesh;
-		m.geometry?.dispose();
-		const mm = m.material as THREE.Material | THREE.Material[];
-		if (Array.isArray(mm))
-			mm.forEach((x) => {
-				(x as THREE.MeshBasicMaterial).map?.dispose();
-				x.dispose();
-			});
-		else {
-			(mm as THREE.MeshBasicMaterial)?.map?.dispose();
-			(mm as THREE.Material)?.dispose();
-		}
+		deferGeometry(m.geometry, "score-geometry");
+		deferMaterial(m.material, "score-material", true);
 	}
 	fillCache.clear();
 	targetMeshes.clear();
-	disposeLitBloomBatches();
+	resetLitBloomLayers();
 	litCount = 0;
 	elemLights = []; // overlay 已随上面的 stage 清空循环 dispose，这里只重置引用
 	// 连音线兜底用的 x→时间表：x 只在这里变（时刻由 bindTargetTimes 随时改，现取现算）
@@ -8559,21 +9008,30 @@ function buildAll(): void {
 	// 若该组已选贴图且有缓存，立即重新打上（改 rise / 玻璃切换后贴图不丢）
 	const scfg = surf.mat.score;
 	if (scfg.source === "network" && scfg.tex) {
-		void getTexSet("score", scfg.tex).then((set) => {
+		const requestEpoch = epoch.value;
+		void getTexSet("score", scfg.tex, scfg.texScale).then((set) => {
 			const cur = surf.mat.score;
-			if (cur.source !== "network" || cur.tex !== set.id) return;
+			if (
+				epoch.value !== requestEpoch ||
+				cur.source !== "network" ||
+				cur.tex !== set.id ||
+				cur.texScale !== scfg.texScale
+			) return;
 			applyTextureSet("score", set);
 		});
 	}
 	// 自检基线：这一轮之后 stage 应该正好有这么多子节点
 	mergeStaticScoreMeshes();
 	refreshLitBloomLayers();
+	if (surf.renderMode === "toon") toonOutlines.rebuild(stage, ballGroup, trailGroup);
 	stageBuiltCount = stage.children.length;
 }
 
 // ── 数据加载 ──────────────────────────────────────────────────
 const yieldUI = (): Promise<void> => new Promise((r) => setTimeout(r, 16));
 async function renderScore(name: string, xml: string): Promise<void> {
+	epoch.bump("score-load", "content");
+	const loadEpoch = epoch.value;
 	resetPlayer(); // 新谱 → 重置播放
 	themeResolved = false; // 新谱 → 重新解析主题（auto 跟随站点 + 自定义判定）
 	bootXmlLen = xml.length; // 自检用它判断上游（第 2/3 页）是否改过谱
@@ -8582,15 +9040,17 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	renderProg.show(t("p4.prog.build"));
 	renderProg.set(0.05, t("p4.prog.font"));
 	await yieldUI(); // 让"渲染中…"先刷出来
+	if (epoch.value !== loadEpoch) return;
 	await ensureTextFont(); // 文字矢量挤出依赖 Liberation 轮廓（失败回退贴图字块）
+	if (epoch.value !== loadEpoch) return;
 	renderProg.set(0.15, t("p4.prog.parse"));
-	// 优先消费第三页存的纯 path 谱面（midee.pathSvg：第二页编辑已原样应用、
+	// 优先消费第三页存的纯 path 谱面（lumiscore.pathSvg：第二页编辑已原样应用、
 	// 全部 <text> 已冻结为矢量轮廓）——进入本页前只处理 path 元素，文字相关
 	// 问题从源头消除。无缓存（未经第三页 / 序列化超限）则自渲染回退，并走
 	// 同一份编辑应用 + text→path 转换，保证与第三页谱面完全一致。
 	let svgStr: string | null = null;
 	try {
-		svgStr = sessionStorage.getItem("midee.pathSvg");
+		svgStr = sessionStorage.getItem("lumiscore.pathSvg");
 	} catch {
 		svgStr = null;
 	}
@@ -8599,14 +9059,17 @@ async function renderScore(name: string, xml: string): Promise<void> {
 		renderProg.set(0.25, t("p4.prog.layout"));
 		let fallback = vtk.renderToSVG(1);
 		await yieldUI();
+		if (epoch.value !== loadEpoch) return;
 		try {
 			const doc = new DOMParser().parseFromString(fallback, "image/svg+xml");
 			const srcSvg = doc.documentElement as unknown as SVGSVGElement;
 			const edits = loadSymbolEdits();
 			if (edits) applySymbolEdits(srcSvg, edits);
 			const fonts = await ensurePathFonts();
+			if (epoch.value !== loadEpoch) return;
 			// 第二页给文字指定的网络字体（MiSans）：先拉齐 woff2 分片再同步转 path
 			await preloadTextFonts(srcSvg);
+			if (epoch.value !== loadEpoch) return;
 			if (fonts) convertSvgTextsToPaths(srcSvg, fonts);
 			fallback = new XMLSerializer().serializeToString(srcSvg);
 		} catch {
@@ -8615,6 +9078,7 @@ async function renderScore(name: string, xml: string): Promise<void> {
 		svgStr = fallback;
 	}
 	await yieldUI();
+	if (epoch.value !== loadEpoch) return;
 	renderProg.set(0.45, t("p4.prog.map"));
 	const parsed = parseScore(svgStr);
 	allElems = mergeStaffLines(parsed.elems); // 谱线段间有 Verovio 留缝（2D 整页不可见，3D 局部放大断开）→ 同 y 段首尾相连
@@ -8625,7 +9089,7 @@ async function renderScore(name: string, xml: string): Promise<void> {
 		saveSurf();
 	}
 	scoreH = parsed.natH / PX_PER_UNIT;
-	measureStaffSpace(); // 先量谱线间距，再建球轨（中心圆片要用它）
+	measureStaffSpace(); // 先量谱线间距，再建球轨（球与特效尺寸要用它）
 	trackLength = parsed.natW / PX_PER_UNIT;
 	readOffsets(); // 第三页「播放 → 首尾留白」为权威：读入 axisLead/axisTail（并回显到面板下落时间）
 	syncAxisInputs(); // 顶栏「工具 ▾」的首尾偏移量跟着第三页的值显示（默认从第三页映射）
@@ -8643,7 +9107,7 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	rMin = R_FACTOR_MIN * scoreH * SCORE_SCALE; // scoreH 是内部单位，相机在世界坐标里 → 同乘
 	rMax = R_FACTOR_MAX * scoreH * SCORE_SCALE;
 	// 有相机存档时保留用户上次的视角高度（钳进本谱合法区间）；没存档才落预设。
-	// 无条件重置会把恢复值踩回默认，midee.cam3d 就永远「存得上、读不回」。
+	// 无条件重置会把恢复值踩回默认，lumiscore.cam3d 就永远「存得上、读不回」。
 	radius = camSaved ? clamp(radius, rMin, rMax) : clamp(CAM_DEFAULT.r, rMin, rMax);
 	shell.setTitle(name);
 	setInfo(
@@ -8662,6 +9126,7 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	focusX = CAM_DEFAULT.focus;
 	renderProg.set(0.7, t("p4.prog.geom"));
 	await yieldUI();
+	if (epoch.value !== loadEpoch) return;
 	buildAll();
 	renderProg.set(0.9, t("p4.prog.balls"));
 	initBalls(); // 小球轨迹（按轨分组 + 弧线链 + 球池），球初始停第一个音符
@@ -8674,6 +9139,8 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	water?.setCenterX(focusX);
 	applyViewCrop();
 	renderProg.done(t("p4.prog.ready"));
+	queueSpecCommit("score");
+	derivedDirty = true;
 }
 
 function escapeHtml(s: string): string {
@@ -8738,11 +9205,11 @@ function paintRepeatInfo(): void {
 		: t("cam.repeat.none");
 }
 
-/** 从第三页 midee.links 读用户给路径起的自定义名，按 trackKey 't<N>' 映射到音轨索引 */
+/** 从第三页 lumiscore.links 读用户给路径起的自定义名，按 trackKey 't<N>' 映射到音轨索引 */
 function linkPathName(trackIndex: number): string | undefined {
 	let raw: string | null = null;
 	try {
-		raw = sessionStorage.getItem("midee.links");
+		raw = sessionStorage.getItem("lumiscore.links");
 	} catch {
 		return undefined;
 	}
@@ -8764,7 +9231,7 @@ function linkPathName(trackIndex: number): string | undefined {
 	return undefined;
 }
 
-/** 从第三页 midee.links 读路径自定义颜色，按 trackKey 't<N>' 映射到音轨索引。
+/** 从第三页 lumiscore.links 读路径自定义颜色，按 trackKey 't<N>' 映射到音轨索引。
  *  测试台模式不创建（场景冻结：音轨改色/换音色入口全部隐藏）。 */
 let trackPanel: TrackPanelHandle | null = null;
 if (!BENCH) {
@@ -8789,7 +9256,7 @@ let bar: PlayerBarHandle | null = null;
 if (!BENCH) {
 	bar = createPlayerBar({
 		shell,
-		storageKey: "midee.float.player",
+		storageKey: "lumiscore.float.player",
 		getPlayer: () => player,
 		togglePlay: () => void togglePlay(),
 		// 竖屏底栏 / 超宽侧栏的「场景设置」：面板是贴边抽屉，按钮只管开合
@@ -8844,7 +9311,7 @@ function resetAllSurf(): void {
 		settingsPanel.refresh();
 	}, 0);
 }
-function resetSurfPage(page: string, envTab: string, motionTab: string): void {
+function resetSurfPage(page: string, envTab: string): void {
 	const d = structuredClone(surfDefaults);
 	const scene = sceneDefaultPatch();
 	const patch: Partial<SurfSettings> = {};
@@ -8869,15 +9336,7 @@ function resetSurfPage(page: string, envTab: string, motionTab: string): void {
 			groundWidth: scene.groundWidth, groundWidthAuto: true, groundFade: scene.groundFade,
 		});
 		else Object.assign(patch, { lighting: scene.lighting });
-	} else if (page === "general") {
-		Object.assign(patch, {
-			viewRadius: d.viewRadius, viewFeather: d.viewFeather, device: d.device,
-			rt: d.rt, fpsLimit: d.fpsLimit, showFps: d.showFps, rise: d.rise,
-			theme: d.theme, sceneTheme: "auto",
-			mat: { ...surf.mat, ground: scene.mat!.ground },
-			lighting: scene.lighting,
-		});
-	} else if (page === "path" || (page === "ball" && motionTab === "track")) {
+	} else if (page === "path") {
 		Object.assign(patch, {
 			trajShape: d.trajShape, jumpHeight: d.jumpHeight,
 			termLeadGap: d.termLeadGap, termTailGap: d.termTailGap,
@@ -8885,12 +9344,10 @@ function resetSurfPage(page: string, envTab: string, motionTab: string): void {
 			termLeadH: d.termLeadH, termTailH: d.termTailH,
 			trackLine: d.trackLine, startLine: d.startLine, endLine: d.endLine,
 		});
+	} else if (page === "trail") {
+		Object.assign(patch, { trailPct: d.trailPct });
 	} else if (page === "ball") {
-		if (motionTab === "trail") Object.assign(patch, {
-			trailFollowBall: d.trailFollowBall, trailColor: d.trailColor,
-			trailAlpha: d.trailAlpha, trailPct: d.trailPct, trailIntensity: d.trailIntensity,
-		});
-		else Object.assign(patch, {
+		Object.assign(patch, {
 			mat: { ...surf.mat, ball: d.mat.ball },
 			matTune: { ...surf.matTune, ball: d.matTune.ball },
 			ballSize: d.ballSize, brightBall: d.brightBall, glowBall: d.glowBall,
@@ -8912,7 +9369,7 @@ function resetSurfPage(page: string, envTab: string, motionTab: string): void {
 
 // 测试台模式：不建面板，用同形状桩占位（panelHandle?.syncDerived() 等调用点照常通过）
 const settingsPanel: SettingsPanelHandle = BENCH
-	? { el: document.createElement("div"), refresh: () => {}, syncDerived: () => {}, syncPerf: () => {} }
+	? { el: document.createElement("div"), refresh: () => {}, syncDerived: () => {}, syncPerf: () => {}, setPerfVisible: () => {} }
 	: createSettingsPanel(surf, (patch) => {
 			surfaceDirty = true;
 			if (patch.trailPct !== undefined) {
@@ -8923,7 +9380,7 @@ const settingsPanel: SettingsPanelHandle = BENCH
 				}
 			}
 			applySurf(patch); // 落盘在 applySurf 里统一做（saveSurf）
-		}, () => shell.openCache(), () => player?.playing === true, shell, resetAllSurf, resetSurfPage);
+		}, () => shell.openCache("texture"), () => player?.playing === true, shell, resetAllSurf, resetSurfPage);
 panelHandle = settingsPanel;
 // 竖屏（底栏）与超宽（侧栏）两种收纳态：设置面板当贴边抽屉用，默认收起，
 // 由「场景设置」按钮就地展开。回到横屏/中窄那两档时把它放回来——
@@ -8931,16 +9388,13 @@ panelHandle = settingsPanel;
 const spWin = document
 	.querySelector<HTMLElement>(".sp-host")
 	?.closest<HTMLElement>(".sh-float");
-const drawerBands = [
-	window.matchMedia("(max-aspect-ratio: 1/1)"),
-	window.matchMedia("(min-aspect-ratio: 2/1)"),
-];
+const isDrawerLayout = (): boolean => getEffectiveLayout() !== "topbar";
 let stowedByBand = false;
 /** 图钉钉住 = 常驻：既不随档位收摊，也不因回到画面操作而折叠 */
 const panelPinned = (): boolean => spWin?.dataset.pinned === "true";
 function syncPanelStow(): void {
 	if (!spWin || panelPinned()) return;
-	if (drawerBands.some((m) => m.matches)) {
+	if (isDrawerLayout()) {
 		if (!spWin.hidden) {
 			spWin.hidden = true;
 			stowedByBand = true;
@@ -8952,11 +9406,11 @@ function syncPanelStow(): void {
 }
 syncPanelStow();
 window.addEventListener("resize", syncPanelStow);
-for (const m of drawerBands) m.addEventListener("change", syncPanelStow);
+window.addEventListener("lumi:layout-mode", syncPanelStow);
 // 抽屉态下没钉住：手一回到画布上就把抽屉折起来（悬浮窗那两档不掺和）
 container.addEventListener("pointerdown", () => {
 	if (!spWin || spWin.hidden || panelPinned()) return;
-	if (!drawerBands.some((m) => m.matches)) return;
+	if (!isDrawerLayout()) return;
 	spWin.hidden = true;
 });
 
@@ -9006,6 +9460,7 @@ const syncShellTheme = (): void => {
 		saveSurf();
 	}
 	applyLitTheme(surf.theme);
+	queueSpecCommit("theme");
 };
 new MutationObserver(syncShellTheme).observe(document.documentElement, {
 	attributes: true,
@@ -9030,11 +9485,18 @@ onLocaleChange(() => {
 });
 
 function resize(): void {
+	renderDirty = true;
 	const w = container.clientWidth;
 	const h = container.clientHeight;
+	if (w <= 0 || h <= 0) return;
+	if (exportHold || previewHold || frameGraph.isLocked) {
+		pendingSize = { w, h };
+		return;
+	}
+	pendingSize = null;
 	camera.aspect = w / h;
-	camera.updateProjectionMatrix();
-	renderer.setSize(w, h);
+	updateSceneProjection(camera, effectiveProjection(), radius);
+	frameGraph.setSize(w, h);
 	bloom.setSize(w, h);
 	trailResolution.set(w, h); // meshline 材质分辨率（线宽像素换算依赖它）
 }
@@ -9059,8 +9521,6 @@ let visTime = 0; // 视觉播放位置（秒）
 let lastDriveT = -1; // 上一帧驱动给焦点/点亮的时间（非播放时仅在进度变化时驱动，避免抢手动相机）
 
 let lastAudioT = 0; // 上一帧的音频时钟读数（全站唯一时钟：平滑/水面/结束飞行增量全用它）
-let exportHold = false; // 导出期间挂起 animate 的场景更新与渲染，把 renderer 独占给逐帧循环
-let previewHold = false; // 导出弹窗预览期间挂起 animate：冻结场景，让预览渲染不与实时动画争抢
 /** 上一次 animate 真正跑起来的墙钟时刻（ms）：修复页签用它判断画面是不是冻住了 */
 let lastFrameAt = 0;
 let lastThrSyncAt = 0; // 上一次量发光缓冲峰值的时刻（peakLuma 不逐帧跑，见 animate）
@@ -9082,7 +9542,7 @@ let lastDprEvalAt = 0;
 
 /** 当前允许的 DPR 上限（cpu 固定 1） */
 function dprCeil(): number {
-	return surf.device === "cpu" ? 1 : Math.min(window.devicePixelRatio, 1.5);
+	return surf.device === "cpu" ? 1 : Math.min(window.devicePixelRatio, getDevicePolicy().maxDpr);
 }
 /** 取渲染器当前像素比在档位表里最近的下标（浮点容差，重建渲染器后自愈） */
 function dprStepOf(v: number): number {
@@ -9118,11 +9578,21 @@ function ensureLoop(): void {
 function animate(): void {
 	rafId = requestAnimationFrame(animate);
 	lastFrameAt = performance.now();
-	if (exportHold || previewHold) return; // 导出/预览期间挂起实时动画，renderer 交给导出或预览独占
+	if (exportHold || previewHold || renderer.getContext().isContextLost()) return;
+	frameScope.begin("preview");
+	try {
+		updateAndRenderFrame();
+	} catch (error) {
+		frameScope.abort(error instanceof Error ? error.message : String(error));
+		console.error("[渲染] 预览帧失败", error);
+	} finally {
+		frameScope.end();
+	}
+}
+
+function updateAndRenderFrame(): void {
+	flushLegacySpec();
 	const nowA = audioClockNow();
-	const elapsed = lastAudioT ? Math.max(0, nowA - lastAudioT) : 0.016;
-	const dt = Math.min(0.05, elapsed);
-	const tailDt = Math.min(0.25, elapsed * playbackEngine.speed);
 	lastAudioT = nowA;
 
 	const p = player;
@@ -9137,7 +9607,8 @@ function animate(): void {
 	}
 
 	if (ballEnded) {
-		visTime = Math.min(visualEnd(), Math.max(visTime, visualMusicEnd()) + tailDt);
+		const tailElapsed = Math.max(0, nowA - ballEndAudioClock) * playbackEngine.speed;
+		visTime = Math.min(visualEnd(), Math.max(visualMusicEnd(), toVisTime(player?.duration ?? 0)) + tailElapsed);
 	} else if (playing) {
 		// 视觉时间直接锁相播放器音频时钟（p.currentTime 与 Tone.Transport 调度同源）：
 		// 球/镜头/点亮永远与发声进度一致（含变速 speed）。此前用墙钟 dt 累加 + err 阈值
@@ -9151,62 +9622,25 @@ function animate(): void {
 		visTime = toVisTime(p ? p.currentTime : 0);
 	}
 
-	// 大跳（长距离拖进度条 / ±10s / 后台时钟跳变）：点亮与拖尾从零重算，
-	// 避免增量更新在错位 / 旧状态上叠加出残余音符与幽灵拖尾
-	if (lastDriveT >= 0 && Math.abs(visTime - lastDriveT) > 1.5) {
-		clearAllTrailHist();
-		resetLit();
-	}
-
-	const scoreT = visualToScoreTime(visTime);
-	updateBalls(visTime);
-	// 先确定本帧焦点，连音线/拖尾/撞击都使用同一帧的球位与相机。
-	const driveT = visTime;
-	const targetX = focusXAtTime(visTime, dur);
 	const changed = Math.abs(visTime - lastDriveT) > 1e-6;
-	if (playing || ballEnded) {
-		if (camMode === "timeline") updateFollowFocus(targetX, dt, visTime);
-	} else if (changed) {
-		if (camMode === "timeline") updateFollowFocus(targetX, dt, visTime, true);
+	const tailActive = ballEnded && visTime < visualEnd() - 1e-4;
+	// 暂停且画面没有变化时不再跑球段、点亮、拖尾、水面与 Bloom；设置/相机/尺寸
+	// 变更会把 renderDirty 置真，因此只省掉真正静止的帧，不牺牲交互响应。
+	if (p && !playing && !tailActive && !changed && !renderDirty) {
+		lastRenderAt = 0;
+		return;
 	}
-	updateElemLights(scoreT);
-	// 暂停时冻结拖尾与撞击；seek 大跳仍由 updateTrails 清空历史。
-	updateTrails(visTime, true, !playing && !ballEnded && p !== null);
-	if (playing || ballEnded || changed) {
-		setLitProgress(scoreT);
-		bar?.setProgress(toDisp(driveT), dispTotal());
-	}
-	lastDriveT = driveT;
+	renderDirty = false;
 
-	bgGround.position.x = focusX; // 背景组（地面/水面）跟随焦点平移，配合边缘淡出
-	if (surf.rt) keyLight.target.position.x = focusX * SCORE_SCALE; // 主光阴影随焦点平移（target 已入场景，矩阵自动更新）
-	// 任何更新环节抛错都不能跳过 renderer.render——preserveDrawingBuffer:false 下
-	// 漏一帧 = 画面闪黑一下（用户反馈的「时不时频闪」根因）。
-	try {
-		water?.update(dt);
-	} catch {
-		/* 水面异常不阻塞渲染 */
-	}
-	try {
-		// 暂停（非播放、非结束态且已有播放器）→ 冻结撞击动画，与拖尾/点亮一致
-		updateImpacts(!playing && !ballEnded && p !== null ? 0 : dt);
-	} catch {
-		/* 撞击特效异常不阻塞渲染 */
-	}
-	// 自动阈值按 1s 一拍补算：峰值会在 applyBloomSurf 之外变化（buildAll 重建
-	// mesh、点亮改色），而 peakLuma 要遍历上千个材质，逐帧量不划算。阈值自适应
-	// 不需要 200ms 精度，拉长到 1s 避免遍历与渲染帧高频叠加造成周期卡顿。
-	if (lastFrameAt - lastThrSyncAt > 1000) {
-		lastThrSyncAt = lastFrameAt;
-		syncBloomThreshold();
-	}
-	if (surf.rt && lastFrameAt - lastShadowAt >= 66 && (playing || ballEnded || Math.abs(focusX - lastShadowFocus) > 0.01)) {
-		lastShadowAt = lastFrameAt;
-		lastShadowFocus = focusX;
-		renderer.shadowMap.needsUpdate = true;
-	}
+	const spec = editor!.spec;
+	const derived = ensureDerivedScore(spec);
+	const logicalFrame = Math.round((visTime - derived.visualStart) * 60);
+	const state = deterministicKernel.deriveAt(spec, derived, logicalFrame, spec.seed);
+	lastSceneState = state;
+	renderOnce(state, spec, derived, false);
+	lastDriveT = visTime;
 	// 帧率限制只跳过 GPU 渲染：音频时钟、动画状态、相机和特效仍每个 rAF 更新。
-	const minFrameMs = surf.fpsLimit > 0 ? 1000 / surf.fpsLimit : 0;
+	const minFrameMs = effectiveSurf().fpsLimit > 0 ? 1000 / effectiveSurf().fpsLimit : 0;
 	const shouldRender = minFrameMs <= 0 || lastRenderAt === 0 || lastFrameAt - lastRenderAt >= minFrameMs - 1;
 	if (!shouldRender) return;
 	if (lastRenderAt > 0) {
@@ -9214,9 +9648,19 @@ function animate(): void {
 		renderFps = renderFps > 0 ? renderFps * 0.85 + instant * 0.15 : instant;
 	}
 	lastRenderAt = lastFrameAt;
-	renderer.info.reset();
-	bloom.renderFrame();
+	if (surf.renderMode === "toon") {
+		try {
+			toonMaterials.begin(scene, surf.toonLevels ?? 3);
+			camera.layers.set(0);
+			renderer.render(scene, camera);
+		} finally {
+			toonMaterials.restore(scene);
+		}
+	} else {
+		bloom.renderFrame();
+	}
 	contrast.sample(); // 与 render 同帧读亮度，隔帧读到的会是空缓冲
+	renderDirty = false;
 	// 自适应 DPR：每帧记录墙钟时间戳，每 2s 用平均帧时长评估一次（见 evalAdaptiveDpr）
 	dprFrameRing.push(lastFrameAt);
 	if (dprFrameRing.length > 180) dprFrameRing.shift();
@@ -9236,9 +9680,10 @@ function animate(): void {
 		__perfRing.t.shift();
 		__perfRing.fx.shift();
 	}
-	if (surf.showFps && lastFrameAt - lastPerfUiAt >= 250) {
+	if (lastFrameAt - lastPerfUiAt >= 250) {
 		lastPerfUiAt = lastFrameAt;
-		settingsPanel.syncPerf(renderFps);
+		if (surf.showFps) settingsPanel.syncPerf(renderFps);
+		window.dispatchEvent(new CustomEvent<number>('lumi:fps', { detail: renderFps }));
 	}
 }
 // DIAG-TEMP 性能/相机采样环（animate 首帧同步调用会先于本行之后声明，必须提前，定位后删除）
@@ -9288,9 +9733,10 @@ animate();
 		bloomBallSources: glowMatsOf("ball").length,
 		impactRings: ringPool.filter((r) => r.mesh.visible).length,
 		ringPositions: ringPool.filter((r) => r.mesh.visible).map((r) => ({ x: +r.mesh.position.x.toFixed(3), y: +r.mesh.position.y.toFixed(3), target: r.targetIdx })),
-		impactFlashes: impactFlashes.length,
 		sparksActive: sparkPoints.visible,
 		visTime: +visTime.toFixed(3),
+		playerPlaying: player?.playing ?? false,
+		engineState: playbackEngine.state,
 		audioTime: +visualToAudio(visTime).toFixed(3),
 		scoreTime: +visualToScoreTime(visTime).toFixed(3),
 		visualStart: +visualStart().toFixed(3),
@@ -9302,6 +9748,155 @@ animate();
 		tail: +axisTail.toFixed(3),
 	});
 };
+const deterministicDebug = globalThis as unknown as Record<string, unknown>;
+deterministicDebug.__kernelSeek = (frame: number) => {
+	flushLegacySpec();
+	const spec = editor!.spec;
+	const derived = ensureDerivedScore(spec);
+	frameScope.begin("kernel-seek", frame);
+	try {
+		const state = deterministicKernel.deriveAt(spec, derived, frame, spec.seed);
+		const hash = hashSceneState(state);
+		renderOnce(state, spec, derived);
+		lastFrameHash = hash;
+		return {
+			frame, hash, balls: state.balls.length, trails: state.trails.length,
+			trailCounts: state.trails.map(t => t.count).filter(n => n > 0),
+			visibleTrailMeshes: trailGroup.children.filter(o => o.visible).length,
+			trailDrawRanges: trailGroup.children.filter(o => o.visible).map(o => (o as THREE.Mesh).geometry?.drawRange.count),
+			opacities: {
+				balls: ballGroup.children.filter(o => o.visible && o.userData.kind === "ball").map(o => ((o as THREE.Mesh).material as THREE.MeshStandardMaterial).opacity),
+				trails: trailGroup.children.filter(o => o.visible).map(o => ((o as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity),
+			},
+		};
+	} catch (error) {
+		frameScope.abort(error instanceof Error ? error.message : String(error));
+		throw error;
+	} finally {
+		frameScope.end();
+	}
+};
+deterministicDebug.__diagFrameHash = (frame?: number) => {
+	if (frame === undefined) {
+		if (!lastSceneState) return lastFrameHash;
+		lastFrameHash = hashSceneState(lastSceneState);
+		return lastFrameHash;
+	}
+	const spec = editor!.spec;
+	const derived = ensureDerivedScore(spec);
+	return hashSceneState(deterministicKernel.deriveAt(spec, derived, frame, spec.seed));
+};
+deterministicDebug.__debugExportFrame = (frame: number, fps = 30) => {
+	flushLegacySpec();
+	const spec = editor!.frozenSnapshot();
+	const derived = ensureDerivedScore(spec);
+	renderExportFrame(frame, fps, spec, derived);
+	return { frame, fps, hash: lastSceneState ? hashSceneState(lastSceneState) : lastFrameHash, image: renderer.domElement.toDataURL("image/png") };
+};
+deterministicDebug.__abRun = (count = 120, fps = 30) => {
+	const spec = editor!.spec;
+	const derived = ensureDerivedScore(spec);
+	const sequential = new DeterministicKernel();
+	const seeking = new DeterministicKernel();
+	const baseline: SceneState[] = [];
+	for (let i = 0; i < count; i++)
+		baseline.push(sequential.deriveAt(spec, derived, exportFrameToLogical(i, fps), spec.seed));
+	for (let i = count - 1; i >= 0; i--) {
+		const direct = seeking.deriveAt(spec, derived, exportFrameToLogical(i, fps), spec.seed);
+		const diff = compareSceneStates(baseline[i], direct);
+		if (!diff.equal) return { ok: false, frame: i, ...diff };
+	}
+	return { ok: true, frames: count, fps };
+};
+deterministicDebug.__diagInvariants = () => ({
+	glError: renderer.getContext().getError(),
+	contextLost: renderer.getContext().isContextLost(),
+	frameActive: frameScope.inFrame,
+	passActive: frameGraph.hasActivePass(),
+	graphLocked: frameGraph.isLocked,
+	editorLocked: editor!.locked,
+	renderDirty,
+	exportHold,
+	previewHold,
+	ballEnded,
+	rafId,
+	lastDriveT,
+	visTime,
+	pendingSpecLabel,
+	specCommitRaf,
+	renderCalls: renderer.info.render.calls,
+	deferredDisposals: deferredDisposer.pending,
+	resources: resourceTable.size,
+	bloomHandleLive: resourceTable.resolve(bloomHandle) === bloom,
+	waterHandleLive: waterHandle ? resourceTable.resolve(waterHandle) === water?.mesh : true,
+	epoch: epoch.value,
+	world: epoch.world,
+	frameHash: lastSceneState ? hashSceneState(lastSceneState) : lastFrameHash,
+	background: scene.background instanceof THREE.Color ? scene.background.getHexString() : null,
+	camera: {
+		position: camera.position.toArray(),
+		quaternion: camera.quaternion.toArray(),
+		aspect: camera.aspect,
+		layers: camera.layers.mask,
+		projection: camera.projectionMatrix.elements,
+		view: camera.view ? { ...camera.view } : null,
+	},
+	ink: {
+		color: inkMat.color.getHexString(),
+		emissive: inkMat.emissive.getHexString(),
+		intensity: inkMat.emissiveIntensity,
+	},
+	visibleStage: stage.children.filter((child) => child.visible).length,
+	bloom: bloom.params(),
+	drawingBuffer: [renderer.domElement.width, renderer.domElement.height],
+	targets: frameGraph.allTargets().map((target) => ({
+		name: target.texture.name,
+		width: target.width,
+		height: target.height,
+		type: target.texture.type,
+		colorSpace: target.texture.colorSpace,
+		depth: target.depthBuffer,
+		samples: target.samples,
+	})),
+	memory: { ...renderer.info.memory },
+});
+deterministicDebug.__diagRecordingCycle = (frame = 60) => {
+	flushLegacySpec();
+	const spec = editor!.frozenSnapshot();
+	const derived = ensureDerivedScore(spec);
+	const before = [renderer.domElement.width, renderer.domElement.height];
+	const snapshot = PreviewSnapshot.capture(renderer, camera, bloom, water);
+	const recording = new RecordingController(editor!, frameGraph);
+	const oldStyle = container.style.cssText;
+	renderer.setPixelRatio(1);
+	recording.prewarm(320, 180);
+	exportHold = true;
+	let lockedSize: number[] = [];
+	try {
+		bloom.setSize(320, 180);
+		camera.aspect = 320 / 180;
+		updateSceneProjection(camera, effectiveProjection(), radius);
+		container.style.width = "123px";
+		window.dispatchEvent(new Event("resize"));
+		lockedSize = [renderer.domElement.width, renderer.domElement.height];
+		recording.startCapture();
+		renderExportFrame(frame, 30, spec, derived);
+		recording.startFlush();
+	} finally {
+		exportHold = false;
+		container.style.cssText = oldStyle;
+		recording.finish();
+		snapshot.restore();
+		resize();
+	}
+	return {
+		before,
+		lockedSize,
+		after: [renderer.domElement.width, renderer.domElement.height],
+		invariants: (deterministicDebug.__diagInvariants as () => unknown)(),
+	};
+};
+
 // DIAG-TEMP 画面亮度采样（renderFrame 后同帧 readPixels 有效）
 const __diagG = globalThis as unknown as {
 	__diagReadFrame?: () => void;
@@ -9519,7 +10114,7 @@ __diagG.__diagReadFrame = () => {
 		const want = Math.min(n, Math.max(0, Math.floor(opts.lit)));
 		litCount = want;
 		for (let i = 0; i < n; i++) {
-			const b = i < want ? litBrightFor(i) : inkMat.emissiveIntensity ?? 0;
+			const b = isNoteLit(i) ? litBrightFor(i) : inkMat.emissiveIntensity ?? 0;
 			for (const m of targetMeshes.get(i) ?? [])
 				(m.material as THREE.MeshStandardMaterial).emissiveIntensity = b;
 		}
@@ -9547,21 +10142,38 @@ __diagG.__diagReadFrame = () => {
 // 初始 bloom 参数与四源光效权重：放在全部模块状态就位之后、首帧之前调用一次
 // （它要读 ballTracks / targetMeshes，早于这里会踩 TDZ）。
 applyBloomSurf();
+if (surf.renderMode === "toon") {
+	applyCam();
+	applyToonPresentation();
+	toonOutlines.rebuild(stage, ballGroup, trailGroup);
+	updateRenderPanel();
+}
+function applyPolicyRuntime(policy: ReturnType<typeof getDevicePolicy>): void {
+	applyBloomSurf();
+	applyRT();
+	const water = ensureWater();
+	water.setVisible(effectiveSurf().waterOn);
+	renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, policy.maxDpr));
+	resize();
+	queueSpecCommit("device-policy");
+	panelHandle?.refresh();
+}
+subscribeDevicePolicy((policy) => {
+	if (exportHold || previewHold) {
+		pendingDevicePolicy = policy;
+		return;
+	}
+	applyPolicyRuntime(policy);
+});
+window.addEventListener('lumi:scene-perf', (event) => {
+	applySurf((event as CustomEvent<Partial<SurfSettings>>).detail);
+});
+window.addEventListener('lumi:fps-move', () => { renderDirty = true; });
 
 // ── 启动 ───────────────────────────────────────────────────────
 async function boot(): Promise<void> {
-	let xml = sessionStorage.getItem("midee.xml");
-	let name = sessionStorage.getItem("midee.name");
-	// DIAG-TEMP 诊断入口：无乐谱时 ?diagSample 自动加载示例谱，便于复现光效问题，定位后删除
-	if (!xml && /[?&]diagSample=/.test(location.search)) {
-		try {
-			const resp = await fetch("/src/3dtest/sample.xml");
-			xml = await resp.text();
-			name = "diag-sample";
-		} catch (e) {
-			console.error("diag sample load failed", e);
-		}
-	}
+	let xml = sessionStorage.getItem("lumiscore.xml");
+	let name = sessionStorage.getItem("lumiscore.name");
 	const ok = await initVerovio();
 	if (!ok) {
 		setInfo(() => t("p4.info.engineFail"));
@@ -9581,8 +10193,6 @@ async function boot(): Promise<void> {
 		// 没有乐谱数据就是没有：保留空状态卡片（顶栏照常可用），不塞示例谱
 		setInfo(() => t("p4.info.waiting"));
 	}
-	// 场景首帧后：auto 主题 + 第三页自定义路径色 → 弹同步弹窗（renderScore 已构建完场景）
-	void maybePromptSyncPaths();
 	if (!BENCH) await initPlayer(); // MIDI 播放器（采样钢琴；无 MIDI 时静默跳过）。测试台暂无播放控件，跳过（不加载音色）
 	// 载入完这张谱扫一次。延后一拍：首帧还在补贴图/补几何，立刻扫到的全是中间态。
 	setTimeout(() => patrol("boot"), 600);
@@ -9595,7 +10205,7 @@ void boot().catch((err) => {
 });
 
 // ═══════════ 播放系统（Tone 采样钢琴 + Part 调度 + 时钟；UI 走共享播放条） ═══════════
-// 链路：sessionStorage.midee.midi(base64) → @tonejs/midi 解析 → Tone.Sampler 采样
+// 链路：sessionStorage.lumiscore.midi(base64) → @tonejs/midi 解析 → Tone.Sampler 采样
 // → Tone.Part 单入口调度（播放/seek 复用一次构建）→ AudioContext 时钟 → 焦点 x 绑定
 // 播放/暂停、进退 10s、进度、音量、速度等控件全部由 shell/playerbar.ts 统一构建，
 // 这里只负责把播放器回调转发给播放条与 3D 场景（焦点跟随 / 点亮 / 小球）。
@@ -9622,10 +10232,16 @@ function playerEnd(): void {
 	bar?.setPlaying(false);
 	bar?.setProgress(toDisp(toVisTime(player?.duration ?? 0)), dispTotal());
 	ballEnded = true;
+	ballEndAudioClock = audioClockNow();
 }
 
 function resetPlayer(): void {
+	playerEpoch++;
+	playerInit = null;
 	player?.stop();
+	player?.dispose();
+	player = null;
+	(window as unknown as { __lumiPlayer: ScorePlayer | null }).__lumiPlayer = null;
 	camAnchorX = 0;
 	bar?.setPlaying(false);
 	bar?.setProgress(0, dispTotal());
@@ -9641,39 +10257,49 @@ function resetPlayer(): void {
 let playerInit: Promise<void> | null = null
 async function initPlayer(): Promise<void> {
 	if (playerInit) return playerInit
-	playerInit = (async () => {
+	const epoch = playerEpoch
+	const pending = (async () => {
 		const b64 = playbackMidiB64();
 		if (!b64) return;
 		const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-		if (player) {
-			player.dispose();
-		}
-		player = new MideePlayer({
+		player?.dispose();
+		const nextPlayer = new ScorePlayer({
 			onProgress: playerProgress,
 			onEnd: playerEnd,
 			onState: () => bar?.setPlaying(player?.playing === true),
 		});
-		(window as unknown as { __mideePlayer: MideePlayer | null }).__mideePlayer =
-			player;
+		player = nextPlayer;
+		(window as unknown as { __lumiPlayer: ScorePlayer | null }).__lumiPlayer =
+			nextPlayer;
 		try {
-			await player.load(bytes, sessionStorage.getItem("midee.name") ?? undefined);
+			await nextPlayer.load(bytes, sessionStorage.getItem("lumiscore.name") ?? undefined);
+			if (epoch !== playerEpoch) {
+				if (player === nextPlayer) {
+					nextPlayer.dispose();
+					player = null;
+				}
+				return;
+			}
 			bar?.attachPlayer(); // 灌入持久化的音量 / 速度
-			bar?.setProgress(toDisp(toVisTime(player.currentTime)), dispTotal());
+			bar?.setProgress(toDisp(toVisTime(nextPlayer.currentTime)), dispTotal());
 			if (playTargets.length) {
-				initBalls();
-				visTime = toVisTime(player.currentTime);
+				visTime = toVisTime(nextPlayer.currentTime);
 				relightToCurrent();
 			}
 			trackPanel?.refresh();
 		} catch (e) {
 			console.error("player load failed:", e);
-			player = null;
+			if (player === nextPlayer) {
+				nextPlayer.dispose();
+				player = null;
+			}
 		}
 	})()
+	playerInit = pending
 	try {
-		await playerInit
+		await pending
 	} finally {
-		playerInit = null
+		if (playerInit === pending) playerInit = null
 	}
 }
 
@@ -9717,7 +10343,7 @@ function openExportDialog(): void {
 }
 
 function exportBaseName(): string {
-	const raw = sessionStorage.getItem("midee.name") ?? "lumiscore";
+	const raw = sessionStorage.getItem("lumiscore.name") ?? "lumiscore";
 	const clean = raw.replace(/[\\/:*?"<>|]+/g, "_").trim();
 	return clean || "lumiscore";
 }
@@ -9750,7 +10376,12 @@ const exportApi: ExportApi = {
 	capturePreview: (image) => capturePreviewImage(image),
 	setPreviewActive: (active) => {
 		previewHold = active;
-		if (active) player?.pause(); // 打开预览弹窗：暂停播放并冻结场景动画
+		if (active) {
+			exportUiFreeze.enter();
+			player?.pause(); // 打开预览弹窗：暂停播放并冻结场景动画
+		} else {
+			exportUiFreeze.leave();
+		}
 		// 关闭时仅恢复动画循环，不自动续播（交由用户控制）
 	},
 	exportModel: (opts, on) => exportModelFile(opts, on),
@@ -9766,7 +10397,10 @@ const exportApi: ExportApi = {
 			includePrefs: opts.includePrefs,
 			includeCam: opts.includeCam,
 			includeTime: opts.includeTime,
-			includeResources: opts.includeResources,
+			soundfont: opts.soundfont,
+			trackPrefs: opts.trackPrefs,
+			scoreMode: opts.scoreMode,
+			textFallback: opts.textFallback,
 		});
 		on("finalizing", 1, undefined);
 	},
@@ -9785,16 +10419,27 @@ interface BuiltModel {
 }
 
 /** 一段运动在 MIDI 时间 t 时的局部位置（复刻 updateBalls 的核心，绕过视野裁剪） */
+function kernelSegmentOf(s: BallSeg): KernelSegment {
+	return {
+		id: "",
+		kind: s.kind,
+		ta: s.ta,
+		tb: s.tb,
+		ax: s.ax,
+		ay: s.ay,
+		bx: s.bx,
+		by: s.by,
+		aNode: s.aNode,
+		bNode: s.bNode,
+		dist: Math.hypot(s.bx - s.ax, s.by - s.ay),
+	};
+}
+
 function segPosition(s: BallSeg, t: number): THREE.Vector3 {
-	const dist = Math.hypot(s.bx - s.ax, s.by - s.ay);
 	const span = Math.max(1e-6, s.tb - s.ta);
-	const par = Math.min(1, Math.max(0, (t - s.ta) / span));
-	const u = arcParamAt(segArc(s, dist), par);
-	return new THREE.Vector3(
-		s.ax + (s.bx - s.ax) * u,
-		s.ay + (s.by - s.ay) * u,
-		BALL_Z + arcHeightAt(s.kind, u, dist),
-	);
+	const u = Math.min(1, Math.max(0, (t - s.ta) / span));
+	const p = ballPositionAt(editor!.spec, { staffSpace, ballZ: BALL_Z }, kernelSegmentOf(s), u);
+	return new THREE.Vector3(p[0], p[1], p[2]);
 }
 
 /** 一串轨迹点 → 锥形"彗尾"管（头粗尾细，沿点序从尾到头按幂放大半径）：
@@ -9866,25 +10511,26 @@ function splitBallPosAt(
 	t: number,
 	out: THREE.Vector3,
 ): void {
-	if (t < s4.ta) {
-		const span = Math.max(1e-6, s3.tb - s3.ta);
-		const par = Math.min(1, Math.max(0, (t - s3.ta) / span));
-		const dC = sp.centerPos.distanceTo(sp.p3);
-		out.set(
-			sp.p3.x + (sp.centerPos.x - sp.p3.x) * par,
-			sp.p3.y + (sp.centerPos.y - sp.p3.y) * par,
-			BALL_Z + arcHeightAt("edge", par, dC),
-		);
-	} else {
-		const span = Math.max(1e-6, s4.tb - s4.ta);
-		const par = Math.min(1, Math.max(0, (t - s4.ta) / span));
-		const dC = sp.p5.distanceTo(sp.centerPos);
-		out.set(
-			sp.centerPos.x + (sp.p5.x - sp.centerPos.x) * par,
-			sp.centerPos.y + (sp.p5.y - sp.centerPos.y) * par,
-			BALL_Z + arcHeightAt("edge", par, dC),
-		);
-	}
+	const first = t < s4.ta;
+	const segment = first ? s3 : s4;
+	const from = first ? sp.p3 : sp.centerPos;
+	const to = first ? sp.centerPos : sp.p5;
+	const span = Math.max(1e-6, segment.tb - segment.ta);
+	const u = Math.min(1, Math.max(0, (t - segment.ta) / span));
+	const p = ballPositionAt(editor!.spec, { staffSpace, ballZ: BALL_Z }, {
+		id: "split",
+		kind: "edge",
+		ta: segment.ta,
+		tb: segment.tb,
+		ax: from.x,
+		ay: from.y,
+		bx: to.x,
+		by: to.y,
+		aNode: -1,
+		bNode: -1,
+		dist: from.distanceTo(to),
+	}, u);
+	out.set(p[0], p[1], p[2]);
 }
 
 /** 一串轨迹点 → 细管（≥3 点走 CatmullRom；2 点退化为圆柱，用于起终点直线） */
@@ -9981,6 +10627,8 @@ function buildModelScene(opts: ModelExportOpts): BuiltModel {
 		{
 			const endT = dispTotal();
 			for (const ti of litMatCache.keys()) {
+				// 模型里保留全部音符与材质槽，但 unlit 目标不生成点亮动画。
+				if (isUnlitTarget(ti)) continue;
 				const t0 = toDisp(scoreTimeToVis(playTargets[ti]!.time));
 				if (t0 >= endT) continue;
 				litAnim.push({ ti, on: t0, off: endT, color: litColorFor(ti) });
@@ -10033,14 +10681,28 @@ function buildModelScene(opts: ModelExportOpts): BuiltModel {
 		root.add(group);
 	}
 
-	// ②b 拖尾：沿每段轨迹烘一根锥形"彗尾"管（头粗尾细，颜色/亮度按该路径）。
-	// 拖尾本身是逐帧效果，静态模型取"沿整段路径的水滴锥"作为它的烘焙形态。
+	// ②b 拖尾：沿每段轨迹烘一根锥形"彗尾"管（头粗尾细）。
+	// 静态导出也不保留独立拖尾外观：颜色/亮度与同路径小球使用相同导出参数。
+	const exportBallMaterials = new Map<number, THREE.MeshStandardMaterial>();
+	const exportBallMaterialFor = (bt: BallTrack): THREE.MeshStandardMaterial => {
+		const existing = exportBallMaterials.get(bt.pathIdx);
+		if (existing) return existing;
+		const color = cfgBallColor(bt.color, bt.pathIdx);
+		const material = new THREE.MeshStandardMaterial({
+			color,
+			roughness: 0.32,
+			emissive: color,
+			emissiveIntensity: effNum("brightBall", bt.pathIdx) * 0.22,
+		});
+		exportBallMaterials.set(bt.pathIdx, material);
+		disposables.push({ material });
+		return material;
+	};
 	if (opts.includeTrails) {
 		const group = new THREE.Group();
 		group.name = "Trails";
 		const buf = new Float32Array(ARC_MAX_PTS * 3);
 		for (const bt of ballTracks) {
-			const color = cfgBallColor(bt.color, bt.pathIdx);
 			const rHead = ballRadiusOf(bt.pathIdx) * 0.85;
 			for (const s of bt.segs) {
 				const n = writeSegPoints(s, buf);
@@ -10056,16 +10718,10 @@ function buildModelScene(opts: ModelExportOpts): BuiltModel {
 					);
 				const geo = cometFromPoints(pts, rHead, TRAIL_TAPER_POWER);
 				if (!geo) continue;
-				const material = new THREE.MeshStandardMaterial({
-					color,
-					roughness: 0.45,
-					emissive: color,
-					emissiveIntensity: effNum("brightBall", bt.pathIdx) * 0.12,
-				});
-				const tm = new THREE.Mesh(geo, material);
+				const tm = new THREE.Mesh(geo, exportBallMaterialFor(bt));
 				tm.name = "trail";
 				group.add(tm);
-				disposables.push({ geometry: geo, material });
+				disposables.push({ geometry: geo });
 			}
 		}
 		root.add(group);
@@ -10082,7 +10738,6 @@ function buildModelScene(opts: ModelExportOpts): BuiltModel {
 		const tracks: THREE.KeyframeTrack[] = [];
 
 		for (const bt of ballTracks) {
-			const color = cfgBallColor(bt.color, bt.pathIdx); // 面板改过的路径色
 			const r = ballRadiusOf(bt.pathIdx);
 			let ballGeo = geoByRadius.get(r);
 			if (!ballGeo) {
@@ -10090,13 +10745,7 @@ function buildModelScene(opts: ModelExportOpts): BuiltModel {
 				geoByRadius.set(r, ballGeo);
 				disposables.push({ geometry: ballGeo });
 			}
-			const material = new THREE.MeshStandardMaterial({
-				color,
-				roughness: 0.32,
-				emissive: color,
-				emissiveIntensity: effNum("brightBall", bt.pathIdx) * 0.22,
-			});
-			disposables.push({ material });
+			const material = exportBallMaterialFor(bt);
 			for (let si = 0; si < bt.segs.length; si++) {
 				if (bt.split && si === bt.split.branchSeg) continue;
 				const s = bt.segs[si]!;
@@ -10272,7 +10921,7 @@ async function exportModelFile(
 	} finally {
 		for (const d of built.disposables) {
 			d.geometry?.dispose();
-			if (Array.isArray(d.material)) d.material.forEach((m) => m.dispose());
+			if (Array.isArray(d.material)) d.material.forEach((m) => { m.dispose(); });
 			else d.material?.dispose();
 		}
 	}
@@ -10294,14 +10943,8 @@ const BITRATE_TIER_MUL: Record<VideoExportOpts["bitrateTier"], number> = {
 };
 
 function isLowPerf(): boolean {
-	const nav = navigator as Navigator & { deviceMemory?: number };
-	const cores = navigator.hardwareConcurrency ?? 8;
-	const mem = nav.deviceMemory ?? 8;
-	return (
-		cores <= 4 ||
-		mem <= 4 ||
-		/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
-	);
+	const policy = getDevicePolicy();
+	return policy.tier <= 2 || policy.mode === 'performance';
 }
 
 /** 探测某组 H.264 参数是否被当前浏览器/硬件编码支持 */
@@ -10346,12 +10989,12 @@ async function pickVideoConfig(
 	aspect: number,
 	bitrateMul = 1,
 ): Promise<{ w: number; h: number; fps: number; bitrate: number; downgraded: string[] }> {
-	const low = isLowPerf();
+	const policy = getDevicePolicy();
 	const downgraded: string[] = [];
-	const maxH = low ? Math.min(wantH, 1080) : wantH;
-	const maxFps = low ? Math.min(wantFps, 30) : wantFps;
-	if (low && (wantH > 1080 || wantFps > 30))
-		downgraded.push("低性能设备，已封顶 1080p / 30fps");
+	const maxH = Math.min(wantH, policy.exportMaxHeight);
+	const maxFps = Math.min(wantFps, policy.exportMaxFps);
+	if (wantH > maxH || wantFps > maxFps)
+		downgraded.push(`设备策略已封顶 ${maxH}p / ${maxFps}fps`);
 
 	for (let hi = HEIGHT_TIERS.indexOf(maxH); hi >= 0; hi--) {
 		const h = HEIGHT_TIERS[hi]!;
@@ -10371,7 +11014,9 @@ async function pickVideoConfig(
 	throw new Error(t("ex.err.h264"));
 }
 
-/** 把 ParsedMidi 离线渲染到与视频相同的显示时间轴 */
+/** 把 ParsedMidi 离线渲染到与视频相同的显示时间轴。
+ *  混音与实时播放同口径：主音量（lumiscore.volume）、每轨音量/静音、
+ *  面板手选音色全部跟随；静音轨直接跳过（不建音色、不下载）。 */
 async function renderExportAudio(
 	tracks: import("./player").MidiTrack[],
 	total: number,
@@ -10388,17 +11033,36 @@ async function renderExportAudio(
 	const prev = getContext();
 	setContext(offline);
 	try {
-		const master = new Gain(0.9);
-		master.connect(getDestination());
+		let masterVol = 1;
+		try {
+			const n = Number(localStorage.getItem("lumiscore.volume"));
+			if (Number.isFinite(n)) masterVol = Math.max(0, Math.min(1.5, n / 100));
+		} catch {
+			/* 默认 100% */
+		}
+		// 与实时主链同构：各轨 Gain → master → Limiter(-1dB) → 输出
+		const limiter = new Limiter(-1);
+		limiter.connect(getDestination());
+		const master = new Gain(masterVol).connect(limiter);
 		for (const tr of tracks) {
-			const inst = await createInstrument(
-				tr.instrumentId,
-				tr.sfName,
-				tr.notes.map((n) => n.pitch),
-			);
+			if (player?.getTrackMute(tr.id)) continue;
+			const tg = player?.getTrackSoundState(tr.id)?.target;
+			const opts: CreateInstrumentOptions = {};
+			let sf = tr.sfName;
+			if (tg?.kind === "pianoSample") opts.force = "pianoSample";
+			else if (tg?.kind === "synth") opts.force = "synth";
+			else if (tg?.kind === "online") {
+				opts.force = "online";
+				sf = tg.sfName;
+			}
+			const inst = await createInstrument(tr.instrumentId, sf, opts);
+			const trackGain = new Gain(player?.getTrackVolume(tr.id) ?? 1);
 			try {
+				trackGain.connect(
+					master as unknown as Parameters<typeof trackGain.connect>[0],
+				);
 				inst.output.connect(
-					master as unknown as Parameters<typeof inst.output.connect>[0],
+					trackGain as unknown as Parameters<typeof inst.output.connect>[0],
 				);
 			} catch {
 				/* 接线失败最坏该轨无声，不拖垮渲染 */
@@ -10442,21 +11106,24 @@ async function renderExportAudio(
 }
 
 /** 逐帧定位到视频时间 videoT（含首尾留白）并渲染一帧；与 animate 的更新顺序一致 */
-function renderExportFrame(videoT: number, fps: number): void {
-	const dur = player?.duration ?? 0;
-	const t = visualStart() + Math.max(0, Math.min(dispTotal(), videoT));
-	const scoreT = visualToScoreTime(t);
-	updateBalls(t);
-	const targetX = focusXAtTime(t, dur);
-	if (camMode === "timeline") updateFollowFocus(targetX, 1 / fps, t, true);
-	updateElemLights(scoreT);
-	updateTrails(t, true);
-	setLitProgress(scoreT);
-	bgGround.position.x = focusX;
-	if (surf.rt) keyLight.target.position.x = focusX * SCORE_SCALE;
-	water?.update(1 / fps);
-	updateImpacts(1 / fps);
-	bloom.renderFrame(); // 导出帧同样走选择性 bloom
+function renderExportFrame(
+	frameIndex: number,
+	fps: number,
+	spec: ProjectSpec,
+	derived: DerivedScore,
+): void {
+	const logicalFrame = exportFrameToLogical(frameIndex, fps);
+	frameScope.begin("export", logicalFrame);
+	try {
+		const state = deterministicKernel.deriveAt(spec, derived, logicalFrame, spec.seed);
+		lastSceneState = state;
+		renderOnce(state, spec, derived);
+	} catch (error) {
+		frameScope.abort(error instanceof Error ? error.message : String(error));
+		throw error;
+	} finally {
+		frameScope.end();
+	}
 }
 
 async function exportVideoFile(
@@ -10464,7 +11131,7 @@ async function exportVideoFile(
 	onProgress: ExportProgress,
 	isCancelled: () => boolean,
 ): Promise<void> {
-	const total = dispTotal();
+	let total = dispTotal();
 	if (!allElems.length) throw new Error(t("ex.noScore"));
 	if (total <= 0.05) throw new Error(t("ex.err.emptyTimeline"));
 	if (typeof VideoEncoder === "undefined") {
@@ -10494,9 +11161,9 @@ async function exportVideoFile(
 	// 画面比例框（与顶栏辅助虚线同一 contain 口径，画在「顶栏以下可视区」里）：
 	// source = 整个可视区；其余 = 按比例居中裁掉两边
 	const rc = (() => {
-		const ar = opts.ratio === "source" ? null : aspectById(opts.ratio);
-		if (!ar) return { x: view.x, y: view.y, w: view.w, h: view.h };
-		const c = cropRectFor(view.w, view.h, ar.ratio);
+		const ratio = opts.ratio === "source" ? null : ratioById(opts.ratio);
+		if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) return { x: view.x, y: view.y, w: view.w, h: view.h };
+		const c = cropRectFor(view.w, view.h, ratio);
 		return { x: view.x + c.x, y: view.y + c.y, w: c.w, h: c.h };
 	})();
 	const cfg = await pickVideoConfig(
@@ -10508,10 +11175,21 @@ async function exportVideoFile(
 	if (cfg.downgraded.length)
 		console.info("[导出] 视频参数降级：", cfg.downgraded.join("；"));
 
+	flushLegacySpec();
+	const frozenSpec = editor!.frozenSnapshot();
+	const frozenDerived = ensureDerivedScore(frozenSpec);
+	const exportEpoch = epoch.value;
+	const exportRevision = frozenSpec.revision;
+	total = frozenDerived.total;
 	const exporter = new VideoExporter(renderer.domElement);
-	const prevPixelRatio = renderer.getPixelRatio();
+	const previewSnapshot = PreviewSnapshot.capture(renderer, camera, bloom, water);
+	const recording = new RecordingController(editor!, frameGraph);
+	renderer.setPixelRatio(1);
+	recording.prewarm(cfg.w, cfg.h);
 	exportHold = true;
 	try {
+		bloom.setSize(cfg.w, cfg.h);
+		trailResolution.set(cfg.w, cfg.h);
 		// 离线音频渲染期间也挂起实时循环，避免与导出争抢主线程/GPU。
 		let audio: AudioBuffer | undefined;
 		if (opts.includeAudio && player && player.tracks.length) {
@@ -10529,15 +11207,11 @@ async function exportVideoFile(
 			}
 		}
 		cancel();
-		// 临时切到导出分辨率（updateStyle=false：只改 drawing buffer，不动 CSS 尺寸）
-		renderer.setPixelRatio(1);
-		renderer.setSize(cfg.w, cfg.h, false);
-		bloom.setSize(cfg.w, cfg.h);
 		// GPU 只渲染裁剪区域：全画面按 cfg.h/rc.h 等比放大后，用 viewOffset 取中间那块
 		{
 			const scale = cfg.h / rc.h;
-			const fullW = Math.max(2, Math.round(container.clientWidth * scale));
-			const fullH = Math.max(2, Math.round(container.clientHeight * scale));
+			const fullW = Math.max(2, Math.round(view.w * scale));
+			const fullH = Math.max(2, Math.round(view.h * scale));
 			camera.aspect = fullW / fullH;
 			camera.setViewOffset(
 				fullW,
@@ -10548,14 +11222,17 @@ async function exportVideoFile(
 				rc.h * scale,
 			);
 		}
-		camera.updateProjectionMatrix();
+		updateSceneProjection(camera, effectiveProjection(), radius);
 		clearAllTrailHist();
+		await renderer.compileAsync(scene, camera);
+		recording.startCapture();
 
 		onProgress(
 			"video",
 			0,
 			`${cfg.w}×${cfg.h} · ${cfg.fps}fps${audio ? "" : t("ex.note.muted")}`,
 		);
+		let exportFrameIndex = 0;
 		await exporter.export({
 			fps: cfg.fps,
 			duration: total,
@@ -10570,14 +11247,22 @@ async function exportVideoFile(
 				else if (stage === "Done") onProgress("done", 1);
 				else onProgress("finalizing", pct, t("ex.note.packMp4"));
 			},
-			onSeek: (time: number) => {
+			beforeFrame: (frame: number) => {
+				if (renderer.getContext().isContextLost())
+					throw new DOMException("Export context lost", "AbortError");
+				if (epoch.value !== exportEpoch || editor!.spec.revision !== exportRevision)
+					throw new Error("Export state changed while encoding");
+				exportFrameIndex = frame;
+			},
+			onSeek: () => {
 				cancel();
-				renderExportFrame(time, cfg.fps);
+				renderExportFrame(exportFrameIndex, cfg.fps, frozenSpec, frozenDerived);
 			},
 			onRenderFrame: (_time: number) => {
 				cancel();
 			},
 		});
+		recording.startFlush();
 		onProgress("done", 1);
 	} catch (e) {
 		if (isCancelled()) {
@@ -10590,8 +11275,8 @@ async function exportVideoFile(
 		throw e;
 	} finally {
 		exportHold = false;
-		camera.clearViewOffset(); // 裁剪偏移只属于本次导出，必须摘掉
-		renderer.setPixelRatio(prevPixelRatio);
+		recording.finish();
+		previewSnapshot.restore();
 		resize();
 		clearAllTrailHist();
 		for (const bt of ballTracks)
@@ -10601,6 +11286,8 @@ async function exportVideoFile(
 		player?.pause();
 		visTime = toVisTime(savedTime);
 		relightToCurrent();
+		flushLegacySpec();
+		replayQueuedInputs();
 	}
 }
 
@@ -10619,13 +11306,19 @@ async function exportImageFile(
 
 	const savedTime = player?.currentTime ?? 0;
 	player?.pause();
+	flushLegacySpec();
+	const frozenSpec = editor!.frozenSnapshot();
+	const frozenDerived = ensureDerivedScore(frozenSpec);
+	const imageEpoch = epoch.value;
+	const savedVisualTime = savedTime + frozenSpec.time.avOffsetSec;
+	const imageLogicalFrame = Math.round((savedVisualTime - frozenDerived.visualStart) * 60);
 
 	const view = visibleViewRect();
 	// 画面比例：source = 整个可视区；其余 = 按比例居中裁掉两边（与视频同一口径）
 	const rc = (() => {
-		const ar = opts.ratio === "source" ? null : aspectById(opts.ratio);
-		if (!ar) return { x: view.x, y: view.y, w: view.w, h: view.h };
-		const c = cropRectFor(view.w, view.h, ar.ratio);
+		const ratio = opts.ratio === "source" ? null : ratioById(opts.ratio);
+		if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) return { x: view.x, y: view.y, w: view.w, h: view.h };
+		const c = cropRectFor(view.w, view.h, ratio);
 		return { x: view.x + c.x, y: view.y + c.y, w: c.w, h: c.h };
 	})();
 
@@ -10641,20 +11334,19 @@ async function exportImageFile(
 		outH = Math.max(2, Math.floor(outH * k));
 	}
 
-	const prevPixelRatio = renderer.getPixelRatio();
-	const prevTrailX = trailResolution.x;
-	const prevTrailY = trailResolution.y;
+	const previewSnapshot = PreviewSnapshot.capture(renderer, camera, bloom, water);
+	const recording = new RecordingController(editor!, frameGraph);
+	renderer.setPixelRatio(1);
+	recording.prewarm(outW, outH);
 	exportHold = true; // 独占 renderer，暂停实时动画循环
 	try {
 		onProgress("preparing", 0.25, `${outW}×${outH}`);
-		renderer.setPixelRatio(1);
-		renderer.setSize(outW, outH, false);
 		bloom.setSize(outW, outH);
 		trailResolution.set(outW, outH);
 		{
 			const scale = outH / rc.h;
-			const fullW = Math.max(2, Math.round(container.clientWidth * scale));
-			const fullH = Math.max(2, Math.round(container.clientHeight * scale));
+			const fullW = Math.max(2, Math.round(view.w * scale));
+			const fullH = Math.max(2, Math.round(view.h * scale));
 			camera.aspect = fullW / fullH;
 			camera.setViewOffset(
 				fullW,
@@ -10665,34 +11357,54 @@ async function exportImageFile(
 				rc.h * scale,
 			);
 		}
-		camera.updateProjectionMatrix();
+		updateSceneProjection(camera, effectiveProjection(), radius);
+		await renderer.compileAsync(scene, camera);
+		if (renderer.getContext().isContextLost())
+			throw new DOMException("Export context lost", "AbortError");
+		if (epoch.value !== imageEpoch || editor!.spec.revision !== frozenSpec.revision)
+			throw new Error("Export state changed while preparing image");
+		recording.startCapture();
 
 		// 与实时画面一致：走选择性 bloom 后处理再同步抓帧
-		bloom.renderFrame();
-		onProgress("finalizing", 0.9, t("ex.note.packImage"));
 		const mime = opts.rasterFormat || "image/png";
 		const ext = mime === "image/jpeg" ? "jpg" : mime.split("/")[1] || "png";
 		const quality = mime === "image/jpeg" ? 0.92 : undefined;
-		const blob = await new Promise<Blob>((resolve, reject) => {
-			renderer.domElement.toBlob(
-				(b) => (b ? resolve(b) : reject(new Error("canvas toBlob failed"))),
-				mime,
-				quality,
-			);
-		});
+		let capture: Promise<Blob>;
+		frameScope.begin("image", imageLogicalFrame);
+		try {
+			const state = deterministicKernel.deriveAt(frozenSpec, frozenDerived, imageLogicalFrame, frozenSpec.seed);
+			lastSceneState = state;
+			renderOnce(state, frozenSpec, frozenDerived);
+			capture = new Promise<Blob>((resolve, reject) => {
+				renderer.domElement.toBlob(
+					(b) => (b ? resolve(b) : reject(new Error("canvas toBlob failed"))),
+					mime,
+					quality,
+				);
+			});
+		} catch (error) {
+			frameScope.abort(error instanceof Error ? error.message : String(error));
+			throw error;
+		} finally {
+			frameScope.end();
+		}
+		recording.startFlush();
+		onProgress("finalizing", 0.9, t("ex.note.packImage"));
+		const blob = await capture;
 		downloadBlob(blob, exportBaseName() + "." + ext);
 		onProgress("done", 1);
 	} finally {
 		exportHold = false;
-		camera.clearViewOffset();
-		renderer.setPixelRatio(prevPixelRatio);
-		trailResolution.set(prevTrailX, prevTrailY);
+		recording.finish();
+		previewSnapshot.restore();
 		resize();
 		clearAllTrailHist();
 		player?.seek(savedTime);
 		player?.pause();
 		visTime = toVisTime(savedTime);
 		relightToCurrent();
+		flushLegacySpec();
+		replayQueuedInputs();
 	}
 }
 
@@ -10721,184 +11433,50 @@ function probeRasterFormats(): string[] {
 	return out.length ? out : ["image/png"];
 }
 
-/** 取对象材质主色（hex），取不到回退 fallback */
-function svgObjColor(obj: THREE.Object3D, fallback: number): number {
-	const m = (obj as THREE.Mesh).material as
-		| THREE.Material
-		| THREE.Material[]
-		| undefined;
-	const mat = Array.isArray(m) ? m[0] : m;
-	const c = (mat as THREE.MeshStandardMaterial | undefined)?.color;
-	return c ? c.getHex() : fallback;
-}
-
-/** ColorManagement 开启时把线性 Color 转回 sRGB 显示色（供 SVGRenderer 直接输出，匹配屏幕） */
-function svgDisplayColor(c: THREE.Color): THREE.Color {
-	return THREE.ColorManagement.enabled ? c.clone().convertLinearToSRGB() : c;
-}
-/** 把"线性 hex"（color.getHex() 返回值）解释为线性 Color，避免构造时被当成 sRGB 二次转换 */
-function svgLinearHexColor(hex: number): THREE.Color {
-	return THREE.ColorManagement.enabled
-		? new THREE.Color().setHex(hex, THREE.LinearSRGBColorSpace)
-		: new THREE.Color(hex);
-}
-
-interface BuiltVectorScene {
-	root: THREE.Group;
-	dispose: () => void;
-}
-
-/** 按 SVG 选项构建独立临时场景：几何共享 live，材质全新；不改动 live 场景 */
-function buildVectorScene(svg: ImageExportOpts["svg"], preview = false): BuiltVectorScene {
-	const disposables: THREE.Material[] = [];
-	const edgeGeos: THREE.BufferGeometry[] = [];
-	const root = new THREE.Group();
-	root.rotation.copy(world.rotation);
-	root.scale.copy(world.scale);
-	root.position.copy(world.position);
-
-	const stroke = svgDisplayColor(new THREE.Color(svg.strokeColor));
-	// 预览时跳过 EdgesGeometry（大谱面生成极慢）：预览只看构图/配色，线框细节以导出为准
-	const needEdges = !preview && (svg.renderMode === "wireframe" || svg.renderMode === "both");
-	const fillNone = svg.fillSource === "none";
-	const solidFillColor =
-		svg.fillSource === "solid" ? svgDisplayColor(new THREE.Color(svg.fillColor)) : null;
-
-	const faceMatFor = (obj: THREE.Object3D): THREE.MeshBasicMaterial => {
-		const color = fillNone
-			? new THREE.Color(0xffffff)
-			: solidFillColor ?? svgDisplayColor(svgLinearHexColor(svgObjColor(obj, 0xcccccc)));
-		const mat = new THREE.MeshBasicMaterial({
-			side: THREE.DoubleSide,
-			transparent: fillNone,
-			opacity: fillNone ? 0 : 1,
-		});
-		mat.color.copy(color); // copy 不触发颜色管理转换，确保写入的是显示色
-		disposables.push(mat);
-		return mat;
-	};
-	const addMesh = (obj: THREE.Object3D): void => {
-		const src = obj as THREE.Mesh;
-		if (!src.geometry) return;
-		const m = new THREE.Mesh(src.geometry, faceMatFor(src));
-		m.position.copy(src.position);
-		m.rotation.copy(src.rotation);
-		m.scale.copy(src.scale);
-		m.visible = src.visible;
-		root.add(m);
-		if (needEdges) {
-			const edges = new THREE.EdgesGeometry(src.geometry, 1);
-			edgeGeos.push(edges);
-			const emat = new THREE.LineBasicMaterial({
-				color: stroke,
-				linewidth: svg.strokeWidth,
-			});
-			disposables.push(emat);
-			const seg = new THREE.LineSegments(edges, emat);
-			seg.position.copy(src.position);
-			seg.rotation.copy(src.rotation);
-			seg.scale.copy(src.scale);
-			seg.visible = src.visible;
-			root.add(seg);
-		}
-	};
-	const addLine = (obj: THREE.Object3D): void => {
-		const src = obj as THREE.Line;
-		if (!src.geometry) return;
-		const mat = new THREE.LineBasicMaterial({
-			color: stroke,
-			linewidth: svg.strokeWidth,
-		});
-		disposables.push(mat);
-		const l = new THREE.Line(src.geometry, mat);
-		l.position.copy(src.position);
-		l.rotation.copy(src.rotation);
-		l.scale.copy(src.scale);
-		l.visible = src.visible;
-		root.add(l);
-	};
-
-	// 底板 backplate 是背景衬托板，宽度=trackLength（长曲目可达数万单位），
-	// 导出会产生超大坐标撑爆 SVG；矢量背景由 svg.background 单独控制，不需要它的几何
-	if (svg.includeModel) for (const c of stage.children) if (c !== backplate) addMesh(c);
-	if (svg.includePaths)
-		for (const c of ballGroup.children)
-			if (c.userData.kind === "trackArc") addLine(c);
-	if (svg.includeBalls)
-		for (const c of ballGroup.children) {
-			const k = c.userData.kind;
-			if (k === "ball" || k === "splitBall") addMesh(c);
-		}
-	if (svg.includeHelpers)
-		for (const c of ballGroup.children) {
-			const k = c.userData.kind;
-			if (k === "startLine" || k === "endLine") addLine(c);
-		}
-	if (svg.includeTrails) for (const c of trailGroup.children) addMesh(c);
-	if (svg.includeBackground) for (const c of bgGroup.children) addMesh(c);
-
-	return {
-		root,
-		dispose: () => {
-			for (const m of disposables) m.dispose();
-			for (const g of edgeGeos) g.dispose();
-		},
-	};
-}
-
 /** 与位图导出同相机、同裁剪口径，渲染一帧矢量 SVG 字符串 */
-function renderVectorSvgString(opts: ImageExportOpts, outW: number, outH: number, preview = false): string {
+function renderVectorSvgString(opts: ImageExportOpts, outW: number, outH: number): string {
 	const view = visibleViewRect();
-	const ar = opts.ratio === "source" ? null : aspectById(opts.ratio);
-	const rc = ar
-		? (() => {
-				const c = cropRectFor(view.w, view.h, ar.ratio);
+	const ratio = opts.ratio === "source" ? view.w / Math.max(1, view.h) : ratioById(opts.ratio);
+	const rc = ratio === null || !Number.isFinite(ratio) || ratio <= 0
+		? { x: view.x, y: view.y, w: view.w, h: view.h }
+		: (() => {
+				const c = cropRectFor(view.w, view.h, ratio);
 				return { x: view.x + c.x, y: view.y + c.y, w: c.w, h: c.h };
-		  })()
-		: { x: view.x, y: view.y, w: view.w, h: view.h };
-
-	const built = buildVectorScene(opts.svg, preview);
-	const tmpScene = new THREE.Scene();
-	if (opts.svg.background === "solid") {
-		tmpScene.background = new THREE.Color(opts.svg.bgColor);
-	} else if (opts.svg.background === "scene") {
-		const bg = scene.background as THREE.Color | null;
-		if (bg && bg.isColor) tmpScene.background = bg.clone();
-	}
-	tmpScene.add(built.root);
-	// 背景色同样需要线性→sRGB，否则 SVGRenderer 写入的 background-color 偏暗
-	if (tmpScene.background && (tmpScene.background as THREE.Color).isColor) {
-		tmpScene.background = svgDisplayColor(tmpScene.background as THREE.Color);
-	}
+		  })();
 
 	const prevAspect = camera.aspect;
 	const scale = outH / rc.h;
 	const fullW = Math.max(2, Math.round(container.clientWidth * scale));
 	const fullH = Math.max(2, Math.round(container.clientHeight * scale));
-	camera.aspect = fullW / fullH;
-	camera.setViewOffset(
-		fullW,
-		fullH,
-		rc.x * scale,
-		rc.y * scale,
-		rc.w * scale,
-		rc.h * scale,
-	);
-	camera.updateProjectionMatrix();
-
-	const svgRenderer = new SVGRenderer();
-	svgRenderer.setQuality(preview ? "low" : "high");
-	svgRenderer.overdraw = 0.5;
-	svgRenderer.setSize(outW, outH);
-	svgRenderer.render(tmpScene, camera);
-	const el = svgRenderer.domElement;
-	if (opts.svg.background === "transparent") el.style.backgroundColor = "";
-	const str = new XMLSerializer().serializeToString(el);
-
-	camera.aspect = prevAspect;
-	camera.clearViewOffset();
-	camera.updateProjectionMatrix();
-	built.dispose();
+	let str = "";
+	try {
+		camera.aspect = fullW / fullH;
+		camera.setViewOffset(fullW, fullH, rc.x * scale, rc.y * scale, rc.w * scale, rc.h * scale);
+		camera.updateMatrixWorld(true);
+		updateSceneProjection(camera, effectiveProjection(), radius);
+		const built = buildOutlineSvg(scene, camera, {
+			width: outW,
+			height: outH,
+			strokeColor: opts.svg.strokeColor,
+			strokeWidth: opts.svg.strokeWidth,
+			fillSource: opts.svg.fillSource,
+			fillColor: opts.svg.fillColor,
+			background: opts.svg.background,
+			backgroundColor: opts.svg.bgColor,
+			includeModel: opts.svg.includeModel,
+			includePaths: opts.svg.includePaths,
+			includeBalls: opts.svg.includeBalls,
+			includeHelpers: opts.svg.includeHelpers,
+			includeBackground: opts.svg.includeBackground,
+		}, { stage, ballGroup, trailGroup, bgGroup, backplate });
+		if (built.warnings.length) console.info("[SVG]", built.warnings.map(w => w.message).join("；"));
+		str = built.svg;
+	} finally {
+		camera.aspect = prevAspect;
+		camera.clearViewOffset();
+		updateSceneProjection(camera, effectiveProjection(), radius);
+		camera.updateMatrixWorld(true);
+	}
 	return str;
 }
 
@@ -10913,12 +11491,14 @@ async function exportVectorFile(
 
 	// 输出以 width 为基准，按实际裁剪比例归一化高度，避免画面变形
 	const view = visibleViewRect();
-	const ar = opts.ratio === "source" ? null : aspectById(opts.ratio);
-	const rc = ar
-		? cropRectFor(view.w, view.h, ar.ratio)
+	const ratio = opts.ratio === "source" ? view.w / Math.max(1, view.h) : ratioById(opts.ratio);
+	const rc = ratio !== null && Number.isFinite(ratio) && ratio > 0
+		? cropRectFor(view.w, view.h, ratio)
 		: { w: view.w, h: view.h };
-	const outW = Math.max(100, Math.min(8000, Math.round(opts.svg.width)));
-	const outH = Math.max(100, Math.round((outW * rc.h) / rc.w));
+	void rc; // 高度由用户输入决定；比例只负责切换时的联动与预览裁剪。
+	const outW = Math.max(100, Math.min(8000, Math.round(Number.isFinite(opts.svg.width) ? opts.svg.width : 1920)));
+	// 比例切换时 UI 会按比例算高度；用户随后可独立调整输出高度，不能在导出时强行覆盖。
+	const outH = Math.max(100, Math.min(8000, Math.round(Number.isFinite(opts.svg.height) ? opts.svg.height : (outW * rc.h) / Math.max(1, rc.w))));
 	onProgress("preparing", 0.25, `${outW}×${outH}`);
 
 	exportHold = true;
@@ -10943,10 +11523,10 @@ async function exportVectorFile(
 function capturePreviewImage(opts: ImageExportOpts): string | null {
 	try {
 		const view = visibleViewRect();
-		const ar = opts.ratio === "source" ? null : aspectById(opts.ratio);
-		const rc = ar
+		const ratio = opts.ratio === "source" ? null : ratioById(opts.ratio);
+		const rc = ratio !== null && Number.isFinite(ratio) && ratio > 0
 			? (() => {
-					const c = cropRectFor(view.w, view.h, ar.ratio);
+					const c = cropRectFor(view.w, view.h, ratio);
 					return { x: view.x + c.x, y: view.y + c.y, w: c.w, h: c.h };
 			  })()
 			: { x: view.x, y: view.y, w: view.w, h: view.h };
@@ -10956,29 +11536,34 @@ function capturePreviewImage(opts: ImageExportOpts): string | null {
 		const dstH = Math.max(80, Math.round((maxW * rc.h) / rc.w));
 
 		if (opts.mode === "vector") {
-			const svg = renderVectorSvgString(opts, dstW, dstH, true);
+			const svg = renderVectorSvgString(opts, dstW, dstH);
 			return "data:image/svg+xml;base64," + btoa(unescape(encodeURIComponent(svg)));
 		}
 
-		bloom.renderFrame();
-		const dpr = renderer.getPixelRatio();
-		const c = document.createElement("canvas");
-		c.width = dstW;
-		c.height = dstH;
-		const ctx = c.getContext("2d");
-		if (!ctx) return null;
-		ctx.drawImage(
-			renderer.domElement,
-			rc.x * dpr,
-			rc.y * dpr,
-			rc.w * dpr,
-			rc.h * dpr,
-			0,
-			0,
-			dstW,
-			dstH,
-		);
-		return c.toDataURL("image/png");
+		frameScope.begin("preview-capture");
+		try {
+			bloom.renderFrame();
+			const dpr = renderer.getPixelRatio();
+			const c = document.createElement("canvas");
+			c.width = dstW;
+			c.height = dstH;
+			const ctx = c.getContext("2d");
+			if (!ctx) return null;
+			ctx.drawImage(
+				renderer.domElement,
+				rc.x * dpr,
+				rc.y * dpr,
+				rc.w * dpr,
+				rc.h * dpr,
+				0,
+				0,
+				dstW,
+				dstH,
+			);
+			return c.toDataURL("image/png");
+		} finally {
+			frameScope.end();
+		}
 	} catch {
 		return null;
 	}

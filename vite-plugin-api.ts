@@ -1,4 +1,4 @@
-﻿/**
+﻿﻿﻿﻿﻿/**
  * Vite plugin: dev-server middleware for decoder detection API endpoints.
  *
  * Endpoints:
@@ -136,8 +136,8 @@ export default function apiPlugin(): Plugin {
           req.on('end', () => {
             const buf = Buffer.concat(chunks)
             const id = randomUUID()
-            const inputPath = join(tmpdir(), `midee_${id}_input`)
-            const outputPath = join(tmpdir(), `midee_${id}_output.mid`)
+            const inputPath = join(tmpdir(), `lumiscore_${id}_input`)
+            const outputPath = join(tmpdir(), `lumiscore_${id}_output.mid`)
             
             // Determine input extension from query param
             const ext = (url.includes('?ext=') ? url.split('?ext=')[1] : '.mscz')

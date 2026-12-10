@@ -3,10 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <script>
+    // 一次性旧偏好迁移：midee.* → lumiscore.*（新键优先，随后删除旧键）。
+    try{(function(){for(const st of [localStorage,sessionStorage]){for(let i=st.length-1;i>=0;i--){const k=st.key(i);if(k&&k.startsWith('midee.')){const nk='lumiscore.'+k.slice(6);if(st.getItem(nk)===null){const v=st.getItem(k);if(v!==null)st.setItem(nk,v)}st.removeItem(k)}}}})()}catch(e){}
+  </script>
   <title>星跃谱 LumiScore · 连线检查</title>
   <meta name="color-scheme" content="light dark" />
   <link rel="icon" type="image/svg+xml" href="../../icons/lumiscore-favicon.svg" />
   <link rel="stylesheet" href="../../shell-theme.css" />
+  <script src="../../runtime-notice.js"></script>
   <!-- 首屏这几件事必须内联（外链脚本和模块都要等整张依赖图下载求值完才执行）：
        ① 主题/动效偏好：原来要等 JS 才写 data-theme，暗色用户必然先白闪一下再转暗；
        ② data-boot='1'：让 public/shell-theme.css 里的令牌副本先顶着首帧，
@@ -21,19 +26,26 @@
       var root = document.documentElement
       root.dataset.boot = '1'
       try {
-        var tm = localStorage.getItem('midee.theme') || 'system'
+        var tm = localStorage.getItem('lumiscore.theme') || 'system'
         root.dataset.theme =
           tm === 'dark' || (tm === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
             ? 'dark'
             : 'light'
-        root.dataset.motion = localStorage.getItem('midee.motion') === 'reduced' ? 'reduced' : 'full'
+        var accent = localStorage.getItem('lumiscore.accent')
+        var accentMap = { blue: 'dailan', purple: 'jinzi', green: 'zhuqing', orange: 'hupo', rose: 'yanzhi', cyan: 'canglang' }
+        if (accent && !/^(zhusha|hupo|qiuxiang|zhuqing|canglang|dailan|jinzi|yanzhi|xuanmo)$/.test(accent)) {
+          accent = accentMap[accent] || 'dailan'
+          localStorage.setItem('lumiscore.accent', accent)
+        }
+        root.dataset.accent = accent || 'dailan'
+        root.dataset.motion = localStorage.getItem('lumiscore.motion') === 'reduced' ? 'reduced' : 'full'
       } catch (e) {
         /* 隐私模式读不到 localStorage：按默认亮色 */
       }
       // 看门狗跑在模块图之前，没法 import i18n：就地按持久化语言挑一份极简词表
       var zh = false
       try {
-        var savedLocale = localStorage.getItem('midee.locale')
+        var savedLocale = localStorage.getItem('lumiscore.locale')
         zh = savedLocale
           ? savedLocale.indexOf('zh') === 0
           : (navigator.language || '').indexOf('zh') === 0
@@ -56,53 +68,26 @@
         return !!(e && e.message && (!e.target || e.target === window))
       }
       function show(reason) {
-        if (box || root.dataset.topbar === 'expanded') return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail'
-        box.setAttribute('role', 'alert')
-        box.textContent = L.head + (reason ? L.sep + reason : '') + L.tail
-        var btn = document.createElement('button')
-        btn.type = 'button'
-        btn.textContent = L.retry
-        btn.addEventListener('click', function () {
-          location.reload()
+        if (box || root.dataset.topbar === 'expanded' || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.head + (reason ? L.sep + reason : '') + L.tail,
+          actions: [{ label: L.retry, primary: true, onClick: function () { location.reload() } }],
         })
-        box.appendChild(btn)
-        document.body.appendChild(box)
       }
       // 装配中断专用：不看 topbar，把错误原文摊开，给「重新加载」和「暂不处理」两个出口
       function showAsm() {
-        if (asm.ready || asm.hushed || box) return
-        box = document.createElement('div')
-        box.className = 'lumi-bootfail lumi-bootfail--asm'
-        box.setAttribute('role', 'alert')
-        var p = document.createElement('div')
-        p.textContent = L.asm
-        box.appendChild(p)
-        if (asm.err) {
-          var d = document.createElement('div')
-          d.className = 'lumi-bootfail__err'
-          d.textContent = asm.err
-          box.appendChild(d)
-        }
-        var r = document.createElement('button')
-        r.type = 'button'
-        r.textContent = L.retry
-        r.addEventListener('click', function () {
-          location.reload()
+        if (asm.ready || asm.hushed || box || !window.LumiRuntimeNotice) return
+        box = window.LumiRuntimeNotice.show({
+          title: zh ? '运行提示' : 'Runtime notice',
+          message: L.asm,
+          detail: asm.err,
+          tone: 'warning',
+          actions: [
+            { label: L.retry, primary: true, onClick: function () { location.reload() } },
+            { label: L.ignore, onClick: function () { asm.hushed = true; box = null } },
+          ],
         })
-        var x = document.createElement('button')
-        x.type = 'button'
-        x.className = 'lumi-bootfail__x'
-        x.textContent = L.ignore
-        x.addEventListener('click', function () {
-          // 记下「暂不处理」：15s 那条兜底定时器不能再把横幅弹回来
-          asm.hushed = true
-          box.remove()
-          box = null
-        })
-        box.append(r, x)
-        document.body.appendChild(box)
       }
       // 报错先宽限 1.5s：无关资源 404 不该抢先把人吓一跳，外壳正常挂上就一笔勾销；
       // 装配未完成时的脚本错误就是真凶，不等。
@@ -160,7 +145,7 @@
   <style>
     html, body { height: 100%; margin: 0; }
     body { overflow: hidden; font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; background: #ffffff; }
-    :root[data-topbar='expanded'] #score { top: var(--sh-topbar-h); }
+    :root[data-topbar='expanded'] #score { top: var(--sh-dock-top, var(--sh-topbar-h)); }
     #score {
       position: fixed;
       left: var(--sh-dock-left, 0px); right: calc(var(--sh-side-inset) + var(--sh-dock-right, 0px)); top: 0; bottom: 0;
@@ -172,18 +157,18 @@
          且脚本里的 preventDefault 并不能夺回手势，只会收到一个 pointercancel。 */
       touch-action: pan-x pan-y;
     }
-    body.dark2d #score { background: #14161a; }
+    body.dark2d #score { background: var(--lk-paper); }
     /* 黑底白谱：只反白 Verovio 乐谱主体（谱线/音符/文字）；
        所有 .lk-* 覆盖层（端点/播放球/路径/竖线）保留原色不反白 */
     body.dark2d #scoreInner svg :is(path, rect, circle, ellipse, line, polyline, polygon, text, use):not(:where([class*="lk-"], [class*="lk-"] *)) {
-      fill: #f0f2f5 !important;
-      stroke: #f0f2f5 !important;
+      fill: var(--lk-ink) !important;
+      stroke: var(--lk-ink) !important;
     }
-    /* 黑底下端点默认态：白圈 + 深灰内填充（点亮绿/问题红等状态色保留原色） */
+    /* 黑底下端点默认态：深灰内填充 + 浅色描边（点亮绿/问题红等状态色保留原色） */
     body.dark2d #scoreInner svg .lk-node:not(.is-visited):not(.is-bad):not(.is-orphan):not(.is-pending) {
       fill: #3a3d44 !important;
-      stroke: #f0f2f5 !important;
-      stroke-width: 1.8 !important;
+      stroke: var(--lk-ink) !important;
+      /* 不在这里写 stroke-width !important：它会覆盖按 svgScale 反算的恒定屏宽内联值 */
     }
     #scoreInner {
       position: relative;
@@ -205,66 +190,94 @@
       max-width: 70vw;
     }
 
+    /* 纸面交互色：白底用主题的「填充上文字」深色阶，黑底用提亮主色。
+       危险/成功等语义状态色单独保留，不与路径色混淆。 */
+    :root {
+      --lk-ink: #3c4048;
+      --lk-muted: #6b7280;
+      --lk-paper: #ffffff;
+      --lk-ok: #128348;
+      --lk-ok-deep: #0b6336;
+      --lk-bad: #d92d35;
+      --lk-bad-deep: #9f1720;
+      --lk-bad-soft: #ffe3e4;
+    }
+    body.dark2d {
+      --lk-ink: #e8edf4;
+      --lk-muted: #aeb6c2;
+      --lk-paper: #14161a;
+      --lk-ok: #35d07f;
+      --lk-ok-deep: #0d7a3c;
+      --lk-bad: #ff6b72;
+      --lk-bad-deep: #a01118;
+      --lk-bad-soft: #4a2023;
+    }
     /* 起点 / 终点竖线（中性灰，不是连线，不占路径色） */
-    .lk-term-line { stroke: #8a8f99; stroke-width: 2; opacity: 0.7; pointer-events: none; }
+    .lk-term-line { stroke: var(--lk-muted); stroke-width: 1.5; opacity: 0.7; pointer-events: none; }
     /* 竖线的隐形命中区：整条可横向拖拽（距离记在 store，第五页同口径映射） */
     .lk-term-hit {
       stroke: transparent; stroke-width: 24; pointer-events: stroke;
       cursor: ew-resize; touch-action: none;
     }
     .lk-term-hit:active { cursor: grabbing; }
-    .lk-term-label { fill: #8a8f99; font-size: 26px; font-weight: 700; pointer-events: none; }
+    .lk-term-label { fill: var(--lk-muted); font-size: 26px; font-weight: 700; pointer-events: none; }
     .lk-anchor {
-      fill: #fff; stroke: #555a63; stroke-width: 3; cursor: grab;
+      fill: var(--lk-paper); stroke: var(--lk-ink); stroke-width: 1.5; cursor: grab;
       touch-action: none; /* 手指按在锚点上直接拖，不让浏览器抢去平移 */
+      pointer-events: none; /* 点击/拖动交给更大的 .lk-anchor-hit */
     }
-    .lk-anchor.is-bad { stroke: #e5232b; fill: #ffe3e4; }
-    .lk-anchor:active { cursor: grabbing; }
+    .lk-anchor-hit {
+      fill: transparent; stroke: none; pointer-events: all; cursor: grab; touch-action: none;
+    }
+    .lk-anchor.is-bad { stroke: var(--lk-bad); fill: var(--lk-bad-soft); }
+    .lk-anchor.is-selected { stroke: var(--lk-ok); }
+    .lk-anchor:active, .lk-anchor-hit:active { cursor: grabbing; }
 
-    /* 边：永远只是所属路径颜色的细线；不使用红/灰/绿等其他颜色 */
-    .lk-edge-hit { fill: none; stroke: transparent; stroke-width: 22px; cursor: pointer; pointer-events: stroke; touch-action: none; }
-    .lk-edge-line { fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
-    /* 选中边：虚线 + 不加粗；两端端点变绿（见 .lk-node.is-endpoint-sel） */
+    /* 边：屏幕恒定宽度由 main.ts 内联写入（strokeWidth/svgScale），CSS 仅作兜底 */
+    .lk-edge-hit { fill: none; stroke: transparent; stroke-width: 16px; cursor: pointer; pointer-events: stroke; touch-action: none; }
+    .lk-edge-line { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; opacity: .8; }
+    /* 选中边：虚线 + 1.25 倍恒定屏宽；两端端点变绿 */
     .lk-edge.is-selected .lk-edge-line { stroke-dasharray: 6 5; }
-    .lk-temp { fill: none; stroke-width: 2.6; stroke-dasharray: 7 6; pointer-events: none; opacity: 0.85; }
+    .lk-temp { fill: none; stroke-width: 2; stroke-dasharray: 7 6; pointer-events: none; opacity: .8; }
 
     /* 端点：默认白底深色描边（不染色）；问题=红；走过/正确=绿；选中/待连线=绿 */
     .lk-node {
-      fill: #ffffff; stroke: #3c4048; stroke-width: 1.8;
+      fill: var(--lk-paper); stroke: var(--lk-ink); stroke-width: 1.8;
       pointer-events: none;
     }
-    .lk-node.is-visited { fill: #19b45a; stroke: #0d7a3c; }
-    .lk-node.is-endpoint-sel { fill: #19b45a; stroke: #0d7a3c; stroke-width: 2.6; }
-    .lk-node.is-pending { fill: #19b45a; stroke: #0d7a3c; stroke-width: 2.6; }
+    .lk-node.is-visited { fill: var(--lk-ok); stroke: var(--lk-ok-deep); }
+    .lk-node.is-endpoint-sel { fill: var(--lk-ok); stroke: var(--lk-ok-deep); stroke-width: 2.6; }
+    .lk-node.is-pending { fill: var(--lk-ok); stroke: var(--lk-ok-deep); stroke-width: 2.6; }
     .lk-node.is-bad,
-    .lk-node.is-orphan { fill: #e5232b; stroke: #a01118; }
-    .lk-node.is-snap { fill: #ffffff; stroke: #19b45a; stroke-width: 3.4; }
+    .lk-node.is-orphan { fill: var(--lk-bad); stroke: var(--lk-bad-deep); }
+    /* 漏音（半连接但缺头/尾锚点）用琥珀色，与完全孤立的红区分 */
+    .lk-node.is-missing { fill: #f2b84b; stroke: #9a6408; }
+    .lk-node.is-snap { fill: var(--lk-paper); stroke: var(--lk-ok); stroke-width: 2.4; }
     .lk-node-hit { fill: transparent; pointer-events: all; cursor: pointer; touch-action: none; }
     /* 触屏上 13px 半径的命中圈太难点中，放大到 20（只放大隐形命中圈，端点外观不变） */
     @media (pointer: coarse) {
-      .lk-node-hit { r: 20px; }
-      /* 手指拖竖线：24 宽的命中带对指尖太窄 */
-      .lk-term-hit { stroke-width: 44; }
+      /* 命中圈/线宽的 r/stroke-width 由 main.ts 按 svgScale 内联写入；
+         这里不再用 CSS r:20px，以免缩放后反而随 SVG 几何放大。 */
     }
 
     /* 报错选中：红绿闪烁 */
     @keyframes lk-flash-bad {
-      0%, 100% { stroke: #e5232b; }
-      50% { stroke: #19b45a; }
+      0%, 100% { stroke: var(--lk-bad); }
+      50% { stroke: var(--lk-ok); }
     }
-    .lk-edge.is-bad-flash .lk-edge-line { animation: lk-flash-bad 0.5s steps(1) infinite; stroke-width: 4; }
-    .lk-node.is-bad-flash { animation: lk-flash-bad 0.5s steps(1) infinite; stroke-width: 3; }
+    .lk-edge.is-bad-flash .lk-edge-line { animation: lk-flash-bad 0.5s steps(1) infinite; }
+    .lk-node.is-bad-flash { animation: lk-flash-bad 0.5s steps(1) infinite; }
 
     /* 播放圆点 */
     .lk-ball { pointer-events: none; }
 
     /* 路径选择悬浮窗：窗口自适应裁剪 + 滚轮/触屏滑动够到被裁掉的条目 */
     .lk-paths {
-      position: fixed; z-index: 60; top: calc(var(--sh-topbar-h) + 10px); right: calc(var(--sh-side-inset) + 12px);
+      position: fixed; z-index: 60; top: calc(var(--sh-dock-top, var(--sh-topbar-h)) + 10px); right: calc(var(--sh-side-inset) + 12px);
       background: var(--sh-surface); border: 1px solid var(--sh-border);
       border-radius: var(--sh-r-lg); box-shadow: var(--sh-shadow-2);
       min-width: 188px; max-width: 260px;
-      max-height: calc(100svh - var(--sh-topbar-h) - var(--sh-dock-bottom, 0px) - 24px);
+      max-height: calc(100svh - var(--sh-dock-top, var(--sh-topbar-h)) - var(--sh-dock-bottom, 0px) - 24px);
       overflow: auto;
       overscroll-behavior: contain;
       touch-action: pan-x pan-y;
@@ -281,12 +294,11 @@
         border-radius: var(--sh-r-lg) 0 0 var(--sh-r-lg); border-right: 0;
       }
     }
-    @media (min-aspect-ratio: 2/1) {
-      .lk-paths {
-        top: auto; bottom: var(--sh-dock-bottom, 44px);
-        right: calc(var(--sh-side-inset) + 12px);
-        max-height: calc(100svh - var(--sh-dock-top, 44px) - var(--sh-dock-bottom, 44px));
-      }
+    /* rail 抽屉定位按实际布局判定：超宽强制 topbar 时仍用右上角常驻面板。 */
+    html[data-effective-layout='rail'] .lk-paths {
+      top: auto; bottom: var(--sh-dock-bottom, 44px);
+      right: calc(var(--sh-side-inset) + 12px);
+      max-height: calc(100svh - var(--sh-dock-top, 44px) - var(--sh-dock-bottom, 44px));
     }
     /* 超宽 / 竖屏：横向滚动交给外壳自绘的拖动条（原生滚动条抬不到控件条上方，
        也做不到「滚动出条、静止出提示」的互换），所以这里收掉原生条。
@@ -296,8 +308,16 @@
       #score::-webkit-scrollbar { display: none; }
     }
     @media (min-aspect-ratio: 2/1) {
-      /* 超宽屏底边整片控件都无背板压在画面上，提示文字跟着去掉底板 */
-      .lk-hint { background: none; padding: 5px 0; }
+      /* 超宽屏底边整片控件都无背板压在画面上，提示文字跟着去掉底板。
+         提示放在播放条上方，避免与左侧快退/播放按钮叠字。 */
+      .lk-hint {
+        background: none; padding: 5px 0;
+        bottom: calc(var(--sh-dock-bottom, 44px) + 4px);
+      }
+    }
+    /* 普通横屏强制 rail 时同样是底部横铺的播放条，不能只按宽高比避让。 */
+    html[data-effective-layout='rail'] .lk-hint {
+      bottom: calc(var(--sh-dock-bottom, 44px) + 4px);
     }
     @media (max-aspect-ratio: 1/1) {
       .lk-hint { bottom: calc(var(--sh-dock-bottom, 84px) + 6px); }
@@ -328,7 +348,71 @@
       border: 0; padding: 0; cursor: pointer;
       box-shadow: 0 0 0 1px rgba(0,0,0,.15) inset;
     }
+    body.l3-ai-dragging::after {
+      content: ''; position: fixed; inset: 10px; z-index: 9999; pointer-events: none;
+      border: 2px dashed var(--sh-accent); border-radius: 14px;
+      background: color-mix(in srgb, var(--sh-accent) 7%, transparent);
+    }
+    body.l3-ai-dragging::before {
+      content: attr(data-ai-drop-hint); position: fixed; left: 50%; top: 72px; z-index: 10000;
+      transform: translateX(-50%); padding: 9px 16px; border-radius: 999px;
+      background: var(--sh-accent); color: #fff; font-size: 13px; pointer-events: none;
+      box-shadow: var(--sh-shadow-2);
+    }
     .lk-sw:focus-visible { outline: 2px solid var(--sh-accent); outline-offset: 2px; }
+    /* 路径色弹窗：直接复用第五页 .sp-cp 控件的尺寸/配色，不依赖第五页 CSS */
+    .l3-color-card { width: min(430px, calc(100vw - 24px)); }
+    .l3-color-modal .sh-modal__body { overflow: visible; }
+    .l3-color-card .sp-cp { display: flex; flex-direction: column; gap: 6px; padding: 4px; }
+    .l3-color-card .sp-cp__main { display: flex; gap: 8px; }
+    .l3-color-card .sp-cp__sv {
+      position: relative; width: 208px; height: 140px; flex: 1 1 auto; min-width: 0;
+      overflow: hidden; border: 1px solid var(--sh-border); border-radius: 6px;
+      cursor: crosshair; outline: none; touch-action: none;
+    }
+    .l3-color-card .sp-cp__svcv { display: block; width: 100%; height: 100%; }
+    .l3-color-card .sp-cp__dot {
+      position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+      border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgba(0,0,0,.45);
+      pointer-events: none;
+    }
+    .l3-color-card .sp-cp__hue {
+      position: relative; width: 16px; flex: none; border: 1px solid var(--sh-border);
+      border-radius: 6px; cursor: pointer; outline: none; touch-action: none;
+      background: linear-gradient(to bottom, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%);
+    }
+    .l3-color-card .sp-cp__knob {
+      position: absolute; right: -2px; left: -2px; height: 4px; margin-top: -2px;
+      border: 1px solid #fff; border-radius: 3px; box-shadow: 0 0 0 1px rgba(0,0,0,.45);
+      pointer-events: none;
+    }
+    .l3-color-card .sp-cp__side { display: flex; width: 96px; flex: none; flex-direction: column; gap: 6px; }
+    .l3-color-card .sp-cp__preview { height: 46px; border: 1px solid var(--sh-border); border-radius: 6px; }
+    .l3-color-card .sp-cp__hex,
+    .l3-color-card .sp-cp__num {
+      width: 100%; min-width: 0; padding: 3px 6px; border: 1px solid var(--sh-border);
+      border-radius: 6px; background: var(--sh-surface-2); color: var(--sh-text);
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center;
+    }
+    .l3-color-card .sp-cp__rgb { display: flex; align-items: center; gap: 4px; }
+    .l3-color-card .sp-cp__chan { width: 12px; flex: none; color: var(--sh-faint); font-size: 11px; }
+    .l3-color-card .sp-cp__row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+    .l3-color-card .sp-cp__label { width: 34px; flex: none; color: var(--sh-faint); font-size: 11px; }
+    .l3-color-card .sp-cp__sw {
+      width: 16px; height: 16px; padding: 0; border: 1px solid var(--sh-border);
+      border-radius: 4px; cursor: pointer;
+    }
+    .l3-color-card .sp-cp__sw:hover { outline: 1px solid var(--sh-text); }
+    .l3-color-card .sp-cp-native { width: 100%; min-height: 44px; }
+    @media (max-width: 480px) {
+      .l3-color-card .sp-cp__main { flex-wrap: wrap; }
+      .l3-color-card .sp-cp__sv { flex-basis: 100%; }
+      .l3-color-card .sp-cp__hue { height: 20px; width: auto; flex-basis: 100%;
+        background: linear-gradient(to right, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%); }
+      .l3-color-card .sp-cp__knob { top: -2px; bottom: -2px; left: 50%; right: auto; width: 4px; height: auto; margin: 0 0 0 -2px; }
+      .l3-color-card .sp-cp__side { width: 100%; flex-direction: row; align-items: center; }
+      .l3-color-card .sp-cp__preview { width: 46px; flex: none; }
+    }
     .lk-pathrow__name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .lk-pathrow__edit {
       flex: 1; min-width: 0; font: inherit; font-size: 12.5px; color: var(--sh-text);
@@ -361,6 +445,44 @@
       width: 170px; max-width: 170px; font-size: 12px;
     }
     input.lk-num { width: 70px; text-align: right; }
+    .lk-polcontrols { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
+    .lk-sel--anchor { width: 132px; max-width: 132px; }
+    .lk-connect-missing {
+      font-size: 11.5px; padding: 4px 8px; white-space: nowrap;
+      min-height: 28px; border-radius: 7px;
+    }
+    .lk-error-nav { flex-wrap: wrap; }
+    .lk-error-nav .sh-btn { font-size: 11.5px; padding: 3px 8px; min-height: 27px; }
+    .lk-appearance-title {
+      padding: 8px 12px 2px; font-size: 11.5px; font-weight: 650; color: var(--sh-muted);
+    }
+    .lk-range-row input[type='range'] { flex: 1; min-width: 80px; accent-color: var(--sh-accent); }
+    .lk-range-row output { width: 42px; text-align: right; font-variant-numeric: tabular-nums; color: var(--sh-muted); }
+    .lk-range-row { flex-wrap: nowrap; }
+
+    /* 错误 hover 气泡：指针穿透，随 pointermove 定位 */
+    .lk-error-tip {
+      position: fixed; z-index: 4500; display: none; pointer-events: none;
+      max-width: min(320px, 72vw); padding: 7px 10px; border-radius: 8px;
+      background: color-mix(in srgb, var(--sh-text) 92%, transparent);
+      color: var(--sh-surface); font-size: 12px; line-height: 1.45;
+      box-shadow: var(--sh-shadow-2);
+    }
+    @keyframes lk-error-flash {
+      0%, 100% { filter: none; }
+      30%, 70% { filter: drop-shadow(0 0 5px var(--lk-bad)); }
+      50% { filter: drop-shadow(0 0 8px var(--lk-ok)); }
+    }
+    .lk-error-flash { animation: lk-error-flash .55s steps(1) 4; }
+    /* 确认框必须盖住工具下拉，并虚化其后方内容；class 仅在 await 确认期间存在 */
+    html.l3-confirming .sh-modal {
+      z-index: 2147483000 !important;
+      background: rgba(8, 12, 18, .55);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+    html.l3-confirming .sh-select__dd,
+    html.l3-confirming .sh-dropdown { filter: blur(2px); opacity: .72; }
   </style>
 </head>
 <body>

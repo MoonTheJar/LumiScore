@@ -14,6 +14,25 @@ import { join } from 'node:path'
 const STEPS = ['import', '2dpreview', 'link2d', '3dconfig', '3dpreview', 'bench'] as const
 const MIRROR = '.lumiscore-entry'
 
+// 给每个入口注入固定 <base>：宿主（托管平台）可能吐 /pages/import 这种不带尾斜杠
+// 也不补 index.html 的 URL，document.baseURI 会把最后一段当文件名丢掉，基准少算
+// 一级 → 所有相对引用（assets chunk / webmscore / icons）多上一级全部 404，页面
+// 白屏，任何 JS 内的自纠（pub-root 探针）根本没机会执行 ——「打补丁不生效」的根源。
+// <base href> 相对文档真实 URL 解析，无论宿主吐什么形态都指向包根，治本。
+const injectBase = (): Plugin => ({
+  name: 'lumiscore-inject-base',
+  apply: 'build',
+  transformIndexHtml: {
+    order: 'pre',
+    handler(html, ctx) {
+      if (/<base\s/i.test(html)) return html
+      const isPage = /[\\/]pages[\\/][^\\/]+[\\/]index\.html$/.test(ctx.filename ?? '')
+      const base = isPage ? '../../' : './'
+      return html.replace(/<head(\s[^>]*)?>/i, (m) => `${m}\n    <base href="${base}">`)
+    },
+  },
+})
+
 const flowMirror = (root: string): Plugin => ({
   name: 'lumiscore-flow-mirror',
   apply: 'build',
@@ -47,9 +66,17 @@ const flowMirror = (root: string): Plugin => ({
         const toDir = join(out, 'pages', step)
         mkdirSync(toDir, { recursive: true })
         if (existsSync(from)) {
-          // Vite 按镜像三级深度（.lumiscore-entry/pages/<step>）注入 ../../../assets，
-          // 最终落点 pages/<step> 是两级深度，统一减一级
-          const html = readFileSync(from, 'utf8').replaceAll('../../../', '../../')
+          // Vite 按镜像三级深度注入 ../../../assets；最终 HTML 位于两级深度
+          // pages/<step>。但页面保留了指向包根的 <base href="../../">，因此
+          // 所有 HTML URL 都已按包根解析，不能再保留任何相对目录前缀：
+          // 正确形式是 assets/...、icons/...、fonts/...、shell-theme.css。
+          const html = readFileSync(from, 'utf8')
+            .replaceAll('../../../assets/', 'assets/')
+            .replaceAll('../../assets/', 'assets/')
+            .replaceAll('../../icons/', 'icons/')
+            .replaceAll('../../fonts/', 'fonts/')
+            .replaceAll('../../shell-theme.css', 'shell-theme.css')
+            .replaceAll('../../runtime-notice.js', 'runtime-notice.js')
           writeFileSync(join(toDir, 'index.html'), html)
           rmSync(from, { force: true })
         }
@@ -73,7 +100,7 @@ const flowMirror = (root: string): Plugin => ({
 export default defineConfig({
   base: './',
   publicDir: 'deploy/public',
-  plugins: [flowMirror(process.cwd())],
+  plugins: [injectBase(), flowMirror(process.cwd())],
   resolve: {
     alias: { events: 'events' },
   },
