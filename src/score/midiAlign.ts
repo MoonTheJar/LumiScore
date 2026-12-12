@@ -277,3 +277,37 @@ export function corrAt(A: readonly CorrAnchor[], t: number): number {
 	if (span <= 1e-6) return p.c;
 	return p.c + ((t - p.a) / span) * (q.c - p.c);
 }
+
+/**
+ * 矫正映射的反函数：画面秒 v = a + corrAt(A, a) → 播放头秒 a。
+ *
+ * 锚点间是线性段，且 measureCorrectionAnchors 已把 |Δc/Δa| 限制在
+ * CORR_SLOPE（<1），所以 f(a)=a+c(a) 严格递增（斜率 ≥ 0.5），反解唯一。
+ * 端点外 corrAt 取首/末锚点常量，因此是 a = v − c。
+ * 空表时恒等（标准 MIDI 播放即走这里，零开销）。
+ */
+export function audioAtVis(A: readonly CorrAnchor[], v: number): number {
+	if (!A.length) return v;
+	const first = A[0]!;
+	const f0 = first.a + first.c;
+	if (v <= f0) return v - first.c;
+	const last = A[A.length - 1]!;
+	const fN = last.a + last.c;
+	if (v >= fN) return v - last.c;
+	// 二分定位 v 落在哪一段（f 单调，f_k = a_k + c_k）
+	let lo = 0;
+	let hi = A.length - 1;
+	while (lo + 1 < hi) {
+		const mid = (lo + hi) >> 1;
+		if (A[mid]!.a + A[mid]!.c <= v) lo = mid;
+		else hi = mid;
+	}
+	const p = A[lo]!;
+	const q = A[lo + 1]!;
+	const fp = p.a + p.c;
+	const fq = q.a + q.c;
+	const df = fq - fp;
+	if (df <= 1e-9) return p.a;
+	const span = q.a - p.a;
+	return p.a + ((v - fp) / df) * span;
+}

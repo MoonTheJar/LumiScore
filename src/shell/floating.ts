@@ -380,8 +380,11 @@ export function createFloatingWindow(opts: FloatingOptions): FloatingHandle {
     drag = null
   })
 
-  // ── 空白处拖动（有把手也照样能拖空白）：交互元素与边缘粗线一律不抢手势 ──
+  // ── 空白处拖动：只在窗口最顶部的隐形拖拽带响应（可见六点把手仍可拖）。
+  //    面板正文、空白和滚动条不再参与拖窗，避免与滚轮/拖动滚动条冲突。
   attachBlankDrag(root, {
+    // 播放条是单行控件：保留整行空白拖动；面板型窗口只认顶部隐形热区。
+    dragOnly: !root.querySelector(':scope > .sh-pb'),
     onMove: (x, y) => {
       wanted = { x, y }
       reportDragMove(wanted)

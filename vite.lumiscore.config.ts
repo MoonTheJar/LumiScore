@@ -9,6 +9,7 @@
 import { defineConfig, type Plugin } from 'vite'
 import { rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
+import webmscoreMemNamePlugin from './vite-plugin-webmscore-mem'
 
 // 主流程 5 步 + 独立测试台页（bench 不进 hash 路由/UI，仅直接 URL 打开 pages/bench/index.html）
 const STEPS = ['import', '2dpreview', 'link2d', '3dconfig', '3dpreview', 'bench'] as const
@@ -100,10 +101,7 @@ const flowMirror = (root: string): Plugin => ({
 export default defineConfig({
   base: './',
   publicDir: 'deploy/public',
-  plugins: [injectBase(), flowMirror(process.cwd())],
-  resolve: {
-    alias: { events: 'events' },
-  },
+  plugins: [injectBase(), flowMirror(process.cwd()), webmscoreMemNamePlugin()],
   build: {
     outDir: 'lumiscore',
     emptyOutDir: true,
@@ -120,9 +118,11 @@ export default defineConfig({
         ),
       },
       output: {
-        // pixi 运行时动态 import 渲染器，分包会形成循环依赖导致构造器崩溃，整块合一
+        // 大依赖单独成块：verovio 与 three 体积最大且被多个页面共用，
+        // 拆出来可与页面主包并行下载并跨页面复用缓存。
         manualChunks(id: string) {
-          if (id.includes('node_modules/pixi.js')) return 'pixi'
+          if (id.includes('node_modules/verovio')) return 'verovio'
+          if (id.includes('node_modules/three')) return 'three'
         },
       },
     },

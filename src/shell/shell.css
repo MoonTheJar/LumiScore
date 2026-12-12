@@ -285,6 +285,45 @@ body {
   touch-action: pan-y;
   -webkit-overflow-scrolling: touch;
 }
+/* 只有第一行文字以上的细窄顶部区域可拖出面板；它不画边框/把手。
+   不能覆盖首行控件，也不能拦截右侧滚动条。 */
+.sh-window-drag-zone {
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  z-index: 4;
+  height: 14px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  background: transparent;
+  pointer-events: auto;
+}
+/* 下拉是滚动容器：sticky 才能让热区在 scrollTop 改变后仍停在可视顶部。
+   负下边距抵消自身占位，不把首行按钮往下挤。 */
+.sh-window-drag-zone--drop {
+  position: sticky;
+  top: 0;
+  left: auto;
+  right: auto;
+  width: auto;
+  margin: -6px 0 -14px;
+}
+.sh-dropdown--float > .sh-window-drag-zone,
+.sh-dropdown--side > .sh-window-drag-zone { display: none; }
+.sh-window-drag-zone:active { cursor: grabbing; }
+/* 下拉滚动条加宽易命中，并明确独立于顶部拖拽热区。 */
+.sh-dropdown { scrollbar-width: thin; scrollbar-color: var(--sh-border-strong) transparent; }
+.sh-dropdown::-webkit-scrollbar { width: 10px; height: 10px; }
+.sh-dropdown::-webkit-scrollbar-track { background: transparent; }
+.sh-dropdown::-webkit-scrollbar-thumb {
+  background: var(--sh-border-strong);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 6px;
+}
+.sh-dropdown::-webkit-scrollbar-thumb:hover { background: var(--sh-accent); background-clip: padding-box; }
 
 /* ── 自绘下拉（shell/select.ts）：与音轨面板里的音色下拉同一套外观，
       替掉浏览器原生 select（原生弹层跨浏览器样式不可控，触屏上还是一套系统 UI） ── */
@@ -414,6 +453,62 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
   font-style: normal;
   color: var(--sh-text-dim);
 }
+/* 引擎来源下拉：与偏好区其它控件同宽 */
+.sh-apref--src .sh-select { width: auto; min-width: 180px; font-size: 12px; }
+/* 状态小标签（引擎就绪 / 不可用） */
+.sh-apref__tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--sh-border);
+  color: var(--sh-muted);
+  white-space: nowrap;
+}
+.sh-apref__tag.is-ok { color: var(--sh-ok, var(--sh-accent)); }
+.sh-apref__tag.is-bad { color: var(--sh-err, #e06c6c); }
+.sh-apref__tag.is-wait { color: var(--sh-muted); }
+
+/* 引擎面板：当前尝试进度、逐来源检测结果与完整失败原因 */
+.sh-engine__status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sh-engine .sh-apref--src { justify-content: space-between; }
+.sh-engine .sh-cache__note { margin: 0; }
+.sh-engine__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sh-engine__check-summary { font-size: 11.5px; color: var(--sh-muted); }
+.sh-engine__check-summary.is-ok { color: var(--sh-ok, var(--sh-accent)); }
+.sh-engine__check-summary.is-bad { color: var(--sh-err, #e06c6c); }
+.sh-engine__probes { display: grid; gap: 6px; }
+.sh-engine__probe {
+  padding: 8px 10px;
+  border: 1px solid var(--sh-border);
+  border-radius: var(--sh-r-sm);
+  background: var(--sh-surface);
+}
+.sh-engine__probe-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; }
+.sh-engine__probe-head .is-ok { color: var(--sh-ok, var(--sh-accent)); }
+.sh-engine__probe-head .is-bad { color: var(--sh-err, #e06c6c); }
+.sh-engine__probe-detail {
+  margin-top: 5px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--sh-danger);
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.sh-engine__error {
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--sh-danger) 35%, var(--sh-border));
+  border-radius: var(--sh-r-sm);
+  background: color-mix(in srgb, var(--sh-danger) 8%, var(--sh-surface));
+  color: var(--sh-danger);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+.sh-apref em.is-ok { color: var(--sh-ok, var(--sh-accent)); }
+.sh-apref em.is-bad { color: var(--sh-err, #e06c6c); }
 
 /* ── 步骤条（纯文字按钮；点击弹步骤简介下拉） ─────────────── */
 .sh-steps-wrap {
@@ -1113,9 +1208,9 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
   justify-content: center;
   gap: 6px;
   width: calc(100% - 8px);
-  min-height: 30px;
-  margin: 2px 4px 5px;
-  padding: 5px 9px;
+  min-height: 24px;
+  margin: 16px 4px 5px;
+  padding: 3px 9px;
   border: 1px dashed var(--sh-border-strong);
   border-radius: var(--sh-r-sm);
   background: transparent;
@@ -1161,8 +1256,13 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
      （第五页相机/渲染信息，1042×360 的窗口里只剩 100 多像素高）压成一条缝。
      嵌套区只留给内层自己滚，不再另外扣高度。 */
   max-height: none;
-  overflow: auto;
-  overscroll-behavior: contain;
+  /* 内层不单独纵向滚动：统一交给外层下拉/悬浮窗，避免双层滚动条和
+     滚轮悬停在相机面板上时被无溢出的内层吃掉。横向超宽仍可滚。 */
+  overflow-x: auto;
+  overflow-y: visible;
+  /* 这里不能用 contain：相机面板等内层与外层等高、自身并不能滚时，
+     contain 会把滚轮链截断，外层下拉明明有溢出却收不到滚动。 */
+  overscroll-behavior: auto;
   touch-action: pan-x pan-y;
   -webkit-overflow-scrolling: touch;
 }
@@ -1501,8 +1601,9 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
 }
 .sh-cache__prefs {
   display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
   padding: 10px 12px;
   margin-bottom: 8px;
   border: 1px solid var(--sh-border);
@@ -1638,6 +1739,18 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
   border-radius: var(--sh-r-sm);
   background: var(--sh-surface);
 }
+.sh-cache__row-error {
+  grid-column: 1 / -1;
+  padding-top: 7px;
+  border-top: 1px dashed var(--sh-border);
+  color: var(--sh-danger);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 150px;
+  overflow: auto;
+}
 .sh-cache__info { min-width: 0; }
 .sh-cache__name {
   font-size: 13px;
@@ -1754,10 +1867,23 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
   gap: 6px;
   padding: 5px 8px;
   border-bottom: 1px solid var(--sh-border);
-  cursor: grab;
+  /* 只有顶部半行高的隐形带可拖；标题行其余区域不接管指针，
+     否则在长面板空白/滚动条上按下会把整窗拖走。 */
+  cursor: default;
   user-select: none;
+  position: relative;
 }
-.sh-float__bar:active { cursor: grabbing; }
+.sh-float__bar::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: grab;
+  touch-action: none;
+}
+.sh-float__bar:active { cursor: default; }
 /* 名称：够宽整行显示，窄到装不下才省略号（全局文字策略） */
 .sh-float__name {
   flex: 1;

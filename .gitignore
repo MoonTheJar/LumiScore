@@ -98,7 +98,6 @@ scripts/preview-idx.html
 # 版本迭代期间的手工备份目录（backup-YYYYMMDD-xxx）
 backup-*/
 shell-test-dist/
-public/webmscore/webmscore.lib.js.mem
 lumiscore-legacy/
 shell-test-orig/
 
@@ -112,6 +111,13 @@ src/preset-lab/
 vite.preset-lab.config.ts
 tsconfig.preset-lab.json
 dist-preset-lab/
+
+# shell-test 测例台配置（实验台专用，不并入主应用构建）
+vite.shell-test.config.ts
+
+# 未纳入应用运行时的素材（设计/字体样本，不参与构建与运行）
+litehan-7000.han
+海报导出/
 
 # 开发期一次性探针 / 诊断 / 线上核对脚本（scripts/ 下，不参与任何 npm 脚本）
 scripts/probe-*.cjs
@@ -144,4 +150,5 @@ public/icons/moonscore-logo.svg
 # 开发文档目录：只保留 CHANGES-0.1.8.md 与 README 引用的 images/
 /docs/*
 !/docs/CHANGES-0.1.8.md
+!/docs/CHANGES-0.1.9.md
 !/docs/images/

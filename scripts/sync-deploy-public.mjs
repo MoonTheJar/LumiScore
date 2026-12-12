@@ -14,6 +14,7 @@ const src = resolve(root, 'public')
 const dst = resolve(root, 'deploy/public')
 
 const copies = [
+  'runtime-notice.js', // 各页内联看门狗用的弹窗组件（缺了首屏报错横幅永远不出）
   'icons/lumiscore-favicon.svg',
   'icons/lumiscore-logo.svg',
   'fonts/Bravura.woff2',
@@ -23,6 +24,7 @@ const copies = [
   'fonts/leland.otf', // SMuFL 音乐字形轮廓（VexFlow Leland Text）
   'fonts/noto-7000.ttf', // 中文 7000 子集（3D opentype.js 转 path）
   'fonts/noto-7000.woff2', // 同子集 woff2（2D 页 @font-face CSS 兜底）
+  'fonts/woff2.wasm', // fonteditor-core 的 Google WOFF2 解码器（网络字体转轮廓时按需加载）
   'webmscore/webmscore.lib.data',
   'webmscore/webmscore.lib.wasm',
   'webmscore/webmscore.lib.mem.wasm',
@@ -52,15 +54,13 @@ for (const rel of copies) {
   console.log('copied', rel)
 }
 
-// emscripten 运行时还会按固定名请求 webmscore.lib.js.mem（内容与 mem.wasm 完全相同）。
-// 包里缺同名文件会 404，老内核报 "could not load memory initializer"。仓库不重复存这 4MB，
-// 构建时从 mem.wasm 复制一份即可。
-const memSrc = resolve(dst, 'webmscore/webmscore.lib.mem.wasm')
-const memAlias = resolve(dst, 'webmscore/webmscore.lib.js.mem')
-if (existsSync(memSrc)) {
-  cpSync(memSrc, memAlias)
-  console.log('copied webmscore/webmscore.lib.js.mem (alias of mem.wasm)')
-}
+// 内存初始化镜像只有一份：webmscore.lib.mem.wasm。
+// emscripten 的 glue 原本按旧名 webmscore.lib.js.mem 请求它，而上游 compile 脚本
+// 早已把文件改名成 .mem.wasm，两边对不上。仓库过去靠复制一份 4MB 别名兜住，但那份
+// 副本的后缀 .mem 不在 B站 TOY 的后缀白名单内 → 线上 CDN 直接丢弃 → 引擎报
+// "could not load memory initializer" 永远起不来。
+// 现在由 vite-plugin-webmscore-mem 在构建期把 glue 里的旧名改成新名，包里只留
+// 一份 .mem.wasm：名字与上游一致、后缀在白名单内，dev/构建/TOY 三处通吃。
 
 // 示例曲：仅 .md（MusicXML 数据包）
 const samplesSrc = resolve(src, 'samples')
@@ -75,4 +75,12 @@ if (statSync(samplesSrc).isDirectory()) {
     console.log('copied', `${SAMPLES_DST}/${name}`)
   }
 }
+// 许可证与第三方署名随静态包一起分发；字体、WASM 和采样的许可不能只留在源码仓库。
+for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
+  const from = resolve(root, file)
+  if (existsSync(from)) cpSync(from, resolve(dst, file))
+}
+const licensesSrc = resolve(root, 'THIRD_PARTY_LICENSES')
+if (existsSync(licensesSrc)) copyTree(licensesSrc, resolve(dst, 'THIRD_PARTY_LICENSES'))
+
 console.log('deploy/public synced →', dst)

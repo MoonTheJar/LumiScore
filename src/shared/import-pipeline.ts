@@ -20,6 +20,7 @@ import {
 import type { ImportLogs, ImportModalHandle } from './import-modal'
 import { acceptGateReview, applyGateAction, validateGate } from './score-gate'
 import type { GateLocation } from './score-gate'
+import { isEngineError } from './engine-loader'
 import { t } from '../shell/i18n'
 
 export type Fmt =
@@ -27,10 +28,6 @@ export type Fmt =
   | 'gp' | 'gp3' | 'gp4' | 'gp5' | 'gpx' | 'gtp' | 'ptb' | 'unknown'
 
 const GP_EXTS: Fmt[] = ['gp', 'gp3', 'gp4', 'gp5', 'gpx', 'gtp', 'ptb']
-const WMS_FMT: Partial<Record<Fmt, string>> = {
-  mscz: 'mscz', mscx: 'mscx', mxl: 'mxl',
-  gp: 'gp', gp3: 'gp3', gp4: 'gp4', gp5: 'gp5', gpx: 'gpx', gtp: 'gtp', ptb: 'ptb',
-}
 
 function ascii(buf: Uint8Array, off: number, len: number): string {
   let s = ''
@@ -99,6 +96,8 @@ export interface ExternalConverter {
   extractMxl(buf: Uint8Array): string | null
   /** 由最终 XML 经 MuseScore 引擎导出标准 MIDI（计算真源） */
   xmlToMidi(xml: string): Promise<Uint8Array>
+  /** 可选：导入开始前确认引擎可用；onDetail 实时回报正在尝试的来源 */
+  ensureEngine?: (onDetail: (detail: string) => void) => Promise<unknown>
 }
 
 export interface PipelineResult {
@@ -125,6 +124,7 @@ export async function runImportPipeline(
   conv: ExternalConverter,
   onApproved: () => void,
   displayName?: string,
+  onOpenEngine?: () => void,
 ): Promise<PipelineResult> {
   const logs: ImportLogs = { fatal: [], auto: [], repeat: [], ok: [] }
   const push = (k: keyof ImportLogs, msg: string): void => {
@@ -150,6 +150,32 @@ export async function runImportPipeline(
   setStage(0, 'done', fmt.toUpperCase())
   const name = displayName?.trim() || file.name.replace(/\.[^.]+$/, '')
 
+  // ── 引擎预检：任何格式最终都要由 MuseScore 导出标准 MIDI ──
+  // 放在 XML 解析、ScoreGate 与 Verovio 之前：引擎加载不上时继续跑这些
+  // 只会让用户白等十几秒，最后仍在 MIDI 阶段失败。
+  if (conv.ensureEngine) {
+    setStage(1, 'run', t('imp.engine.checking'))
+    try {
+      await conv.ensureEngine((detail) => {
+        if (!modal.isClosed()) setStage(1, 'run', detail)
+      })
+    } catch (err) {
+      if (modal.isClosed()) return finish('fatal')
+      // ensureEngine 只负责加载引擎，因此它的任何拒绝都意味着「引擎不可用」。
+      // 这里必须阻断：放行后仍会在转换或 MIDI 阶段再次失败，只是让用户白等。
+      setStage(1, 'error')
+      push('fatal', t('imp.log.engineFail', {
+        err: (err instanceof Error ? err.message : String(err)).slice(0, 600),
+      }))
+      modal.finish('fatal', {
+        hint: t('imp.err.engine'),
+        ...(onOpenEngine ? { onOpenEngine } : {}),
+      })
+      return finish('fatal')
+    }
+    if (modal.isClosed()) return finish('fatal')
+  }
+
   // ── 阶段 2：转 XML ──
   setStage(1, 'run')
   let xml: string
@@ -171,6 +197,16 @@ export async function runImportPipeline(
     }
   } catch (err) {
     setStage(1, 'error')
+    // 引擎加载失败要与「文件转不动」区分开：前者是环境问题（网络 / 文件缺失），
+    // 用户该去资源管理器处理来源，而不是改文件重试。
+    if (isEngineError(err)) {
+      push('fatal', t('imp.log.engineFail', { err: err.message.slice(0, 200) }))
+      modal.finish('fatal', {
+        hint: t('imp.err.engine'),
+        ...(onOpenEngine ? { onOpenEngine } : {}),
+      })
+      return finish('fatal')
+    }
     push('fatal', t('imp.err.convert', { err: String(err).slice(0, 200) }))
     modal.finish('fatal')
     return finish('fatal')
@@ -334,6 +370,16 @@ export async function runImportPipeline(
         : t('imp.log.midiShared'),
     )
   } catch (err) {
+    // 引擎不可用：任何格式都要靠引擎导出标准 MIDI，这里失败同样是「引擎故障」。
+    if (isEngineError(err)) {
+      push('fatal', t('imp.log.engineFail', { err: err.message.slice(0, 200) }))
+      setStage(4, 'error')
+      modal.finish('fatal', {
+        hint: t('imp.err.engine'),
+        ...(onOpenEngine ? { onOpenEngine } : {}),
+      })
+      return finish('fatal')
+    }
     push('fatal', t('imp.err.midi', { err: String(err).slice(0, 160) }))
     setStage(4, 'error')
     modal.finish('fatal')

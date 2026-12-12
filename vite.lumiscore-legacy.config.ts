@@ -1,8 +1,9 @@
 /// <reference types="node" />
 // lumiscore「降级编译」独立管线（与主管线 vite.lumiscore.config.ts 完全隔离）。
 //
-// 用途：产出语法级 es5（配合 plugin-legacy 的 SystemJS 降级 chunk）的整包，
-//       用于验证/兼容老内核 WebView。主管线的源码、入口、输出目录一概不动：
+// 用途：产出 SystemJS 降级 chunk 整包，用于兼容 Chrome 80+ / iOS 14+ 的
+//       老内核 WebView（语法降到该基线，不使用 ESM 入口）。
+//       主管线的源码、入口、输出目录一概不动：
 //   · 镜像目录用 .lumiscore-entry-legacy（不与主管线的 .lumiscore-entry 抢）
 //   · 输出目录用 lumiscore-legacy（不覆盖主管线的 lumiscore/）
 //
@@ -11,6 +12,7 @@ import { defineConfig, type Plugin } from 'vite'
 import legacy from '@vitejs/plugin-legacy'
 import { rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import webmscoreMemNamePlugin from './vite-plugin-webmscore-mem'
 
 const STEPS = ['import', '2dpreview', 'link2d', '3dconfig', '3dpreview', 'bench'] as const
 const MIRROR = '.lumiscore-entry-legacy'
@@ -153,20 +155,22 @@ export default defineConfig({
     legacy({
       // 只产 legacy chunk：页面上不再有 type="module" 脚本，也就没有 import.meta.resolve 探测。
       renderModernChunks: false,
-      // 降级 chunk：老 Android WebView / 旧 Safari 也能跑
-      targets: ['chrome >= 49', 'ios >= 10', 'ie >= 11'],
+      // 降级 chunk：覆盖支持原生 BigInt 的老内核。
+      // 不能再低：ScoreGate 的精确分数内核使用 BigInt 与 BigInt 幂运算，
+      // Babel/core-js 无法把 BigInt 语义编译成 ES5；Chrome 79 及以下会在
+      // Math.pow(10n, n) 处抛 "Cannot convert a BigInt value to a number"。
+      // Chrome 80 / iOS 14 是同时满足 BigInt、WebAssembly 与现有依赖的基线。
+      targets: ['chrome >= 80', 'ios >= 14'],
       additionalLegacyPolyfills: ['regenerator-runtime/runtime'],
     }),
     fixSystemJsDeps(),
+    webmscoreMemNamePlugin(),
   ],
-  resolve: {
-    alias: { events: 'events' },
-  },
   build: {
     outDir: OUT,
     emptyOutDir: true,
     sourcemap: false,
-    target: 'es2015',
+    target: 'es2020',
     // import map 是 Vite 8 的实验特性（依赖 import.meta.resolve），老内核没有该 API，强制关掉。
     chunkImportMap: false,
     rollupOptions: {
@@ -178,11 +182,6 @@ export default defineConfig({
             `${MIRROR}/pages/${step}/index.html`,
           ]),
         ),
-      },
-      output: {
-        manualChunks(id: string) {
-          if (id.includes('node_modules/pixi.js')) return 'pixi'
-        },
       },
     },
   },

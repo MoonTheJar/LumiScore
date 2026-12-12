@@ -28,7 +28,7 @@ import { createPlayerBar, type PlayerBarHandle } from '../shell/playerbar'
 import { createTrackPanel, type TrackPanelHandle } from '../shell/tracks'
 import { createScrollRail } from '../shell/scrollrail'
 import { parseMidiEvents } from '../score/midiEvents'
-import { alignHeadsToEvents } from '../score/midiAlign'
+import { alignHeadsToEvents, audioAtVis, corrAt, measureCorrectionAnchors, type CorrAnchor } from '../score/midiAlign'
 import { ScorePlayer, playbackMidiB64 } from '../3dpreview/player'
 import { createColorPicker } from '../3dpreview/colorPicker'
 import { hexString, parseHex } from '../shared/color-hsv'
@@ -3265,6 +3265,39 @@ let rafId = 0
 function totalDur(): number {
   return store.offStart + Math.max(0, musicDur) + store.offEnd
 }
+
+// ── 原始演奏 MIDI 的每小节矫正 ─────────────────────────────────
+// 端点 time 是标准 MIDI 网格（buildTimeAndTracks），而播放源可能是带自由
+// 速度的原始演奏。锚点用「标准网格逐头时间 − 原始事件时间」的小节中位数差，
+// 播放时把音频秒映射回网格秒；标准 MIDI 播放时表为空、双向恒等。
+let corrAnchors: CorrAnchor[] = []
+let corrKey = ''
+let loadedMidiB64 = ''
+function ensureCorrection(): CorrAnchor[] {
+  const std = sessionStorage.getItem('lumiscore.midi') ?? ''
+  const orig = sessionStorage.getItem('lumiscore.midiOrig') ?? ''
+  const mode = loadedMidiB64 && loadedMidiB64 === orig && loadedMidiB64 !== std ? 'orig' : 'std'
+  const key = `${mode}|${headTime.size}`
+  if (key === corrKey) return corrAnchors
+  corrKey = key
+  corrAnchors = []
+  if (mode !== 'orig' || !std || !heads.length || !headTime.size) return corrAnchors
+  try {
+    // 画面基准直接用端点/球位置共用的 headTime 网格
+    const visById = new Map(headTime)
+    corrAnchors = measureCorrectionAnchors(heads, visById, parseMidiEvents(loadedMidiB64))
+  } catch {
+    corrAnchors = []
+  }
+  return corrAnchors
+}
+function audioToGridSec(audioSec: number): number {
+  const A = ensureCorrection()
+  return audioSec + corrAt(A, audioSec)
+}
+function gridToAudioSec(gridSec: number): number {
+  return audioAtVis(ensureCorrection(), gridSec)
+}
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v))
 }
@@ -3425,6 +3458,8 @@ async function ensurePlayer(): Promise<ScorePlayer | null> {
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
       await p.load(bytes, sessionStorage.getItem('lumiscore.name') ?? undefined)
       player = p
+      loadedMidiB64 = b64
+      corrKey = ''
       bar?.attachPlayer()
       trackPanel?.refresh()
       return p
@@ -3442,6 +3477,24 @@ async function ensurePlayer(): Promise<ScorePlayer | null> {
     playerLoading = null
   }
 }
+
+// 顶栏切换标准/原始 MIDI 后，旧实例不能继续发声；下次播放按新源重建。
+window.addEventListener('lumi:playback-source', () => {
+  if (playerLoading) return
+  const wasPlaying = isPlaying
+  const tau = localTau
+  player?.dispose()
+  player = null
+  loadedMidiB64 = ''
+  corrKey = ''
+  corrAnchors = []
+  isPlaying = false
+  bar?.setPlaying(false)
+  if (wasPlaying) {
+    void togglePlay().then(() => { localTau = tau })
+  }
+})
+
 function audioWindow(tau: number): [number, number] {
   return [store.offStart, store.offStart + musicDur]
 }
@@ -3452,7 +3505,9 @@ async function syncAudio(tau: number, prevTau: number): Promise<void> {
   const inside = tau >= a0 && tau <= a1
   const wasInside = prevTau >= a0 && prevTau <= a1
   if (inside) {
-    const at = clamp(tau - a0, 0, musicDur)
+    // tau 是标准网格时间线位置；原始演奏源要反解成实际音频秒
+    const gridAt = clamp(tau - a0, 0, musicDur)
+    const at = clamp(gridToAudioSec(gridAt), 0, p.duration || musicDur)
     if (!wasInside) await p.play(at)
     else if (!p.playing && isPlaying) p.play(at).catch(() => undefined)
   } else if (p.playing) {
@@ -3487,12 +3542,13 @@ async function togglePlay(): Promise<void> {
 /** 跳到完整时间线（含首尾偏移）上的某一刻：同步音频位置、补挂小节、刷新并跟随视野 */
 function locateTimeline(tau: number): void {
   localTau = clamp(tau, 0, totalDur())
-  // 音频整体后移 offStart：留白段把播放器停在 0 / 末尾，音乐段 seek 到 tau-offStart
+  // 音频整体后移 offStart：留白段把播放器停在 0 / 末尾，音乐段 seek 到网格位置；
+  // 原始演奏源要把网格秒反解成实际音频秒。
   if (player) {
-    const at = localTau < store.offStart ? 0
+    const gridAt = localTau < store.offStart ? 0
       : localTau > store.offStart + musicDur ? musicDur
       : localTau - store.offStart
-    player.seek(at)
+    player.seek(Math.max(0, Math.min(player.duration || musicDur, gridToAudioSec(gridAt))))
   }
   const pos = ballPositionsAt(localTau)
   if (measureQueue.length) {
@@ -3520,7 +3576,11 @@ function frame(): void {
   // 与第五页同一 MusicTime 轴（0..dur），首尾留白只是本页的显示偏移。
   const prev = localTau
   const mt = player ? player.currentTime : 0
-  localTau = Math.min(totalDur(), store.offStart + mt)
+  // 端点/连线时间来自标准 MIDI 网格；播放原始演奏 MIDI 时，音频秒先经
+  // 每小节矫正映射回同一网格秒，圆点与端点点亮才不会随自由速度漂开。
+  // 下限 0：首小节矫正量可能为负（演奏整体滞后），音频 0 处映射出负网格秒；
+  // 不夹住会让 localTau 掉进「起播留白」区间，syncAudio 误判为尚未进音乐而暂停。
+  localTau = Math.min(totalDur(), store.offStart + Math.max(0, audioToGridSec(mt)))
   if (localTau >= totalDur() - 1e-6) {
     localTau = totalDur()
     isPlaying = false

@@ -28,6 +28,22 @@ describe('project state round-trip', () => {
     expect(state.prefs['lumiscore.float.fps.pos']).toBe('{"x":10,"y":20}')
   })
 
+  it('round-trips camera smoothing/offset and SVG text preferences', () => {
+    const cam = {
+      mode: 'timeline', focus: 1.2, r: 4, rx: 52, ry: 0, rz: 0,
+      tol: 0.12, smooth: 0.8, tolView: true, off: 2.5, offY: -3,
+    }
+    localStorage.setItem('lumiscore.cam3d', JSON.stringify(cam))
+    localStorage.setItem('lumiscore.svgTextToPath', '0')
+    const exported = collectProjectState(5)
+    expect(exported.cam).toMatchObject({ smooth: 0.8, tolView: true, off: 2.5, offY: -3 })
+    expect(exported.prefs['lumiscore.svgTextToPath']).toBe('0')
+
+    applyProjectState(exported, { preferences: 'replace' })
+    expect(JSON.parse(localStorage.getItem('lumiscore.cam3d')!)).toMatchObject(cam)
+    expect(localStorage.getItem('lumiscore.svgTextToPath')).toBe('0')
+  })
+
   it('fully replaces managed preferences and scene state', () => {
     localStorage.setItem('lumiscore.theme', 'dark')
     localStorage.setItem('lumiscore.surf3d', '{"old":true}')

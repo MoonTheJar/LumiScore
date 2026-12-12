@@ -119,7 +119,7 @@ function canJoinTrails(
   const prevIndex = track.prevSeg[segIndex] ?? -1
   const prev = track.segs[prevIndex]
   const seg = track.segs[segIndex]
-  if (!prev || !seg || track.split?.branchSeg === prevIndex) return false
+  if (!prev || !seg || track.split?.branchSeg === prevIndex || track.split?.branchJoinSeg === prevIndex) return false
   return distance3(ballPositionAt(spec, derived, prev, 1), ballPositionAt(spec, derived, seg, 0)) <= TRAIL_JOIN_MAX_DIST
 }
 
@@ -135,7 +135,7 @@ function trackPositionAt(
   let index = segIndex
   while (index >= 0) {
     const seg = track.segs[index]
-    if (!seg || track.split?.branchSeg === index) return null
+    if (!seg || track.split?.branchSeg === index || track.split?.branchJoinSeg === index) return null
     const position = segmentPositionAt(spec, derived, visualStart, seg, time)
     if (position) return position
     if (time >= seg.ta - TIME_EPS || time > seg.tb + TIME_EPS) return null
@@ -155,9 +155,18 @@ function splitPositionAt(
 ): Vec3 | null {
   const s3 = track.segs[split.mainSeg]
   const s4 = track.segs[split.mainSeg2]
-  if (!s3 || !s4 || time < s3.ta - TIME_EPS || time > s4.tb + TIME_EPS) return null
-  if (time <= s3.tb + TIME_EPS) {
-    const u = clamp((time - s3.ta) / Math.max(1e-6, s3.tb - s3.ta), 0, 1)
+  if (!s3 || !s4) return null
+  // 旧实验页未带窗口时回退到主球段，保持其原有行为。
+  const wFirstMain = split.firstMain ?? { ta: s3.ta, tb: s3.tb }
+  const wFirstBranch = split.firstBranch ?? wFirstMain
+  const wSecondMain = split.secondMain ?? { ta: s4.ta, tb: s4.tb }
+  const wSecondBranch = split.secondBranch ?? wSecondMain
+  if (time < Math.min(wFirstMain.ta, wFirstBranch.ta) - TIME_EPS
+    || time > Math.max(wSecondMain.tb, wSecondBranch.tb) + TIME_EPS) return null
+  // 以副球自己的第一腿落地时刻划分阶段；主球按自己的段独立运动。
+  if (time <= wFirstBranch.tb + TIME_EPS) {
+    const w = wFirstBranch
+    const u = clamp((time - w.ta) / Math.max(1e-6, w.tb - w.ta), 0, 1)
     const dist = Math.hypot(split.center[0] - split.p3[0], split.center[1] - split.p3[1])
     return [
       split.p3[0] + (split.center[0] - split.p3[0]) * u,
@@ -165,7 +174,8 @@ function splitPositionAt(
       derived.ballZ + arcZ('edge', u, arcHeight(spec, derived, 'edge', dist)),
     ]
   }
-  const u = clamp((time - s4.ta) / Math.max(1e-6, s4.tb - s4.ta), 0, 1)
+  const w = wSecondBranch
+  const u = clamp((time - w.ta) / Math.max(1e-6, w.tb - w.ta), 0, 1)
   const dist = Math.hypot(split.p5[0] - split.center[0], split.p5[1] - split.center[1])
   return [
     split.center[0] + (split.p5[0] - split.center[0]) * u,
@@ -184,7 +194,7 @@ function makeBallRecords(spec: ProjectSpec, derived: DerivedScore, visualTime: n
   for (const track of derived.tracks) {
     for (let segIndex = 0; segIndex < track.segs.length; segIndex++) {
       const seg = track.segs[segIndex]!
-      const branch = track.split?.branchSeg === segIndex
+      const branch = track.split?.branchSeg === segIndex || track.split?.branchJoinSeg === segIndex
       const active = !branch && isSegmentActive(seg, visualTime)
       const waitingHead = !branch && !active && seg.kind === 'head'
         && visualTime < seg.ta - TIME_EPS && visualTime <= derived.visualStart + TIME_EPS
@@ -215,7 +225,8 @@ function makeBallRecords(spec: ProjectSpec, derived: DerivedScore, visualTime: n
     const s3 = track.segs[split.mainSeg]
     const s4 = track.segs[split.mainSeg2]
     if (!s3 || !s4) continue
-    const active = visualTime >= s3.ta - TIME_EPS && visualTime < s4.tb
+    const active = visualTime >= Math.min(split.firstMain?.ta ?? s3.ta, split.firstBranch?.ta ?? s3.ta) - TIME_EPS
+      && visualTime < Math.max(split.secondMain?.tb ?? s4.tb, split.secondBranch?.tb ?? s4.tb)
     const position: Vec3 = splitPositionAt(spec, derived, split, track, visualTime)
       ?? (visualTime < s3.ta
         ? [split.p3[0], split.p3[1], derived.ballZ]
@@ -267,16 +278,19 @@ function buildTrail(
   if (record.ball.visible) {
     end = visualTime
   } else if (record.split && record.seg) {
-    const s4 = record.track.segs[record.split.mainSeg2]
-    if (!s4 || visualTime <= s4.tb + TIME_EPS) return emptyTrail(record)
-    end = s4.tb
+    const endT = Math.max(
+      record.split.secondMain?.tb ?? record.track.segs[record.split.mainSeg2]?.tb ?? 0,
+      record.split.secondBranch?.tb ?? 0,
+    )
+    if (visualTime <= endT + TIME_EPS) return emptyTrail(record)
+    end = endT
   } else {
     if (visualTime <= record.seg.tb + TIME_EPS) return emptyTrail(record)
     end = record.seg.tb
   }
 
   let cutoff = visualTime - trailSec
-  if (record.split) cutoff = Math.max(cutoff, record.seg.ta)
+  if (record.split) cutoff = Math.max(cutoff, record.split.firstBranch?.ta ?? record.seg.ta)
   if (!record.ball.visible && visualTime - end >= trailSec - TIME_EPS) return emptyTrail(record)
   if (end < cutoff - TIME_EPS) return emptyTrail(record)
   const steps = Math.max(0, Math.floor((end - cutoff) / TRAIL_SAMPLE_DT + 1e-9))
@@ -356,21 +370,46 @@ function deriveCamera(
   }
 
   const linearX = focusXAtTime(derived, visualTime)
-  const window = derived.mainWindow
-  const outside = window !== null && (visualTime < window.lo - TIME_EPS || visualTime > window.hi + TIME_EPS)
   let followed: BallState | null = null
   let followTargetId: string | null = null
-  if (!outside) {
-    const active = records.filter((record) => !record.ball.split && record.ball.active)
-    const edges = active.filter((record) => record.ball.kind === 'edge')
-    const wanted = spec.camera.followTargetId
-    const pinned = wanted === null ? null : edges.find((record) => record.ball.id === wanted)?.ball ?? null
-    if (pinned) {
-      followed = pinned
-      followTargetId = wanted
-    } else {
-      followed = nearestBall(edges, linearX)
-      if (!followed) followed = nearestBall(active.filter((record) => record.ball.kind === 'tail'), linearX)
+  const candidates = records.filter((record) => !record.ball.split
+    && record.ball.segIndex !== record.track.split?.branchSeg
+    && record.ball.segIndex !== record.track.split?.branchJoinSeg)
+  const active = candidates.filter((record) => record.ball.active)
+  const edges = active.filter((record) => record.ball.kind === 'edge')
+  const wanted = spec.camera.followTargetId
+  const pinned = wanted === null ? null : edges.find((record) => record.ball.id === wanted)?.ball ?? null
+  if (pinned) {
+    followed = pinned
+    followTargetId = wanted
+  } else {
+    followed = nearestBall(edges, linearX)
+    if (!followed) followed = nearestBall(active.filter((record) => record.ball.kind === 'tail'), linearX)
+    if (!followed) followed = nearestBall(active.filter((record) => record.ball.kind === 'head'), linearX)
+    // 琶音/多声部的段落间隙可能没有任何活动球。此时不能突然退回整曲
+    // 线性进度，否则镜头会从最后落点跳走。取最近已经结束的段终点；
+    // 开头尚未有结束段时，停在最早的入场球起点。
+    if (!followed) {
+      let ended = candidates.filter((record) => record.seg.tb <= visualTime + TIME_EPS)
+      // 全曲末尾优先保持尾球终点；段落间隙则优先主路径 edge，避免被
+      // 同时结束的一声部 head/tail 抢去焦点。
+      if (visualTime >= derived.visualEnd - TIME_EPS) {
+        const tails = ended.filter((record) => record.ball.kind === 'tail')
+        if (tails.length) ended = tails
+      } else {
+        const edges = ended.filter((record) => record.ball.kind === 'edge')
+        if (edges.length) ended = edges
+      }
+      let latest: BallRecord | null = null
+      for (const record of ended) {
+        if (!latest || record.seg.tb > latest.seg.tb + TIME_EPS
+          || (Math.abs(record.seg.tb - latest.seg.tb) <= TIME_EPS
+            && Math.abs(record.ball.position[0] - linearX) < Math.abs(latest.ball.position[0] - linearX))) {
+          latest = record
+        }
+      }
+      if (latest) followed = latest.ball
+      else followed = nearestBall(candidates.filter((record) => record.ball.kind === 'head'), linearX)
     }
   }
   return {
@@ -435,14 +474,30 @@ function buildImpactEvents(spec: ProjectSpec, derived: DerivedScore): ImpactEven
     })
   }
   for (const track of derived.tracks) {
+    const branchSeg = track.split?.branchSeg ?? -1
+    const branchJoinSeg = track.split?.branchJoinSeg ?? -1
     for (let segIndex = 0; segIndex < track.segs.length; segIndex++) {
       const seg = track.segs[segIndex]!
-      if (seg.bNode >= 0) add(track, segIndex, seg.bNode, seg.tb, seg.bx, seg.by, 0)
+      // 分叉边及其汇合后的 CENTER→JOIN 边都没有独立球：副球沿这两条
+      // 边飞行，撞击在下面按真实落地时间单独添加。
+      if (seg.bNode >= 0 && segIndex !== branchSeg && segIndex !== branchJoinSeg) add(track, segIndex, seg.bNode, seg.tb, seg.bx, seg.by, 0)
     }
     const split = track.split
-    const s3 = split ? track.segs[split.mainSeg] : undefined
-    if (split && s3 && split.centerNode >= 0)
-      add(track, split.mainSeg, split.centerNode, s3.tb, split.center[0], split.center[1], 0)
+    if (split && split.centerNode >= 0) {
+      const branchT = split.firstBranch?.tb
+        ?? split.firstMain?.tb
+        ?? track.segs[split.mainSeg]?.tb
+        ?? 0
+      add(track, split.branchSeg, split.centerNode, branchT, split.center[0], split.center[1], 0)
+    }
+    // 同刻会合由主球 s4 的普通事件负责；若副球自己的 CENTER→JOIN 更晚到，
+    // 则在它的真实到达时刻补一次（沿用 mainSeg2/node 的稳定事件身份）。
+    if (split && split.joinNode >= 0 && split.secondBranch) {
+      const joinT = split.secondBranch.tb
+      const mainJoinT = track.segs[split.mainSeg2]?.tb ?? joinT
+      if (Math.abs(joinT - mainJoinT) > TIME_EPS)
+        add(track, split.mainSeg2, split.joinNode, joinT, split.p5[0], split.p5[1], 1)
+    }
   }
   events.sort((a, b) => a.eventT - b.eventT
     || (a.trackId < b.trackId ? -1 : a.trackId > b.trackId ? 1 : 0)

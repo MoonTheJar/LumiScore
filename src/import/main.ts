@@ -24,7 +24,8 @@ import {
   createImportedProfile,
   shouldAutoClearImported,
 } from '../shared/preference-profiles'
-import { PUB_ROOT, pubRootReady } from '../shared/pub-root'
+import { PUB_ROOT } from '../shared/pub-root'
+import { engineStatus, loadEngineModule, subscribeEngine } from '../shared/engine-loader'
 
 const statusEl = document.getElementById('status')!
 const drop = document.getElementById('drop')!
@@ -73,33 +74,18 @@ interface WmsModule {
 }
 type StageFn = (frac: number, msg: string) => void
 
-let warming: Promise<WmsModule> | null = null
 /**
- * 预热 webmscore（引擎体积大）。onStage 把过程拆成三段报出去：
- * 取模块 → 初始化 wasm → 自检完成。以前是静默预热，用户在导入中途
- * 才撞上「调用 MuseScore 引擎转换中…」的长等待，像一次性卡死。
- * 动态导入用子路径 'webmscore/src/index.js'（非 CDN 构建）：其 locateFile 读取
- * 全局 MSCORE_SCRIPT_URL，使 wasm/data 从包内 webmscore/ 目录加载，而非 jsdelivr。
+ * 取引擎模块。加载链路在 engine-loader 里：
+ * 先探测来源（本地包 → 三个镜像，逐个降级），选中的来源写进 MSCORE_SCRIPT_URL，
+ * 再 import 引擎并等它自检完成。任一环节失败都会抛出带原因的 EngineLoadError。
+ *
+ * 这里只负责把阶段进度报出去；探测 / 降级 / 错误分类都在 engine-loader。
  */
-function getWmscore(onStage?: StageFn): Promise<WmsModule> {
-  if (!warming) {
-    warming = (async () => {
-      // MSCORE_SCRIPT_URL 一旦写入就被 helper.js 的 locateFile 快照使用，必须等
-      // pub-root 探针（无尾斜杠宿主会纠正基准）结束后再定，否则预热把错误根定死。
-      await pubRootReady
-      ;(window as unknown as { MSCORE_SCRIPT_URL?: string }).MSCORE_SCRIPT_URL = `${PUB_ROOT}webmscore/`
-      onStage?.(0.1, t('p1.prog.dlEngine'))
-      const mod = (await import('webmscore/src/index.js')).default as unknown as WmsModule
-      onStage?.(0.62, t('p1.prog.wasmInit'))
-      await mod.ready
-      onStage?.(0.95, t('p1.prog.selfTest'))
-      return mod
-    })().catch((err: unknown) => {
-      warming = null // 预热失败允许重试：真正用到时再把错误暴露出来
-      throw err
-    })
-  }
-  return warming
+async function getWmscore(onStage?: StageFn): Promise<WmsModule> {
+  onStage?.(0.05, t('p1.prog.probing'))
+  const mod = await loadEngineModule()
+  onStage?.(0.95, t('p1.prog.selfTest'))
+  return mod as unknown as WmsModule
 }
 
 // 首次进入：进门就把预热进度摊开显示（小进度卡 pointer-events:none，不挡操作）。
@@ -114,12 +100,45 @@ const startWarmup = (): void => {
 }
 if (warmupPolicy.warmup === 'immediate') startWarmup()
 else if (warmupPolicy.warmup === 'idle') window.setTimeout(startWarmup, 1200)
+
+// 预热/导入共用同一个引擎 Promise；这里把「正在探测哪个来源 / 加载哪个镜像」
+// 实时写进小进度卡，避免某个 CDN 卡住时用户只看到静止的「准备引擎」。
+subscribeEngine((st) => {
+  if (st.phase === 'probing') {
+    const source = st.source ? t(st.source.labelKey) : ''
+    prog.set(
+      0.08 + 0.2 * (st.attemptTotal ? st.attemptIndex / st.attemptTotal : 0),
+      st.attemptTotal > 1
+        ? t('p1.prog.probingSource', { source, i: st.attemptIndex, n: st.attemptTotal })
+        : t('p1.prog.probing'),
+    )
+  } else if (st.phase === 'loading') {
+    prog.set(0.45, t('p1.prog.loadingSource', { source: st.source ? t(st.source.labelKey) : '' }))
+  }
+})
 const WMS_LOAD_FMT: Record<string, string> = {
   mscz: 'mscz', mscx: 'mscx', mxl: 'mxl',
   gp: 'gp', gp3: 'gp3', gp4: 'gp4', gp5: 'gp5', gpx: 'gpx', gtp: 'gtp', ptb: 'ptb',
 }
 
-const externalConverter = {
+const externalConverter: import('../shared/import-pipeline').ExternalConverter = {
+  // 导入管线在识别格式后、进入耗时校验前先 await 它；引擎故障直接终止导入。
+  ensureEngine: (onDetail) => {
+    const report = (): void => {
+      const st = engineStatus()
+      const source = st.source ? t(st.source.labelKey) : ''
+      if (st.phase === 'probing') {
+        onDetail(st.attemptTotal > 1
+          ? t('imp.engine.trying', { source, i: st.attemptIndex, n: st.attemptTotal })
+          : t('imp.engine.checking'))
+      } else if (st.phase === 'loading') {
+        onDetail(t('imp.engine.loading', { source }))
+      }
+    }
+    report()
+    const off = subscribeEngine(report)
+    return loadEngineModule().finally(off)
+  },
   extractMxl(buf: Uint8Array): string | null {
     try {
       const files = unzipSync(buf)
@@ -208,7 +227,14 @@ async function handleFile(f: File, displayName?: string, sourceId?: string): Pro
     })
   }
   try {
-    const result = await runImportPipeline(f, modal, externalConverter, goNext, displayName)
+    const result = await runImportPipeline(
+      f,
+      modal,
+      externalConverter,
+      goNext,
+      displayName,
+      () => shell.openCache('engine'),
+    )
     if (result.outcome === 'fatal' || result.outcome === 'unsupported') {
       setStatus(t('p1.status.incomplete'), 'err')
     }

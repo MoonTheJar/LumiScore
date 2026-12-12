@@ -10,6 +10,7 @@
 import './shell.css'
 import { applyI18n, getLocale, onLocaleChange, setLocale, t, type Locale } from './i18n'
 import { bringToFront } from './layer'
+import { createSelect } from './select'
 import { createUiSurface, hideUiSurface, initUiMode, showUiSurface } from './ui-mode'
 import { mountCommandPalette } from './command-palette'
 import { registerCommands, getCommands, formatCombo } from './keyboard'
@@ -61,6 +62,17 @@ import {
 	type ResState,
 	type ResStatus,
 } from '../shared/resource-manager'
+// 引擎（webmscore）资源：注册 'engine' 分类（来源选择 / 可用性检测 / 手动下载）
+import {
+	checkAllEngineSources,
+	engineStatus,
+	preferredEngineSource,
+	registerEngineResource,
+	retryEngineLoad,
+	selectEngineSource,
+	subscribeEngine,
+} from '../shared/engine-resource'
+import { ENGINE_SOURCES, type EngineProbeResult } from '../shared/engine-source'
 // 导入贴图资源模块（副作用：注册 'texture' 分类，保证非 3D 页也能看到贴图）
 import '../3dpreview/texture-resource'
 import { ensureTextureCatalog } from '../3dpreview/texture-resource'
@@ -72,6 +84,7 @@ import { icons } from './icons'
 
 // 模块加载即注册乐谱分类（同 smplr-soundfont / texture-resource 的注册时机）
 registerScoreLibrary()
+registerEngineResource()
 initDevicePolicy()
 initLandscapeChrome()
 initUiMode()
@@ -80,7 +93,7 @@ initUiMode()
 const FEEDBACK_URL = 'https://b23.tv/uG8sv2m'
 // 开源仓库
 const GITHUB_URL = 'https://github.com/MoonTheJar/LumiScore'
-const APP_VERSION = 'v0.1.8'
+const APP_VERSION = 'v0.1.9'
 
 export type ShellStep = 1 | 2 | 3 | 4 | 5
 
@@ -1812,6 +1825,9 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     sourceKind.textContent = t(useOrig ? 'settings.midiOrig' : 'settings.midiStd')
     sourceKind.addEventListener('click', () => {
       writePref('lumiscore.playOriginal', useOrig ? '0' : '1')
+      // 播放源真正换了：第 3/5 页要重建播放器并保留当前画面位置，
+      // 不能只改按钮文案而继续播放旧 MIDI。
+      window.dispatchEvent(new CustomEvent('lumi:playback-source'))
       // 不重建整个音轨面板：仅重建偏好区，避免打断 tracks 的展开/音色弹层。
       renderPlaybackPrefs()
     })
@@ -2008,11 +2024,19 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   // 下载窗口开着时用户看得到进度，不打扰；离开后完成/失败才提示。
   const dlPrev = new Map<string, ResStatus>()
   subscribeRes(() => {
-    const all: ResState[] = [...listResources('soundfont'), ...listResources('texture')]
+    const all: ResState[] = [
+      ...listResources('soundfont'),
+      ...listResources('texture'),
+      ...listResources('engine'),
+    ]
     for (const s of all) {
       const prev = dlPrev.get(s.id)
       const finished = (prev === 'queued' || prev === 'downloading') && (s.status === 'done' || s.status === 'failed' || s.status === 'error')
-      if (finished && cache.wrap.hidden) {
+      if (finished && s.category === 'engine' && s.status === 'failed') {
+        // 引擎下载失败的原因可能很长（逐来源汇总），资源面板内有完整展示；
+        // 窗口关闭时只提示「失败」，避免 toast 被多行文本撑爆。
+        if (cache.wrap.hidden) showToast(t('cache.toast.failed', { name: resourceLabel(s) }), 'err')
+      } else if (finished && cache.wrap.hidden) {
         if (s.status === 'done') showToast(t('cache.toast.done', { name: resourceLabel(s) }), 'ok')
         else showToast(t('cache.toast.failed', { name: resourceLabel(s) }), 'err')
       }
@@ -2025,6 +2049,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     soundfont: 'cache.cat.soundfont',
     texture: 'cache.cat.texture',
     score: 'cache.cat.score',
+    engine: 'cache.cat.engine',
     preferences: 'cache.cat.preferences',
   }
   const resourceLabel = (s: ResState): string => {
@@ -2039,6 +2064,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   }
   let curCat: CatKey = 'soundfont'
   let unsubscribeRes: (() => void) | null = null
+  let unsubscribeEngine: (() => void) | null = null
 
   function statusLabel(s: ResState): string {
     switch (s.status) {
@@ -2080,6 +2106,13 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   function cacheSignature(): string {
     if (curCat === 'preferences')
       return `preferences:${prefsStructSig}:${getActiveProfileId()}:${isAutosave() ? 1 : 0}:${shouldAutoClearImported() ? 1 : 0}`
+    if (curCat === 'engine') {
+      const st = engineStatus()
+      const dl = listDownloaded('engine')
+        .map((s) => `${s.id}:${s.status}:${s.error ?? ''}`)
+        .join(',')
+      return `engine|${st.phase}|${st.source?.id ?? ''}|${st.attemptIndex}|${st.attemptTotal}|${st.offline ? 1 : 0}|${dl}`
+    }
     const cat = curCat as ResCategory
     const dl = listDownloaded(cat).map((s) => s.id)
     const idle = listResources(cat).filter((r) => r.status === 'idle').map((r) => r.id)
@@ -2087,6 +2120,10 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   }
   function patchCacheStatus(): void {
     if (curCat === 'preferences') return
+    if (curCat === 'engine') {
+      patchEnginePrefs()
+      return
+    }
     for (const s of listDownloaded(curCat as ResCategory)) {
       const row = cache.wrap.querySelector<HTMLElement>(`.sh-cache__row[data-res="${CSS.escape(s.id)}"]`)
       if (!row) continue
@@ -2110,6 +2147,10 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   let cacheStatusSig = ''
   function cacheStatusSignature(): string {
     if (curCat === 'preferences') return cacheSignature()
+    if (curCat === 'engine') {
+      const st = engineStatus()
+      return `engine:${st.phase}:${st.attemptIndex}:${st.attemptTotal}:${st.error ?? ''}:${st.attempts.map((a) => `${a.source.id}:${a.stage}:${a.ok}`).join(',')}`
+    }
     return listDownloaded(curCat as ResCategory)
       .map((s) => `${s.id}:${s.status}:${s.progress}:${s.inUse ? 1 : 0}:${s.bytes}`)
       .join('|')
@@ -2168,12 +2209,11 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     const searchEl = cache.wrap.querySelector<HTMLInputElement>('[data-dl-search]')
     if (searchEl && keepSearch) searchEl.value = keepSearch
     applyDlFilter(searchEl, cache.wrap.querySelector<HTMLElement>('[data-dl-tree]'))
-    if (keepOpen.length) {
-      cache.wrap.querySelectorAll<HTMLDetailsElement>('.sh-cache__grp').forEach((d) => {
-        const k = d.querySelector('summary span')?.textContent ?? ''
-        if (keepOpen.includes(k)) d.open = true
-      })
-    }
+    cache.wrap.querySelectorAll<HTMLDetailsElement>('.sh-cache__grp').forEach((d) => {
+      const k = d.querySelector('summary span')?.textContent ?? ''
+      // 引擎分组默认展开：下载按钮是这一页的主要操作，不能藏在折叠区里。
+      if (keepOpen.includes(k) || (curCat === 'engine' && !keepOpen.length)) d.open = true
+    })
 
     // 音色分类：挂载共享音频偏好控件（替换占位符）
     const prefsMount = cache.wrap.querySelector('[data-aprefs-mount]')
@@ -2185,9 +2225,122 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       })
       prefsMount.replaceWith(audioPrefsHandle.el)
     }
+    // 引擎分类：挂载来源自绘下拉（替换占位符）
+    if (curCat === 'engine') {
+      mountEngineSourceSelect()
+      renderEngineProbeResults()
+    }
 
     bindCacheEvents()
     if (curCat === 'preferences') void refreshPreferenceProfiles()
+  }
+
+  /** 引擎状态行：就绪 / 正在尝试第几个来源 / 失败；失败时给重试入口。 */
+  function engineStatusHtml(): string {
+    const st = engineStatus()
+    let cls = ''
+    let text = ''
+    if (st.phase === 'ready') {
+      cls = 'is-ok'
+      text = st.offline ? t('engine.status.readyOffline') : t('engine.status.ready')
+    } else if (st.phase === 'failed') {
+      cls = 'is-bad'
+      text = t('engine.status.failed')
+    } else if (st.phase === 'probing' || st.phase === 'loading') {
+      cls = 'is-wait'
+      const source = st.source ? t(st.source.labelKey) : t('engine.status.preparing')
+      text = st.attemptTotal > 1
+        ? t('engine.status.trying', { source, i: st.attemptIndex, n: st.attemptTotal })
+        : source
+    } else {
+      text = t('engine.status.idle')
+    }
+    return `<span class="sh-apref__tag ${cls}" data-engine-status>${escapeHtml(text)}</span>
+      <button class="sh-btn sh-btn--sm" type="button" data-engine-retry ${st.phase === 'probing' || st.phase === 'loading' ? 'hidden' : ''}>${escapeHtml(t('engine.action.retry'))}</button>`
+  }
+
+  /**
+   * 引擎分类的来源选择区：手动指定来源、检测全部来源、查看当前尝试进度与失败明细。
+   * 下载按钮在下方资源行里；这里的「重试加载」只重新初始化引擎，不重复下载。
+   */
+  function renderEnginePrefs(): string {
+    return `
+      <div class="sh-cache__prefs sh-engine">
+        <div class="sh-engine__status">
+          ${engineStatusHtml()}
+        </div>
+        <div class="sh-apref sh-apref--src">
+          <span>${escapeHtml(t('engine.src.label'))}</span>
+          <div data-engine-source-mount></div>
+        </div>
+        <div class="sh-engine__actions">
+          <button class="sh-btn sh-btn--sm" type="button" data-engine-check>${escapeHtml(t('engine.src.checkAll'))}</button>
+          <span class="sh-engine__check-summary" data-engine-check-summary></span>
+        </div>
+        <div class="sh-engine__probes" data-engine-probes hidden></div>
+        <div class="sh-engine__error" data-engine-error hidden></div>
+        <p class="sh-cache__note">${escapeHtml(t('engine.src.hint'))}</p>
+        <p class="sh-cache__note">${escapeHtml(t('engine.dl.hint'))}</p>
+      </div>`
+  }
+
+  /** 只更新状态相关节点，避免探测/加载期间整棵下拉被重建。 */
+  function patchEnginePrefs(): void {
+    const box = cache.wrap.querySelector<HTMLElement>('.sh-engine__status')
+    if (box) box.innerHTML = engineStatusHtml()
+    const errBox = cache.wrap.querySelector<HTMLElement>('[data-engine-error]')
+    if (errBox) {
+      const st = engineStatus()
+      errBox.hidden = !st.error
+      errBox.textContent = st.error ?? ''
+    }
+  }
+
+  /** 挂载引擎来源的自绘下拉（原生 select 在各浏览器弹层不可控，故用统一组件） */
+  function mountEngineSourceSelect(): void {
+    const mount = cache.wrap.querySelector('[data-engine-source-mount]')
+    if (!mount) return
+    const handle = createSelect({
+      options: [
+        { v: '', l: t('engine.src.auto') },
+        ...ENGINE_SOURCES.map((s) => ({ v: s.id, l: t(s.labelKey) })),
+      ],
+      value: preferredEngineSource() ?? '',
+      onChange: (v) => {
+        selectEngineSource(v || null)
+        renderCachePanel()
+      },
+      ariaLabel: t('engine.src.label'),
+    })
+    mount.replaceWith(handle.el)
+  }
+
+  /** 渲染一次「检测全部来源」的逐文件结果。 */
+  function paintEngineProbes(results: EngineProbeResult[]): void {
+    const box = cache.wrap.querySelector<HTMLElement>('[data-engine-probes]')
+    if (!box) return
+    box.hidden = false
+    box.innerHTML = results.map((r) => {
+      const title = t(r.source.labelKey)
+      const bad = r.files.filter((f) => !f.ok)
+      const state = r.ok
+        ? `<span class="is-ok">${escapeHtml(t('engine.src.ok'))}</span>`
+        : `<span class="is-bad">${escapeHtml(t('engine.src.unavailableShort'))}</span>`
+      const detail = r.ok
+        ? ''
+        : `<div class="sh-engine__probe-detail">${escapeHtml(bad.map((f) => `${f.file}：${f.reason ?? `HTTP ${f.status}`}`).join('；'))}</div>`
+      return `<div class="sh-engine__probe">
+        <div class="sh-engine__probe-head"><b>${escapeHtml(title)}</b>${state}</div>
+        ${detail}
+      </div>`
+    }).join('')
+  }
+
+  function renderEngineProbeResults(): void {
+    // 打开面板时若已有加载探测结果，直接复用，不必再发一轮 HEAD。
+    const probes = engineStatus().probes
+    if (probes.length) paintEngineProbes(probes)
+    patchEnginePrefs()
   }
 
   function renderResCat(cat: ResCategory): string {
@@ -2226,7 +2379,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
             <span>${t('cache.score.custom')}</span>
             <em>${t('cache.dl.go')}</em>
           </button>
-        </div>` : ''
+        </div>` : cat === 'engine' ? renderEnginePrefs() : ''
       if (!idle.length) {
         dlHtml = `${prefsHtml}<p class="sh-cache__none">${t('cache.dl.allDone')}</p>`
       } else {
@@ -2238,7 +2391,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
           groups.get(g)!.push(r)
         }
         const tree = [...groups.entries()].map(([g, rs]) => `
-          <details class="sh-cache__grp">
+          <details class="sh-cache__grp"${cat === 'engine' ? ' open' : ''}>
             <summary class="sh-cache__grp-head">
               <span>${escapeHtml(g)}</span>
               <span class="sh-cache__grp-cnt">${rs.length}</span>
@@ -2269,6 +2422,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
             </div>
             <span class="sh-cache__tag ${statusClass(s)}">${statusLabel(s)}</span>
             <span class="sh-cache__meta">${s.bytes ? formatBytes(s.bytes) : ''}</span>
+            ${cat === 'engine' && s.status === 'failed' && s.error ? `<div class="sh-cache__row-error">${escapeHtml(s.error)}</div>` : ''}
             ${cat === 'score' ? `<button class="sh-btn sh-btn--sm" type="button" data-use="${escapeHtml(s.id)}">${t('cache.use')}</button>` : ''}
             ${s.id.startsWith('custom-') ? '' : `<button class="sh-btn sh-btn--sm" type="button" data-redl="${escapeHtml(s.id)}" title="${t('cache.redl')}">↻</button>`}
             <button class="sh-btn sh-btn--sm" type="button" data-del="${escapeHtml(s.id)}" title="${t('cache.del')}">✕</button>
@@ -2378,6 +2532,40 @@ export function mountShell(opts: ShellOptions): ShellHandle {
         renderCachePanel()
       })
     })
+    // 引擎来源可用性检测：一次列出所有来源，以及具体哪个文件、什么状态码失败。
+    cache.wrap.querySelectorAll<HTMLButtonElement>('[data-engine-check]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const summary = cache.wrap.querySelector<HTMLElement>('[data-engine-check-summary]')
+        const box = cache.wrap.querySelector<HTMLElement>('[data-engine-probes]')
+        b.disabled = true
+        if (summary) {
+          summary.textContent = t('engine.src.checking')
+          summary.className = 'sh-engine__check-summary'
+        }
+        if (box) box.hidden = true
+        void checkAllEngineSources().then((results) => {
+          b.disabled = false
+          const okCount = results.filter((r) => r.ok).length
+          if (summary) {
+            summary.textContent = t('engine.src.checkSummary', { ok: okCount, total: results.length })
+            summary.className = `sh-engine__check-summary ${okCount ? 'is-ok' : 'is-bad'}`
+          }
+          paintEngineProbes(results)
+        }).catch((err: unknown) => {
+          b.disabled = false
+          if (summary) {
+            summary.textContent = String(err)
+            summary.className = 'sh-engine__check-summary is-bad'
+          }
+        })
+      })
+    })
+    // 失败后原地重试；加载中的按钮隐藏，防止并发重复初始化。
+    cache.wrap.querySelectorAll<HTMLButtonElement>('[data-engine-retry]').forEach((b) => {
+      b.addEventListener('click', () => {
+        void retryEngineLoad().catch(() => { /* 失败原因已写入 engineStatus，面板会刷新 */ })
+      })
+    })
     // 下载树里的单项：点击即下载（已下好的不在树里，天然防重复）
     cache.wrap.querySelectorAll<HTMLButtonElement>('[data-dl]').forEach((b) => {
       b.addEventListener('click', () => void downloadResource(b.dataset.dl!))
@@ -2417,6 +2605,11 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     if (!unsubscribeRes) {
       // 进度事件高频触发：合并到下一帧，仅在结构变化时重建，其余就地打补丁
       unsubscribeRes = subscribeRes(scheduleCacheRefresh)
+    }
+    if (!unsubscribeEngine) {
+      unsubscribeEngine = subscribeEngine(() => {
+        if (!cache.wrap.hidden && curCat === 'engine') scheduleCacheRefresh()
+      })
     }
   }
 
@@ -2742,11 +2935,11 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     })
     sideContents.set(d.id, d.drop)
     dock.bindButton(d.id)
-    // 工具/音轨/比例：下拉拖着空白处就能就地搬走——拖到侧边进侧编辑区，
-    // 拖进画布中间变成悬浮窗，两处都不沾就弹回锚点。设置与步骤不参与（保持顶栏下拉）。
+    // 工具/音轨/比例：只有下拉顶部的隐形热区能拖出面板；其余区域用于滚动与操作。设置与步骤不参与（保持顶栏下拉）。
     attachBlankDrag(d.drop, {
-      // 内容一旦变成悬浮窗或进了侧编辑区，这块 DOM 就不该再被「拖空白」搬走：
-      // 前者有自己的拖拽，后者要常驻。
+      // 只有下拉最顶部的隐形热区可以拖出面板；列表空白、滑块和滚动条
+      // 一律保留给点击/滚轮/触摸滚动，避免拖滚动条反而把面板变成悬浮窗。
+      dragOnly: true,
       enabled: () => dock.formOf(d.id) === 'drop',
       onMove: (x, y) => {
         if (isRichLayout()) docks.hover(x, y)

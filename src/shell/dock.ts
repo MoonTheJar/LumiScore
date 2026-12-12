@@ -92,8 +92,18 @@ export function clampIntoCanvas(p: { x: number; y: number }, wh: Size, m = 8): {
   }
 }
 
+export interface BlankDragHandle {
+  /** 仅限顶部隐形拖拽带：供没有可见把手的面板生成/同步热区。 */
+  dragZone: HTMLElement
+  destroy: () => void
+}
+
+/** 窗口顶部只有这一条隐形区域可以拖动；其余内容、留白和滚动条都归滚动/点击。 */
+export const WINDOW_DRAG_ZONE_HEIGHT = 14
+
 /** 空白处按下即可拖动。交互元素（按钮/输入/标签/把手/边缘线）一律不抢手势，
- *  内容超高（要滚动）时触屏也不抢——否则手指没法滚列表。 */
+ *  内容超高（要滚动）时触屏也不抢——否则手指没法滚列表。
+ *  传 o.dragOnly=true 时只在 el 顶部的隐形热区响应，热区不显示把手或边框。 */
 export function attachBlankDrag(
   el: HTMLElement,
   o: {
@@ -104,46 +114,82 @@ export function attachBlankDrag(
     exclude?: string
     /** 现势闸门：返回 false 就不进入拖动（例如内容已经不在下拉形态时） */
     enabled?: () => boolean
+    /** 只允许顶部隐形拖拽带；用于带滚动内容的下拉面板。 */
+    dragOnly?: boolean
   },
-): void {
+): BlankDragHandle {
   const EXCLUDE =
     o.exclude ??
     'button, a, input, select, textarea, label, summary, [contenteditable], [role="option"], [data-no-drag], .sh-edge, .sh-float__grip'
-  let drag: { dx: number; dy: number; id: number } | null = null
-  el.addEventListener('pointerdown', (e) => {
+  const zone = document.createElement('div')
+  zone.className = 'sh-window-drag-zone'
+  zone.setAttribute('aria-hidden', 'true')
+  if (o.dragOnly) {
+    zone.style.height = `${WINDOW_DRAG_ZONE_HEIGHT}px`
+    zone.classList.toggle('sh-window-drag-zone--drop', el.classList.contains('sh-dropdown'))
+    el.prepend(zone)
+  }
+  // 工具面板会用 textContent='' 整体重绘；热区是独立节点，必须自动补回，
+  // 否则切换语言/刷新工具后顶部拖拽会无声消失。
+  const zoneObserver = o.dragOnly
+    ? new MutationObserver(() => {
+        if (!zone.isConnected) el.prepend(zone)
+      })
+    : null
+  zoneObserver?.observe(el, { childList: true })
+  let drag: { dx: number; dy: number; id: number; sx: number; sy: number; moved: boolean } | null = null
+
+  const onPointerDown = (e: PointerEvent): void => {
     if (o.enabled && !o.enabled()) return
     const t = e.target as HTMLElement | null
-    if (!t || (o.exclude ? t.closest(o.exclude) : t.closest(EXCLUDE))) return
+    if (!t) return
+    if (o.dragOnly) {
+      if (t !== zone && !zone.contains(t)) return
+    } else if (o.exclude ? t.closest(o.exclude) : t.closest(EXCLUDE)) return
     // 可滚动的内容 + 手指 = 让浏览器自己滚
-    if (e.pointerType === 'touch' && el.scrollHeight > el.clientHeight + 2) return
+    if (!o.dragOnly && e.pointerType === 'touch' && el.scrollHeight > el.clientHeight + 2) return
+    if (e.button !== 0 && e.pointerType === 'mouse') return
     const r = el.getBoundingClientRect()
-    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, id: e.pointerId }
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, id: e.pointerId, sx: e.clientX, sy: e.clientY, moved: false }
     try {
-      el.setPointerCapture(e.pointerId)
+      (o.dragOnly ? zone : el).setPointerCapture(e.pointerId)
     } catch {
       /* 合成事件环境没有活动指针，监听仍挂在 window 上 */
     }
     o.onStart?.()
     e.preventDefault()
-  })
+    e.stopPropagation()
+  }
+  ;(o.dragOnly ? zone : el).addEventListener('pointerdown', onPointerDown)
   window.addEventListener('pointermove', (e) => {
     if (!drag || drag.id !== e.pointerId) return
+    if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) <= 3) return
+    drag.moved = true
     o.onMove(e.clientX - drag.dx, e.clientY - drag.dy)
   })
   const end = (e: PointerEvent): void => {
     if (!drag || drag.id !== e.pointerId) return
+    const moved = drag.moved
     drag = null
     try {
-      el.releasePointerCapture(e.pointerId)
+      (o.dragOnly ? zone : el).releasePointerCapture(e.pointerId)
     } catch {
       /* noop */
     }
-    o.onEnd?.()
+    // 单击顶部空白不应触发“拖出下拉”的收尾判定。
+    if (moved) o.onEnd?.()
   }
   window.addEventListener('pointerup', end)
-  el.addEventListener('pointercancel', () => {
-    drag = null
-  })
+  window.addEventListener('pointercancel', end)
+  return {
+    dragZone: zone,
+    destroy: () => {
+      zoneObserver?.disconnect()
+      zone.remove()
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+    },
+  }
 }
 
 export type Edge = 'left' | 'right' | 'top' | 'bottom'

@@ -8,7 +8,7 @@ A browser-based workflow for turning scores into interactive 3D scenes: inspect 
 
 ![星跃谱导入页 / LumiScore import page](docs/images/home-dark.png)
 
-[浅色首页截图 / Light homepage screenshot](docs/images/home-light.png) · [第三方许可与署名 / Third-party notices](THIRD_PARTY_NOTICES.md) · [详细改动汇总 / Detailed changes](docs/CHANGES-0.1.8.md)
+[浅色首页截图 / Light homepage screenshot](docs/images/home-light.png) · [第三方许可与署名 / Third-party notices](THIRD_PARTY_NOTICES.md) · [当前版本改动汇总 / Current changes](docs/CHANGES-0.1.9.md) · [0.1.8 改动汇总 / 0.1.8 changes](docs/CHANGES-0.1.8.md)
 
 ## 功能
 
@@ -81,14 +81,25 @@ npm run test:e2e
 - `score.text.json` 是供外部工具或手工恢复使用的文字 sidecar，不是正常导入的主恢复链路。完整视觉编辑状态由 `project.json` 中的 `lumiscore.symbolEdits` 恢复。
 - `measure-core` 与 `score-gate` 校验内核当前随项目提供，计划整理后单独开源；目前没有独立仓库或单独许可证声明。其他自研模块在本项目内随项目源码和构建产物提供。
 
-## 更新日志（0.1.8 开发版）
+## 更新日志（0.1.9 当前版）
+
+- 重做引擎加载链路：统一 WebMscore 三件套文件名与来源顺序（包内 → jsDelivr → Fastly → unpkg），逐文件 HEAD 探测、逐来源降级重试，失败时给出精确到来源与文件的原因；导入管线新增引擎预检，故障即阻断并可一键打开资源管理器换源。
+- 原始演奏 MIDI 逐小节矫正贯通第二、三、五页，播放头、连线端点点亮与 seek 落在同一乐谱位置；自动连线改为逐符头对齐，不再整曲退回第二时间源。
+- 第二页 SVG 导出接入统一工程导出弹窗，新增「文字转轮廓 / 保留文字」两档并清理导出中的编辑类内部标记。
+- 3D 侧重做相机跟随（死区、平滑度、首尾缓动、暂停不跳变），球轨改为直接消费第三页最终边集合；修复中心新增分裂球检测与重建。
+- 第五页优先消费纯 `path` 谱面，字体延后预热，大谱面初始化改为分片让出主线程。
+- 移除主流程不再使用的旧框架与依赖，清理旧官网构建脚本，新增扩展 E2E 与引擎相关回归测试。
+
+详细改动及原因见 [0.1.9 改动汇总](docs/CHANGES-0.1.9.md)。
+
+## 更新日志（0.1.8 历史版）
 
 - 完成五步流程与旧经典钢琴卷帘应用拆分，更新导入页、外壳、响应式布局和中英文化。
 - 加入结构/时值校验与逐项确认、第三页 AI 连线数据交换、第二页统一 SVG 导出。
 - 重做第五页 SVG 轮廓导出、三渲二、拖尾材质与球面衔接、选择性 Bloom 和确定性时间轴。
 - 加入命令面板、播放快捷键、工程包绑定校验、完整类型检查与最小 Playwright 流程。
 
-详细改动及原因见 [0.1.8 改动汇总](docs/CHANGES-0.1.8.md)。历史 changelog 保留其记录日期的状态，不代表当前所有文件路径和测试数字。
+详细改动及原因见 [0.1.8 改动汇总](docs/CHANGES-0.1.8.md)。0.1.8 清单保留其记录日期的状态，不代表当前所有文件路径和测试数字。
 
 ## 在线体验
 
@@ -98,12 +109,12 @@ npm run test:e2e
 ## 目录
 
 - `src/import`、`src/2dpreview`、`src/link2d`、`src/3dconfig`、`src/3dpreview`：五步流程。
-- `src/shared`：预处理、自动连线、校验内核、资源、工程包和跨页工具。
-- `src/score`：MIDI 事件与音画对齐。
+- `src/shared`：预处理、自动连线、校验内核、引擎加载与资源管理、工程包和跨页工具。
+- `src/score`：MIDI 事件与音画对齐、原始演奏时间矫正、相机跟随与分裂球诊断。
 - `src/engine`：确定性场景状态、帧事务、资源和诊断。
 - `src/shell`：外壳、播放条、快捷键、偏好、主题和关于页。
 - `public`：示例、字体、WebMscore 与本地兜底采样。
-- `e2e`：最小真实浏览器流程测试。
+- `e2e`：真实浏览器流程测试。
 
 ## 贡献与许可
 
@@ -188,14 +199,25 @@ Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an existing Chromium installation. T
 - `score.text.json` is a sidecar for external tools or manual recovery, not the primary import path. Normal visual edits are restored from `lumiscore.symbolEdits` inside `project.json`.
 - The `measure-core` and `score-gate` validation modules are currently bundled with the project and planned for a separate open-source release. No standalone repository or separate license is claimed yet. Other project-developed modules are provided within this repository and its builds.
 
-## 0.1.8 development changelog
+## 0.1.9 changelog (current)
+
+- Reworked the engine loading pipeline: unified WebMscore asset names and source order (bundled → jsDelivr → Fastly → unpkg), per-file HEAD probing with per-source fallback, and precise failure reasons naming the source and file; the import pipeline now pre-checks the engine, blocks on failure and can open the resource manager to switch sources.
+- Per-measure correction of raw performance MIDI now spans pages 2, 3 and 5, so the playhead, link endpoint lighting and seeking land on the same score position; automatic linking aligns note heads one by one instead of falling back to a second time source for the whole piece.
+- SVG export from page 2 now uses the unified project export dialog, with a new “convert text to outlines / keep text” choice and cleanup of editing-only internal markers.
+- Reworked 3D camera following (dead zone, smoothness, lead-in/out easing, no jump on pause); ball trajectories consume the final edge set from page 3 directly, and the repair centre gained split-ball detection and rebuild.
+- Page 5 prefers pure-`path` scores, defers font warm-up and builds large scores in slices that yield the main thread.
+- Removed legacy frameworks and dependencies no longer used by the main flow, dropped the old website build scripts, and added extended E2E plus engine regression tests.
+
+See the [detailed 0.1.9 changes](docs/CHANGES-0.1.9.md) for what changed and why.
+
+## 0.1.8 changelog (historical)
 
 - Completed the five-step workflow and separated it from the legacy piano-roll application; refreshed the import page, shell, responsive layout and bilingual UI.
 - Added structural/duration validation with per-item consent, AI-assisted link-data exchange and unified SVG export from page 2.
 - Reworked page-5 SVG outlines, toon rendering, shared trail materials and tangent transitions, selective bloom and the deterministic timeline.
 - Added the command palette, playback shortcuts, bound project-SVG validation, full typecheck coverage and minimal Playwright flows.
 
-See the [detailed 0.1.8 changes](docs/CHANGES-0.1.8.md) for what changed and why. Older changelogs are historical snapshots; their paths, counts and statuses should be read by date.
+See the [detailed 0.1.8 changes](docs/CHANGES-0.1.8.md). The 0.1.8 log keeps the state as of its record date; its paths, counts and statuses should be read by date.
 
 ## Online
 

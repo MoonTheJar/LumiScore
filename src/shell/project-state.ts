@@ -62,6 +62,7 @@ export const PREF_KEYS = [
 	"lumiscore.uiOverride.dialog",
 	"lumiscore.landscapeChrome",
 	"lumiscore.recentColors",
+	"lumiscore.svgTextToPath",
 ] as const;
 
 export interface ResourceEntry {

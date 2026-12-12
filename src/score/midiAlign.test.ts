@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { XmlHead } from "../shared/auto-links";
 import {
 	alignHeadsToEvents,
+	audioAtVis,
 	CORR_MAX,
 	corrAt,
 	measureCorrectionAnchors,
@@ -217,5 +218,32 @@ describe("corrAt", () => {
 			expect(Math.abs(v - prev)).toBeLessThan(1e-3); // 没有跳变
 			prev = v;
 		}
+	});
+});
+
+describe("audioAtVis（矫正反函数）", () => {
+	it("空表恒等", () => {
+		for (const v of [-3, 0, 5.5, 99]) expect(audioAtVis([], v)).toBe(v);
+	});
+
+	it("与 corrAt 互为反函数（含端点外的常量段）", () => {
+		const A = [
+			{ a: 2, c: 0.1 },
+			{ a: 6, c: -0.2 },
+			{ a: 11, c: 0.3 },
+		];
+		for (let a = -2; a <= 15; a += 0.013) {
+			const v = a + corrAt(A, a);
+			expect(audioAtVis(A, v)).toBeCloseTo(a, 6);
+		}
+	});
+
+	it("标准 MIDI 同源产生的全零锚点：画面秒与音频秒一致", () => {
+		const A = [
+			{ a: 0, c: 0 },
+			{ a: 4, c: 0 },
+			{ a: 8, c: 0 },
+		];
+		for (const v of [0, 1, 4, 7.5, 20]) expect(audioAtVis(A, v)).toBeCloseTo(v, 9);
 	});
 });

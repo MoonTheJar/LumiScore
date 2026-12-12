@@ -39,6 +39,10 @@ export interface ProjectSpec {
     freePose: readonly number[]
     followTargetId: string | null
     tol: number
+    /** 0..1，镜头跟随平滑度；旧工程缺省由读取处兼容 */
+    smooth?: number
+    /** tol 的存储口径：true=视野半宽比例 */
+    tolView?: boolean
     off: number
     offY: number
   }

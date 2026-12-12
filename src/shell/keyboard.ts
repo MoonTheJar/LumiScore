@@ -20,6 +20,8 @@ export interface ShortcutCommand {
   title: string | (() => string)
   description?: string | (() => string)
   keys?: string
+  /** 额外等价键位（不在命令面板展示），用于兼容同一操作的其它习惯按键。 */
+  aliasKeys?: string[]
   /** 数字越大越优先；同优先级按注册顺序。 */
   priority?: number
   group?: KeyGroup
@@ -68,6 +70,10 @@ const KEY_ALIASES: Record<string, string> = {
   pageup: 'pageup',
   pagedown: 'pagedown',
   return: 'enter',
+  // '+' 不能直接写进组合键字符串：normalizeCombo 用 '+' 分隔修饰键，
+  // 所以统一用 'plus' 作为主键名（事件里的 '+' 也映射到这里）。
+  plus: 'plus',
+  '+': 'plus',
 }
 
 export function normalizeKeyToken(token: string): string {
@@ -101,7 +107,7 @@ function applePlatform(): boolean {
 }
 
 export function eventCombo(event: KeyboardEvent): string {
-  const key = event.key === ' ' ? 'space' : event.key
+  const key = event.key === ' ' ? 'space' : event.key === '+' ? 'plus' : event.key
   const apple = applePlatform()
   const parts: string[] = []
   // Mod 跟随平台：Windows/Linux 的 Ctrl、Apple 的 Cmd。另一个修饰键仍按原样保留，
@@ -162,7 +168,10 @@ export function isModalOpen(): boolean {
 }
 
 export function isPaletteOpen(): boolean {
-  return !!document.querySelector('dialog.sh-command-palette[open]')
+  // 富 UI 模式下面板是 div[hidden]，原生模式才是 dialog[open]，两种都要认。
+  const el = document.getElementById('sh-cmd-palette')
+  if (!el) return false
+  return el.tagName === 'DIALOG' ? el.hasAttribute('open') : !el.hasAttribute('hidden')
 }
 
 const commands = new Map<string, RegisteredCommand>()
@@ -200,7 +209,10 @@ function handleKeyDown(event: KeyboardEvent): void {
   const combo = eventCombo(event)
   if (!combo) return
   const matches = Array.from(commands.values())
-    .filter((command) => command.keys && normalizeCombo(command.keys) === combo)
+    .filter((command) => {
+      if (command.keys && normalizeCombo(command.keys) === combo) return true
+      return command.aliasKeys?.some((k) => normalizeCombo(k) === combo) ?? false
+    })
     .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || a.order - b.order)
   for (const command of matches) {
     if (!canRun(command, event, combo)) continue
@@ -286,7 +298,7 @@ export function formatCombo(combo: string | undefined, platform = typeof navigat
         arrowleft: '←', arrowright: '→', arrowup: '↑', arrowdown: '↓',
         escape: 'Esc', delete: 'Del', backspace: '⌫', enter: 'Enter', space: 'Space',
         pageup: 'PgUp', pagedown: 'PgDn', home: 'Home', end: 'End', tab: 'Tab',
-        bracketleft: '[', bracketright: ']',
+        bracketleft: '[', bracketright: ']', plus: '+', equal: '=', minus: '-',
       }
       if (labels[part]) return labels[part]
       return part.length === 1 ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1)

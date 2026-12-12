@@ -123,6 +123,8 @@ function makeSpec(options: {
       followTargetId: null,
       tol: 0,
       off: 0,
+      smooth: 0.45,
+      tolView: true,
       offY: 0,
       ...options.camera,
     },
@@ -218,11 +220,16 @@ function withSplit(): DerivedScore {
     mainSeg: 0,
     mainSeg2: 2,
     branchSeg: 1,
+    branchJoinSeg: -1,
     centerNode: 1,
     joinNode: 3,
     p3: [0, 0, derived.ballZ],
     center: [2, 2, derived.ballZ],
     p5: [8, 0, derived.ballZ],
+    firstMain: { ta: 0, tb: 1 },
+    firstBranch: { ta: 0, tb: 1 },
+    secondMain: { ta: 1, tb: 2 },
+    secondBranch: { ta: 1, tb: 2 },
   }
   return derived
 }
@@ -333,9 +340,40 @@ describe('balls and split trajectories', () => {
     expect(joined.position).toEqual([8, 0, 0.1])
   })
 
-  it('keeps the branch hidden even during its nominal active interval', () => {
-    const state = deriveSceneState(makeSpec(), withSplit(), 45, 0)
-    expect(state.balls.find((ball) => ball.id === 'branch')).toMatchObject({ visible: false, active: false })
+  it('keeps the split ball on its own late branch window while main starts the join leg', () => {
+    const derived = withSplit()
+    const split = derived.tracks[0]!.split!
+    split.firstMain = { ta: 0, tb: 0.5 }
+    split.firstBranch = { ta: 0, tb: 0.75 }
+    split.secondMain = { ta: 0.5, tb: 1.5 }
+    split.secondBranch = { ta: 0.75, tb: 1.5 }
+    derived.tracks[0]!.segs[0]!.tb = 0.5
+    derived.tracks[0]!.segs[1]!.tb = 0.75
+    derived.tracks[0]!.segs[2]!.ta = 0.5
+
+    // 0.65s：主球已经在 MAIN1→JOIN（x=4..8），副球仍在 SPLIT→CENTER
+    // （x=0..2），证明它没有被套上主球的 0.5s 落地窗口。
+    const state = deriveSceneState(makeSpec({ surf: { trailPct: 0 } }), derived, 39, 0)
+    const main = state.balls.find((ball) => ball.id === 's4')!
+    const branch = state.balls.find((ball) => ball.split)!
+    expect(main.position[0]).toBeGreaterThan(4)
+    expect(branch.position[0]).toBeGreaterThan(1)
+    expect(branch.position[0]).toBeLessThan(2)
+    expect(branch.visible).toBe(true)
+  })
+
+  it('hides a real CENTER→JOIN edge and uses its own second-leg window', () => {
+    const derived = withSplit()
+    const tracks = derived.tracks[0]!
+    tracks.segs.push(seg('branch-join', 'edge', 0.75, 1.5, 2, 2, 8, 0, 1, 3))
+    tracks.segs[1]!.tb = 0.75
+    tracks.split!.firstBranch = { ta: 0, tb: 0.75 }
+    tracks.split!.branchJoinSeg = 3
+    tracks.split!.secondBranch = { ta: 0.75, tb: 1.5 }
+    const state = deriveSceneState(makeSpec({ surf: { trailPct: 0 } }), derived, 60, 0)
+    expect(state.balls.find((ball) => ball.id === 'branch-join')).toMatchObject({ visible: false, active: false })
+    const splitBall = state.balls.find((ball) => ball.split)!
+    expect(splitBall.position[0]).toBeCloseTo(2 + (8 - 2) * (0.25 / 0.75), 5)
   })
 })
 
@@ -421,7 +459,7 @@ describe('camera, lighting and visibility', () => {
     expect(pinned.followTargetId).toBe('z-edge')
   })
 
-  it('falls back to tail, then linear focus outside the main window', () => {
+  it('falls back to tail, then keeps the final tail endpoint after the window', () => {
     const spec = makeSpec()
     const derived = makeDerived({
       duration: 2,
@@ -435,7 +473,7 @@ describe('camera, lighting and visibility', () => {
       mainWindow: { lo: 0, hi: 2 },
     })
     expect(deriveSceneState(spec, derived, 30, 0).camera.focusX).toBe(2)
-    expect(deriveSceneState(spec, derived, 126, 0).camera.focusX).toBe(20)
+    expect(deriveSceneState(spec, derived, 126, 0).camera.focusX).toBe(2)
     expect(deriveSceneState(spec, makeDerived({ ...derived, mainWindow: null }), 30, 0).camera.focusX).toBe(2)
   })
 
@@ -506,9 +544,19 @@ describe('impacts and seeded sparks', () => {
     const spec = makeSpec({ surf: { fx: { ringEnabled: true, ringDur: 0.5 } } })
     const state = deriveSceneState(spec, withSplit(), 60, 0)
     const ids = state.impacts.rings.map((ring) => ring.eventId)
-    expect(ids).toContain(hash32('score', 'split-track', 0, 1, 0))
-    expect(ids).toContain(hash32('score', 'split-track', 0, 2, 0))
+    // 中心撞击归属分支段（branchSeg=1），时间 = 第一阶段同步落地时刻
     expect(ids).toContain(hash32('score', 'split-track', 1, 1, 0))
+    expect(ids).toContain(hash32('score', 'split-track', 0, 2, 0))
+  })
+
+  it('does not emit a second impact at the hidden branch edge’s own late time', () => {
+    const spec = makeSpec({ surf: { fx: { ringEnabled: true, ringDur: 0.5 } } })
+    const derived = withSplit()
+    derived.tracks[0]!.segs[1]!.tb = 1.4
+    // 中心同步撞击发生在 1.0s；到 1.6s 时旧圆晕已结束。若仍遍历隐藏的
+    // 分支边，1.4s 的普通撞击会在没有球落地的位置多出一个圆晕。
+    const state = deriveSceneState(spec, derived, 96, 0)
+    expect(state.impacts.rings).toEqual([])
   })
 
   it('keeps only the newest ring in each of the eight slots', () => {

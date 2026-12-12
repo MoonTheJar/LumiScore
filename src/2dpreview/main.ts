@@ -15,6 +15,9 @@
 
 import '../shared/preference-profiles'
 import { ScorePlayer, playbackMidiB64 } from '../3dpreview/player'
+import { audioAtVis, corrAt, measureCorrectionAnchors, type CorrAnchor } from '../score/midiAlign'
+import { parseMidiEvents, type PlayEvent } from '../score/midiEvents'
+import { parseXmlHeads } from '../shared/auto-links'
 import createVerovioModule from 'verovio/wasm'
 import { VerovioToolkit } from 'verovio/esm'
 import { createPlayerBar, type PlayerBarHandle } from '../shell/playerbar'
@@ -24,8 +27,9 @@ import { applyI18n, onLocaleChange, t } from '../shell/i18n'
 import { bindRangeTip, bindTip } from '../shell/tooltip'
 import { bringToFront } from '../shell/layer'
 import { confirmDialog, goStep, mountShell, paintDark2d } from '../shell/shell'
+import { registerCommands } from '../shell/keyboard'
 import { getDevicePolicy } from '../shared/device-capabilities'
-import { openProjectExportDialog } from '../shell/project-export'
+import { openProjectExportDialog, readSvgTextToPathPref, type SvgExportOptions } from '../shell/project-export'
 import { createSelect, isSelectUI } from '../shell/select'
 import { bindSliderPair } from '../shell/slider'
 import {
@@ -37,8 +41,12 @@ import {
   applySymbolFont,
   applyTextFace,
   composeSymbolTransform,
+  convertSvgTextsToPaths,
+  ensurePathFonts,
+  preloadTextFonts,
   rewriteSymbolText,
 } from '../shared/symbol-text'
+import { markBoldTexts, stripEditArtifacts } from '../shared/svg-clean'
 import { FONT_CHOICES, ensureFontReady } from '../shared/webfont'
 import { createRenderProgress } from '../shared/render-progress'
 import { createRevealController } from '../shared/reveal-controller'
@@ -685,6 +693,59 @@ scoreEl.addEventListener(
   },
   { passive: false },
 )
+
+/** 以视口中心为锚点缩放（快捷键/命令面板没有鼠标坐标） */
+function zoomByCommand(factor: number): void {
+  const r = scoreEl.getBoundingClientRect()
+  zoomAt(r.left + r.width / 2, r.top + r.height / 2, factor)
+}
+
+/** 适应窗口宽度：按当前谱面自然宽度（未缩放）算出能完整显示的比例 */
+function zoomFitWidth(): void {
+  const svg = svgEl()
+  if (!svg) return
+  const vbW = Number(svg.dataset.vbW) || 0
+  if (!(vbW > 0)) return
+  // applyScale 在 100% 时把 svg 宽度设为 vbW px（vbW 即 SVG 用户单位宽度），
+  // 所以「自然宽度」直接取 vbW，不必从当前计算宽度反推（反推会受 CSS 影响）。
+  const avail = Math.max(120, scoreEl.clientWidth - 48)
+  const target = Math.min(50, Math.max(0.05, avail / vbW))
+  const r = scoreEl.getBoundingClientRect()
+  // 直接落到目标比例（zoomAt 是乘法，不适合「适应」这种绝对值）
+  const oldScale = svgScale
+  svgScale = target
+  applyScale()
+  updateCursorGeometry()
+  scoreEl.scrollLeft = (scoreEl.scrollLeft + r.width / 2) * (target / oldScale) - r.width / 2
+  explicitNavUntil = performance.now() + 100
+  autoFollowLeft = null
+  manualNavHoldUntil = 0
+}
+
+// 页面级视图命令接入命令中心：快捷键与 Ctrl+K 面板共用同一入口。
+// 用 Mod+= / Mod+- / Mod+0（Ctrl/⌘ + 加减零），不占用播放条的单键位。
+registerCommands('2dpreview', [
+  {
+    id: 'p2.zoomIn', title: () => t('cmd.p2.zoomIn'), keys: 'mod+=', aliasKeys: ['mod+plus'], group: 'view',
+    keywords: 'zoom 缩放 放大', run: () => zoomByCommand(1.2),
+  },
+  {
+    id: 'p2.zoomOut', title: () => t('cmd.p2.zoomOut'), keys: 'mod+-', group: 'view',
+    keywords: 'zoom 缩放 缩小', run: () => zoomByCommand(1 / 1.2),
+  },
+  {
+    id: 'p2.zoomReset', title: () => t('cmd.p2.zoomReset'), keys: 'mod+0', group: 'view',
+    keywords: 'zoom 100% 复位', run: () => {
+      const r = scoreEl.getBoundingClientRect()
+      const factor = 1 / svgScale
+      zoomAt(r.left + r.width / 2, r.top + r.height / 2, factor)
+    },
+  },
+  {
+    id: 'p2.zoomFit', title: () => t('cmd.p2.zoomFit'), group: 'view',
+    keywords: 'zoom fit 适应 宽度', run: zoomFitWidth,
+  },
+])
 
 // 双指捏合缩放 + 中点平移（单指仍走原生滚动）
 const pinchPointers = new Map<number, { x: number; y: number }>()
@@ -1844,6 +1905,70 @@ interface Anchor {
   x: number
 }
 let anchors: Anchor[] = []
+/**
+ * 每小节音画矫正锚点（仅「原始演奏 MIDI」发声时非空）。
+ *
+ * 本页光标 x 来自 Verovio timemap（标准 MIDI 网格），而声音可能来自带自由
+ * 速度/局部伸缩的原始演奏。直接用音频秒查 timemap 会在变速段落越走越偏。
+ * 这里以标准 MIDI 的逐头时间为「画面基准」、原始事件为「实际发声」求每小节
+ * 中位数差，播放时把音频秒映射回标准网格秒再查 x。
+ * 标准 MIDI 播放时两源相同 → 锚点为空、映射恒等（不做无意义矫正）。
+ */
+let corrAnchors: CorrAnchor[] = []
+let corrKey = ''
+/** 播放器实际加载的 MIDI（设置切换只影响下一次加载，矫正必须跟随真实发声源） */
+let loadedMidiB64 = ''
+
+/**
+ * timemap 网格上每个 noteId 的秒。
+ * 直接取本页光标实际使用的时间基准（而不是另算一份标准 MIDI 对齐），
+ * 矫正量才严格对应「音频秒 → timeToX 的 t」。
+ */
+function timemapHeadTimes(): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const row of timemapRows) {
+    if (!row.on || row.tstamp === undefined) continue
+    const sec = row.tstamp / 1000
+    for (const id of row.on) if (!out.has(id)) out.set(id, sec)
+  }
+  return out
+}
+
+/**
+ * 重建矫正锚点。键只区分「实际加载的是标准还是原始 MIDI」：同一页内乐谱与
+ * sessionStorage 不会变，无需每帧比对整段 base64。
+ * 标准源 / 数据不足 / 解析失败 → 空表，映射恒等。
+ */
+function ensureCorrection(): CorrAnchor[] {
+  const src = loadedMidiB64
+  const std = sessionStorage.getItem('lumiscore.midi') ?? ''
+  const orig = sessionStorage.getItem('lumiscore.midiOrig') ?? ''
+  const mode = src && src === orig && src !== std ? 'orig' : 'std'
+  // timemap 随重排版变化：带上行数，重排后强制按新网格重建
+  const key = `${mode}|${std.length}|${timemapRows.length}`
+  if (key === corrKey) return corrAnchors
+  corrKey = key
+  corrAnchors = []
+  if (mode !== 'orig' || !std) return corrAnchors
+  try {
+    const xml = sessionStorage.getItem('lumiscore.xml') ?? ''
+    const heads = xml
+      ? parseXmlHeads(xml).filter((h) => !h.rest && !h.tieCont && !h.grace && h.midi !== null && h.noteId)
+      : []
+    const visById = timemapHeadTimes()
+    const played: PlayEvent[] = parseMidiEvents(src)
+    corrAnchors = measureCorrectionAnchors(heads, visById, played)
+  } catch {
+    corrAnchors = []
+  }
+  return corrAnchors
+}
+
+/** 音频播放头秒 → 用于查 timemap 锚点的标准网格秒 */
+function audioToGridTime(audioSec: number): number {
+  const A = ensureCorrection()
+  return audioSec + corrAt(A, audioSec)
+}
 
 /**
  * 时间→谱面 x 锚点：直接采用 Verovio timemap（id↔时间的权威映射），
@@ -1959,7 +2084,9 @@ function moveCursor(time: number): void {
       ensureRevealToUserX(lastX + (scoreEl.clientWidth * 1.5) / info.px)
     }
   }
-  const ux = timeToX(time)
+  // 音频秒先经每小节矫正映射回标准网格秒，再查 timemap 的 x；
+  // 标准 MIDI 播放时锚点为空，此调用恒等。
+  const ux = timeToX(Math.max(0, audioToGridTime(time)))
   const x = ux !== null ? cursorLeftForX(ux) : 0
   cursorEl.hidden = false
   cursorEl.style.left = `${x}px`
@@ -2173,8 +2300,12 @@ window.addEventListener('pointermove', (e) => {
   const vbW = Number(svg.dataset.vbW) || r.width
   const userX = ((e.clientX - r.left) / r.width) * vbW
   if (measureQueue.length) ensureRevealToUserX(userX + scoreEl.clientWidth * 0.5 / (r.width / vbW))
-  const t = xToTime(userX)
-  if (t !== null) {
+  const gridT = xToTime(userX)
+  if (gridT !== null) {
+    // x 对应的是标准网格秒；拖到原始演奏版时要反解成实际音频秒再 seek，
+    // 否则落点会随局部速度差越拖越偏。
+    const A = ensureCorrection()
+    const t = audioAtVis(A, gridT)
     player.seek(Math.max(0, Math.min(player.duration, t)))
     moveCursor(player.currentTime)
     followCursor()
@@ -2265,6 +2396,8 @@ async function ensurePlayer(prog?: (frac: number, label: string) => void): Promi
       return null
     }
     player = p
+    loadedMidiB64 = b64
+    corrKey = '' // 播放源可能已在设置里切换：强制按实际加载的 MIDI 重建矫正
     bar?.attachPlayer()
     bar?.setProgress(0, p.duration)
     trackPanel?.refresh()
@@ -2293,6 +2426,29 @@ async function togglePlay(): Promise<void> {
   bar?.setPlaying(p.playing)
 }
 
+// 顶栏切换标准/原始 MIDI：已有实例也必须换源。保留的是标准网格位置，
+// 等新源加载后再反解成它自己的音频秒，不能直接沿用旧音频时间。
+window.addEventListener('lumi:playback-source', () => {
+  // 从未初始化播放器时无需为切换偏好预加载音色；下次播放自然使用新音源。
+  if (playerLoading || !player) return
+  const wasPlaying = player?.playing === true
+  const oldAudio = player?.currentTime ?? 0
+  const gridTime = Math.max(0, audioToGridTime(oldAudio))
+  player?.dispose()
+  player = null
+  loadedMidiB64 = ''
+  corrKey = ''
+  corrAnchors = []
+  bar?.setPlaying(false)
+  void ensurePlayer().then(async (p) => {
+    if (!p) return
+    p.seek(audioAtVis(ensureCorrection(), gridTime))
+    moveCursor(p.currentTime)
+    if (wasPlaying) await p.play()
+    bar?.setPlaying(p.playing)
+  })
+})
+
 function revertVisual(): void {
   edits = emptyEdits()
   svgEl()?.querySelectorAll('g.md-freetext').forEach((g) => { g.remove() })
@@ -2316,7 +2472,18 @@ function confirmRevert(): void {
   })
 }
 
-async function exportSvg(): Promise<void> {
+/**
+ * 导出当前排版为独立 SVG。
+ *
+ * 无论哪种文字口径，都会剥掉页面内部编辑痕迹（md-* 类名、
+ * data-idx/data-baseTf 等内部属性），只保留谱面语义。
+ *
+ * textToPath=true（默认，交付优先）：把 <text> 冻结成 <path> 轮廓——
+ * 接收方缺 Bravura/Liberation/中文子集字体时也不会回退、错位。
+ * 字体拉取失败时保留原 <text>，宁可字体回退也不丢字。
+ * textToPath=false：保留 <text>，便于在矢量软件里继续改字。
+ */
+async function exportSvg(options: SvgExportOptions = { textToPath: readSvgTextToPathPref() }): Promise<void> {
   if (!scoreRenderedOk) throw new Error(t('p2.renderBlockNext'))
   const svg = svgEl()
   if (!svg) throw new Error(t('p2.noSvg'))
@@ -2328,7 +2495,17 @@ async function exportSvg(): Promise<void> {
   clone.removeAttribute('style')
   if (vbW) clone.setAttribute('width', String(vbW))
   if (vbH) clone.setAttribute('height', String(vbH))
-  clone.querySelectorAll('.md-hidden').forEach((n) => { n.remove() })
+  if (options.textToPath) {
+    // 加粗是内联 style.fontWeight，转轮廓按 data-bold 判定 → 先把意图标出来
+    markBoldTexts(clone)
+    const fonts = await ensurePathFonts()
+    if (fonts) {
+      // 第二页给文字指定的网络字体（MiSans）需先拉齐 woff2 分片才能取到真轮廓
+      await preloadTextFonts(clone)
+      convertSvgTextsToPaths(clone, fonts)
+    }
+  }
+  stripEditArtifacts(clone)
   const blob = new Blob([new XMLSerializer().serializeToString(clone)], {
     type: 'image/svg+xml;charset=utf-8',
   })

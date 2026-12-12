@@ -28,9 +28,11 @@ import {
 	type GlowMat,
 } from "./selectiveBloom";
 import { applyI18n, onLocaleChange, t } from "../shell/i18n";
+import { registerCommands } from "../shell/keyboard";
 import { createContrastProbe } from "../shell/contrast";
 import { createSelect, isSelectUI } from "../shell/select";
 import { bindSliderPair, setupSlider, refreshSliderFill } from "../shell/slider";
+import { smoothCameraFollowX, clampCameraFocus, legacyToleranceToViewRatio, type CameraFollowPhase } from "../score/camera-follow";
 import { createPlayerBar, type PlayerBarHandle } from "../shell/playerbar";
 import { getEffectiveLayout } from "../shell/layout-mode";
 import { goStep, mountShell, confirmDialog, getAccent, isDarkTheme, type ShellTool } from "../shell/shell";
@@ -67,7 +69,7 @@ import { PreviewSnapshot } from "../engine/frame/preview-snapshot";
 import { RecordingController } from "../engine/frame/recording-controller";
 import { exportFrameToLogical } from "../engine/kernel/time";
 import { ballPositionAt, DeterministicKernel, invalidateImpactEventCache } from "../engine/kernel/derive";
-import type { DerivedScore, KernelSegment, SceneState } from "../engine/kernel/types";
+import type { BallState, DerivedScore, KernelSegment, SceneState } from "../engine/kernel/types";
 import { hash32 } from "../engine/kernel/rng";
 import { TransactionalEditor } from "../engine/frame/transaction";
 import type { ProjectSpec } from "../engine/frame/spec";
@@ -81,7 +83,8 @@ import {
 	themeRamp,
 } from "../shared/theme-atlas";
 import { mergeTieEvents, parseMidiEvents, type PlayEvent } from "../score/midiEvents";
-import { alignHeadsToEvents } from "../score/midiAlign";
+import { alignHeadsToEvents, audioAtVis, corrAt, measureCorrectionAnchors, type CorrAnchor } from "../score/midiAlign";
+import { diagnoseSplit, type SplitPlan } from "../score/split-branch";
 import { parseXmlHeads } from "../shared/auto-links";
 import { ensureNoteTypes } from "../shared/score-preprocess";
 import { PUB_ROOT } from "../shared/pub-root";
@@ -1219,7 +1222,7 @@ function takeOverCamera(): void {
 let camMode: "timeline" | "free" = "timeline";
 /** 主路径（连线段）时间窗：lo=第一条连线出发、hi=最后一条到达，x0=首音位置。
  *  镜头只在这段跟随小球；null = 没有任何连线 → 退回按进度线性平移（老行为）。 */
-let mainWin: { lo: number; hi: number; x0: number; startX: number } | null = null;
+let mainWin: { lo: number; hi: number; edgeHi: number; x0: number; startX: number } | null = null;
 let ballTailEnd = 0;
 // 自由相机用户已接管：applyCam 不再用球坐标覆盖相机位置/角度
 let freeTouched = false;
@@ -1266,6 +1269,17 @@ function setRenderMode(mode: "normal" | "toon"): void {
 function camOffsetXInternal(): number {
 	return camCenterOffset * radius * CAM_TAN_HALF_FOV * CAM_OFFSET_WORLD_SCALE / SCORE_SCALE;
 }
+/** 当前相机在焦点平面上的水平可见半宽（轨道单位）。
+ *  不能用 surf.viewRadius：那是性能裁剪半径（常为 14），与屏幕实际取景无关。 */
+function camViewHalfWidthInternal(): number {
+	const aspect = Number.isFinite(camera.aspect) && camera.aspect > 0 ? camera.aspect : 16 / 9;
+	return Math.max(1e-4, (radius * CAM_TAN_HALF_FOV * aspect) / SCORE_SCALE
+		* (camera.view?.enabled ? camera.view.width / Math.max(1, camera.view.fullWidth) : 1));
+}
+/** 容忍度比例对应的实际轨道距离 */
+function camToleranceInternal(): number {
+	return camViewHalfWidthInternal() * camCenterTol;
+}
 function camOffsetYInternal(): number {
 	return camCenterOffsetY * radius * CAM_TAN_HALF_FOV * CAM_OFFSET_WORLD_SCALE / SCORE_SCALE;
 }
@@ -1292,6 +1306,10 @@ interface CamPrefs {
 	ry: number;
 	rz: number;
 	tol: number;
+	/** 0..1，越大镜头响应越慢；旧存档没有该字段 */
+	smooth?: number;
+	/** true = tol 已按「视野半宽比例」保存；缺省按旧轨道单位兼容 */
+	tolView?: boolean;
 	off: number;
 	offY?: number;
 	free: CamFreePose | null;
@@ -1375,16 +1393,21 @@ const freeInputs = {
 } as const;
 const camSetTimeline = document.getElementById("camSetTimeline")!;
 const camSetFree = document.getElementById("camSetFree")!;
-// 居中跟随：容忍度 = 允许球偏离焦点多远才拉回（0 = 纯时间轴不跟随）；偏移 = 球停在中心线多远处
+// 居中跟随：容忍度 = 球可偏离画面中心多少（按视野半宽比例）后才开始追；
+// 平滑度 = 越过死区后镜头响应的快慢。偏移只移动构图中心。
 const camTolSlide = document.getElementById("camTolSlide")! as HTMLInputElement;
 const camTolInput = document.getElementById("camTol")! as HTMLInputElement;
+const camSmoothSlide = document.getElementById("camSmoothSlide")! as HTMLInputElement;
+const camSmoothInput = document.getElementById("camSmooth")! as HTMLInputElement;
 const camOffSlide = document.getElementById("camOffSlide")! as HTMLInputElement;
 const camOffInput = document.getElementById("camOff")! as HTMLInputElement;
 const camOffYSlide = document.getElementById("camOffYSlide")! as HTMLInputElement;
 const camOffYInput = document.getElementById("camOffY")! as HTMLInputElement;
 // 存档里有居中参数 → 先写回输入框（bindSliderPair 的初值填充要吃到它）
 if (camSaved) {
-	const ts = String(finite(camSaved.tol, 1.5));
+	const savedTol = finite(camSaved.tol, 0.08);
+	const ts = String(camSaved.tolView === true ? savedTol : legacyToleranceToViewRatio(savedTol, camViewHalfWidthInternal()));
+	const ss = String(finite(camSaved.smooth, 0.45));
 	const os = String(finite(camSaved.off, 0));
 	const osY = String(finite(camSaved.offY, 0));
 	camTolSlide.value = ts;
@@ -1395,24 +1418,37 @@ if (camSaved) {
 	camOffYInput.value = osY;
 }
 const savedCamTol = Number(camTolSlide.value) || 0;
-let camCenterTol = savedCamTol > 0.25 ? Math.min(0.25, savedCamTol * 0.05) : savedCamTol;
-let camCenterOffset = clamp(Number(camOffSlide.value) || 0, -1, 1);
-let camCenterOffsetY = clamp(Number(camOffYSlide.value) || 0, -1, 1);
+let camCenterTol = clamp(savedCamTol, 0, 0.5);
+let camFollowSmooth = clamp(Number(camSmoothSlide.value) || 0, 0, 1);
+let camCenterOffset = clamp(Number(camOffSlide.value) || 0, -3, 3);
+let camCenterOffsetY = clamp(Number(camOffYSlide.value) || 0, -3, 3);
 let camAnchorX = focusX;
+/** 最近一帧内核给出的原始跟随目标，供暂停时判断相机是否仍需收尾 */
+let lastCameraTargetX = focusX;
+/** 预览层黏住的跟随球；确定性内核仍输出无状态目标，seek/导出可复现。 */
+let cameraFollowBallId: string | null = null;
+let cameraFollowVelocityX = 0;
+let lastCameraFollowTime: number | null = null;
+let lastCameraFollowX = 0;
 const syncCamTol = bindSliderPair(camTolSlide, camTolInput, (v) => {
-	camCenterTol = v;
+	camCenterTol = clamp(v, 0, 0.5);
+	renderDirty = true;
 	saveCamPrefs();
-}, { min: 0, max: 0.25 });
-// 偏移只移动显示锚点，不改变播放时间；X/Y 都按高度归一化。
+}, { min: 0, max: 0.5 });
+const syncCamSmooth = bindSliderPair(camSmoothSlide, camSmoothInput, (v) => {
+	camFollowSmooth = clamp(v, 0, 1);
+	renderDirty = true;
+	saveCamPrefs();
+}, { min: 0, max: 1 });
+/** 偏移只移动显示锚点，不改变播放时间；X/Y 都按高度归一化。 */
 let camOffRaf = 0;
 const scheduleCamOffsetSync = (): void => {
 	if (camOffRaf) return;
 	camOffRaf = requestAnimationFrame(() => {
 		camOffRaf = 0;
 		if (camMode !== "timeline") return;
-		camFollowing = true;
-		const vt = visTime;
-		updateFollowFocus(focusXAtTime(vt, player?.duration ?? 0), 1 / 60, vt, false);
+		// 偏移只进入 applyCam 的画面位置，不需要重新选择跟随球或推进时间。
+		renderDirty = true;
 		applyCam();
 	});
 };
@@ -1420,13 +1456,14 @@ const syncCamOff = bindSliderPair(camOffSlide, camOffInput, (v) => {
 	camCenterOffset = v;
 	saveCamPrefs();
 	scheduleCamOffsetSync();
-}, { min: -1, max: 1 });
+}, { min: -3, max: 3 });
 const syncCamOffY = bindSliderPair(camOffYSlide, camOffYInput, (v) => {
 	camCenterOffsetY = v;
 	saveCamPrefs();
 	scheduleCamOffsetSync();
-}, { min: -1, max: 1 });
+}, { min: -3, max: 3 });
 syncCamTol(camCenterTol);
+syncCamSmooth(camFollowSmooth);
 syncCamOff(camCenterOffset);
 syncCamOffY(camCenterOffsetY);
 camOffSlide.addEventListener("pointerdown", () => showCenterGuide());
@@ -1455,17 +1492,21 @@ const camModeOptions = (): { v: string; l: string }[] => [
 	{ v: "timeline", l: t("cam.mode.timeline") },
 	{ v: "free", l: t("cam.mode.free") },
 ];
-const camModePick = createSelect({
+/** 切换相机模式：下拉与命令面板/快捷键共用同一入口 */
+function setCamMode(v: string): void {
+	camMode = v === "free" ? "free" : "timeline";
+	camFollowing = camMode === "timeline";
+	freeTouched = false; // 切模式时先按当前球坐标初始化一次，再交给用户自由控制
+	camModePick?.setValue(camMode);
+	applyCamModeUI();
+	applyCam();
+}
+let camModePick: ReturnType<typeof createSelect> | null = null;
+camModePick = createSelect({
 	options: camModeOptions(),
 	value: camMode,
 	ariaLabel: t("cam.mode"),
-	onChange: (v) => {
-		camMode = v === "free" ? "free" : "timeline";
-		camFollowing = camMode === "timeline";
-		freeTouched = false; // 切模式时先按当前球坐标初始化一次，再交给用户自由控制
-		applyCamModeUI();
-		applyCam();
-	},
+	onChange: setCamMode,
 });
 document.getElementById("camModePick")!.append(camModePick.el);
 
@@ -1479,20 +1520,23 @@ const renderModePick = createSelect({
 	onChange: (v) => setRenderMode(v === "toon" ? "toon" : "normal"),
 });
 document.getElementById("renderModePick")!.append(renderModePick.el);
+/** 切换投影：下拉与命令面板/快捷键共用同一入口 */
+function setProjection(v: "perspective" | "orthographic"): void {
+	if (surf.renderMode === "toon") return; // 三渲二锁定正交，与下拉禁用口径一致
+	surf.projection = v;
+	updateRenderPanel();
+	applyCam();
+	saveCamPrefs();
+	saveSurf();
+	renderDirty = true;
+}
 const projectionPick = createSelect({
 	options: [
 		{ v: "perspective", l: t("render.perspective") },
 		{ v: "orthographic", l: t("render.orthographic") },
 	],
 	value: effectiveProjection(),
-	onChange: (v) => {
-		surf.projection = v === "orthographic" ? "orthographic" : "perspective";
-		updateRenderPanel();
-		applyCam();
-		saveCamPrefs();
-		saveSurf();
-		renderDirty = true;
-	},
+	onChange: (v) => setProjection(v === "orthographic" ? "orthographic" : "perspective"),
 });
 document.getElementById("projectionPick")!.append(projectionPick.el);
 const outlineWidthSlide = document.getElementById("outlineWidth") as HTMLInputElement;
@@ -1957,6 +2001,32 @@ function runSelfCheck(apply: boolean): FixItem[] {
 		});
 	}
 
+	// 12) 分裂球口径：中心落点必须是真实分支音符，主副球各阶段共用同步时间窗。
+	//     只在「确实存在分裂计划」时显示条目；没有任何分叉的谱子不刷无关的正常项。
+	//     该项只重建球轨，不碰 playTargets.time，因此不会与第 11 项互相覆盖。
+	{
+		const plans = readSplitPlansForCheck();
+		const planned = plans.filter((p) => p.branches).length;
+		if (planned > 0) {
+			const problems = diagnoseSplitBranches(plans);
+			const bad = problems.length > 0;
+			if (bad && apply) repairSplitBranches();
+			const issueText = problems
+				.flatMap((p) => p.issues.map((i) => `#${p.track + 1} ${t("fix.split.issue." + i.code)}`))
+				.slice(0, 3)
+				.join("；");
+			out.push({
+				id: "split",
+				level: bad ? (apply ? "auto" : "fixable") : "ok",
+				detail: bad
+					? (apply ? t("fix.splitRepaired", { n: problems.length }) : t("fix.splitFound", { detail: issueText }))
+					: t("fix.splitOk"),
+				fixLabel: t("fix.splitRepair"),
+				fix: repairSplitBranches,
+			});
+		}
+	}
+
 	return out;
 }
 
@@ -2373,6 +2443,8 @@ function makeProjectSpec(revision = editor?.spec.revision ?? 0): ProjectSpec {
 			freePose: currentFreePose(),
 			followTargetId: null,
 			tol: camCenterTol,
+			smooth: camFollowSmooth,
+			tolView: true,
 			off: camCenterOffset,
 			offY: camCenterOffsetY,
 		},
@@ -2430,10 +2502,59 @@ document.getElementById("avZero")!.addEventListener("click", () => {
 // 否则「球到了但灯没亮」这类错位又会长回来。
 let musicDuration = 0;
 
-/** MIDI 播放时间 → 画面秒；只允许用户显式设置音画偏移。 */
-const toVisTime = (audio: number): number => audio + avOffset;
+/** 原始演奏 MIDI 的小节级反矫正：与第三页 audioToGridSec 使用同一纯函数。
+ *  标准 MIDI / 无原始轨 / 锚点不足时为空表，映射恒等。 */
+let playbackCorr: { key: string; anchors: CorrAnchor[] } = { key: "", anchors: [] };
+let playbackGridRevision = 0;
+let playbackSourceKey = "";
+let playbackSourceRaw: string | null = null;
+let playbackActiveOriginal = false;
+let playbackXml = "";
+let playbackXmlRevision = -1;
+function playbackCorrAnchors(): readonly CorrAnchor[] {
+	const played = playbackMidiB64() ?? "";
+	if (played !== playbackSourceRaw) {
+		// 只在播放源变化时读取另一份 MIDI 并哈希整段 Base64；播放帧不得反复拼大字符串。
+		const original = sessionStorage.getItem("lumiscore.midiOrig") ?? "";
+		const standard = sessionStorage.getItem("lumiscore.midi") ?? "";
+		playbackActiveOriginal = !!played && played === original && played !== standard;
+		let hash = 2166136261;
+		for (let i = 0; i < played.length; i++) hash = Math.imul(hash ^ played.charCodeAt(i), 16777619);
+		playbackSourceKey = `${played.length}:${hash >>> 0}`;
+		playbackSourceRaw = played;
+	}
+	if (playbackXmlRevision !== playbackGridRevision) {
+		playbackXml = sessionStorage.getItem("lumiscore.xml") ?? "";
+		playbackXmlRevision = playbackGridRevision;
+	}
+	const key = `${playbackSourceKey}|${playbackActiveOriginal ? 1 : 0}|${playTargets.length}|${playbackGridRevision}`;
+	if (playbackCorr.key === key) return playbackCorr.anchors;
+	const anchors: CorrAnchor[] = [];
+	if (playbackActiveOriginal && playbackXml && playTargets.length) {
+		try {
+			const heads = parseXmlHeads(playbackXml).filter(
+				(h) => !h.rest && !h.tieCont && !h.grace && h.midi !== null && h.noteId,
+			);
+			const grid = new Map<string, number>();
+			for (const t of playTargets) if (t.id) grid.set(t.id, t.time);
+			anchors.push(...measureCorrectionAnchors(heads, grid, parseMidiEvents(played)));
+		} catch {
+			/* 对齐失败保持恒等，不能阻断播放 */
+		}
+	}
+	playbackCorr = { key, anchors };
+	return anchors;
+}
+
+/** MIDI 播放时间 → 画面秒：原始演奏源先映射回标准网格，再叠加用户音画偏移。 */
+const toVisTime = (audio: number): number => audio + corrAt(playbackCorrAnchors(), audio) + avOffset;
 const scoreTimeToVis = (midi: number): number => midi + avOffset;
 const visualToScoreTime = (visual: number): number => visual - avOffset;
+/** 只做反函数；播放边界与时长钳制由下面的 visualToAudio 统一处理。 */
+function visualToAudioClock(t: number): number {
+	const v = t - avOffset;
+	return audioAtVis(playbackCorrAnchors(), v);
+}
 /** 起播落点（音频秒）：留白要长到装得下音画对齐偏移，见 togglePlay */
 const audioFloor = (): number => -axisLead - Math.max(0, avOffset);
 
@@ -2489,6 +2610,8 @@ function writeCamNow(): void {
 		ry: rotY,
 		rz: rotZ,
 		tol: camCenterTol,
+		smooth: camFollowSmooth,
+		tolView: true,
 		off: camCenterOffset,
 		offY: camCenterOffsetY,
 		free:
@@ -3652,10 +3775,12 @@ function resetCam(): void {
 	rotY = CAM_DEFAULT.ry;
 	rotZ = CAM_DEFAULT.rz;
 	camCenterTol = 0.08;
+	camFollowSmooth = 0.45;
 	camCenterOffset = 0;
 	camCenterOffsetY = 0;
 	camAnchorX = 0;
 	syncCamTol(camCenterTol);
+	syncCamSmooth(camFollowSmooth);
 	syncCamOff(camCenterOffset);
 	syncCamOffY(camCenterOffsetY);
 	freeTouched = false;
@@ -3665,47 +3790,66 @@ function resetCam(): void {
 }
 document.getElementById("resetCam")!.addEventListener("click", resetCam);
 
-window.addEventListener("keydown", (e) => {
-	const el = e.target as HTMLElement | null;
-	const tag = el?.tagName;
-	// 输入框/下拉/文本域/contentEditable（曲名）聚焦时不抢键，否则编辑曲名按 a/w/s/d 会误转相机
-	if (
-		tag === "INPUT" ||
-		tag === "SELECT" ||
-		tag === "TEXTAREA" ||
-		el?.isContentEditable ||
-		// 自绘下拉是 <button>，不走 SELECT 分支：展开列表时左右方向键、列表外的字母键
-		// 组件并不消费，会继续冒到 document 把相机一起带走
-		isSelectUI(e.target)
-	)
+/** 键盘/命令面板共用的视角转动：angle 为度，三个轴每次 3° */
+function nudgeView(axis: "yaw" | "pitch" | "roll", delta: number): void {
+	takeOverCamera();
+	if (axis === "yaw") rotY = normAngle(rotY + delta);
+	else if (axis === "pitch") rotX = clampPitch(rotX + delta);
+	else rotZ = normAngle(rotZ + delta);
+	applyCam();
+}
+
+/** 镜头推拉：时间轴模式改轨道半径；自由模式沿视线 dolly（方向与滚轮/捏合一致） */
+function dollyView(direction: -1 | 1): void {
+	takeOverCamera();
+	if (camMode === "free") {
+		freeTouched = true;
+		const fwd = new THREE.Vector3();
+		camera.getWorldDirection(fwd);
+		camera.position.addScaledVector(fwd, direction * radius * 0.12);
+		syncPanel();
 		return;
-	// 带修饰键的一律交回浏览器/系统：Ctrl+A（全选）、Cmd+S（保存）、Alt+W 这些
-	// 都会被下面的单键分支误当成「转视角」执行一遍
-	if (e.ctrlKey || e.metaKey || e.altKey) return;
-	// 中文输入法合成期间（拼音还没上屏）按键不该动相机
-	if (e.isComposing) return;
-	// a/w/s/d/q/e 转视角（其余 e.key 分支）；←/→ 不再移相机，交给播放条快捷键快进退
-	if (/^[adwsqe]$/i.test(e.key)) takeOverCamera();
-	if (e.key === "a" || e.key === "A") {
-		rotY = normAngle(rotY - 3);
-		applyCam();
-	} else if (e.key === "d" || e.key === "D") {
-		rotY = normAngle(rotY + 3);
-		applyCam();
-	} else if (e.key === "w" || e.key === "W") {
-		rotX = clampPitch(rotX + 3);
-		applyCam();
-	} else if (e.key === "s" || e.key === "S") {
-		rotX = clampPitch(rotX - 3);
-		applyCam();
-	} else if (e.key === "q" || e.key === "Q") {
-		rotZ = normAngle(rotZ - 3);
-		applyCam();
-	} else if (e.key === "e" || e.key === "E") {
-		rotZ = normAngle(rotZ + 3);
-		applyCam();
 	}
-});
+	radius = clamp(radius * (direction > 0 ? 1 / 1.15 : 1.15), rMin, rMax);
+	applyCam();
+}
+
+// 页面级相机命令：a/w/s/d/q/e 与 r/c/p、+/- 同时出现在 Ctrl+K 命令面板。
+// 输入框/中文组词/模态层由命令中心统一拦截；自绘下拉展开时额外排除，
+// 避免焦点在列表项上按字母键把相机转走（与旧 window keydown 口径一致）。
+const notInSelect = (ctx: { event: KeyboardEvent }): boolean => !isSelectUI(ctx.event.target);
+// 旧 window keydown 用 /^[adwsqe]$/i 判断，Shift+字母同样生效；命令中心会把
+// Shift 计入组合键，所以这里把 shift 变体登记为等价键位，保持原手感。
+const shift = (k: string): string[] => [`shift+${k}`];
+registerCommands("3dpreview", [
+	{ id: "p3.rotLeft", title: () => t("cmd.p3.rotLeft"), keys: "a", aliasKeys: shift("a"), group: "view", when: notInSelect, run: () => nudgeView("yaw", -3) },
+	{ id: "p3.rotRight", title: () => t("cmd.p3.rotRight"), keys: "d", aliasKeys: shift("d"), group: "view", when: notInSelect, run: () => nudgeView("yaw", 3) },
+	{ id: "p3.rotUp", title: () => t("cmd.p3.rotUp"), keys: "w", aliasKeys: shift("w"), group: "view", when: notInSelect, run: () => nudgeView("pitch", 3) },
+	{ id: "p3.rotDown", title: () => t("cmd.p3.rotDown"), keys: "s", aliasKeys: shift("s"), group: "view", when: notInSelect, run: () => nudgeView("pitch", -3) },
+	{ id: "p3.rollLeft", title: () => t("cmd.p3.rollLeft"), keys: "q", aliasKeys: shift("q"), group: "view", when: notInSelect, run: () => nudgeView("roll", -3) },
+	{ id: "p3.rollRight", title: () => t("cmd.p3.rollRight"), keys: "e", aliasKeys: shift("e"), group: "view", when: notInSelect, run: () => nudgeView("roll", 3) },
+	{ id: "p3.zoomIn", title: () => t("cmd.p3.zoomIn"), keys: "plus", group: "view", keywords: "zoom 缩放 推近", run: () => dollyView(1) },
+	{ id: "p3.zoomOut", title: () => t("cmd.p3.zoomOut"), keys: "-", group: "view", keywords: "zoom 缩放 拉远", run: () => dollyView(-1) },
+	{ id: "p3.camReset", title: () => t("cmd.p3.camReset"), keys: "r", group: "view", keywords: "camera reset 相机 复位", run: resetCam },
+	{
+		id: "p3.camMode", title: () => t("cmd.p3.camMode"), keys: "c", group: "view",
+		keywords: "camera mode 相机 模式 自由 时间轴",
+		run: () => setCamMode(camMode === "timeline" ? "free" : "timeline"),
+	},
+	{
+		id: "p3.projection", title: () => t("cmd.p3.projection"), keys: "p", group: "view",
+		keywords: "projection 透视 正交",
+		run: () => {
+			// 三渲二锁定正交：此时「切投影」的意图就是回到可切换的正常渲染并使用透视
+			if (surf.renderMode === "toon") {
+				setRenderMode("normal");
+				setProjection("perspective");
+				return;
+			}
+			setProjection(effectiveProjection() === "orthographic" ? "perspective" : "orthographic");
+		},
+	},
+]);
 // 滚轮调整 r（高度），clamp 到 r_min/r_max
 container.addEventListener(
 	"wheel",
@@ -4642,7 +4786,7 @@ function svgTextsToPaths(host: HTMLElement): void {
 	}
 }
 
-function parseScore(svgStr: string): {
+function parseScore(svgStr: string, hasText = false): {
 	elems: MappedEl[];
 	natW: number;
 	natH: number;
@@ -4653,7 +4797,9 @@ function parseScore(svgStr: string): {
 	// Verovio 原样透传 → 与第 3 页连线存储的 id 完全一致，跨页直接映射，无需翻译。
 	document.body.appendChild(host); // 挂载后 getBBox/getComputedStyle 才有布局
 	try {
-		svgTextsToPaths(host); // <text> → <path>：文字从此走 fill 管线（与拍号/三连音数字同一条）
+		// hasText 由调用方在 DOMParser 阶段判定；无 <text> 时即使后台字体
+		// 尚未就绪也不必再扫描/等待字体转换。
+		if (hasText) svgTextsToPaths(host); // <text> → <path>：文字从此走 fill 管线（与拍号/三连音数字同一条）
 		const svg = host.querySelector("svg") as unknown as SVGSVGElement;
 
 		// defs 字形
@@ -4946,11 +5092,29 @@ function parseScore(svgStr: string): {
 		try {
 			const bb = svg.getBBox();
 			const scoreHLocal = natH / PX_PER_UNIT;
-			if (bb.height > 1e-6) {
-				const a = -scoreHLocal / bb.height;
-				anchorYMap = { a, b: scoreHLocal / 2 - a * bb.y };
+			const scoreWLocal = natW / PX_PER_UNIT;
+			const ctm = svg.getScreenCTM();
+			const screenScaleX = ctm ? Math.hypot(ctm.a, ctm.b) : 0;
+			const screenScaleY = ctm ? Math.hypot(ctm.c, ctm.d) : 0;
+			if (ctm && screenScaleX > 1e-9 && screenScaleY > 1e-9) {
+				// parseScore 的归一化：worldX=(screenX-xMin)*scoreWLocal/spanX，
+				// worldY=scoreHLocal/2-(screenY-yMin)*scoreHLocal/spanY。
+				svgUserToWorldX = screenScaleX * scoreWLocal / Math.max(1e-6, xMax - xMin);
+				svgUserToWorldY = screenScaleY * scoreHLocal / Math.max(1e-6, yMax - yMin);
+				anchorYMap = {
+					a: -ctm.d * scoreHLocal / Math.max(1e-6, yMax - yMin),
+					b: scoreHLocal / 2 - (ctm.f - yMin) * scoreHLocal / Math.max(1e-6, yMax - yMin),
+				};
 			} else {
-				anchorYMap = null;
+				// 无 CTM 的环境（部分测试/非浏览器实现）退回内容包围盒拟合。
+				if (bb.width > 1e-6) svgUserToWorldX = scoreWLocal / bb.width;
+				if (bb.height > 1e-6) {
+					const a = -scoreHLocal / bb.height;
+					svgUserToWorldY = -a;
+					anchorYMap = { a, b: scoreHLocal / 2 - a * bb.y };
+				} else {
+					anchorYMap = null;
+				}
 			}
 		} catch {
 			anchorYMap = null;
@@ -5543,17 +5707,103 @@ function relightToCurrent(): void {
 	updateElemLights(scoreT);
 }
 
-/** 手动重算时间轴兜底：重新绑定 + 单调化修复 + 重建球轨 + 按当前位置重点亮。
- *  供「工具 → 修复 → 扫描」发现时间轴不一致时一键修复，也在场景重建后自动触发。 */
+/** 手动重算时间轴兜底：仅做幂等单调化 + 重建球轨 + 按当前位置重点亮。
+ *  供「工具 → 修复 → 扫描」发现时间轴不一致时一键修复。 */
 function recomputeTimeline(): void {
 	if (!playTargets.length) return;
-	bindTargetTimes(); // 内部末尾会跑 enforceTimelineMonotonic
+	// 幂等修复：只对「已经绑定过」的时间跑单调化，绝不重新执行 bindTargetTimes。
+	// 旧实现每次都重新对齐 + x 插值 + 线性兜底，会把上一轮刚修好的兜底值再次
+	// 覆盖（用户反馈「修复动作本身又跑了一遍违规逻辑」），且每次结果可能不同。
+	const trusted = new Set<string>();
+	for (const t of playTargets) if (t.id) trusted.add(t.id);
+	enforceTimelineMonotonic(trusted);
+	invalidateElemTimeRanges();
 	targetsByX = playTargetOrderByX();
 	if (ballTracks.length) initBalls(); // 用修正后的 time 重建球轨段（ta/tb）
 	clearAllTrailHist();
 	relightToCurrent();
 	derivedDirty = true;
 	queueSpecCommit("timeline");
+}
+
+/** 自检只读推导：loadLinkTracks 会顺带重建 unlit / 跟随窗口，巡检不应改这些运行时状态。 */
+function readSplitPlansForCheck(): LinkTrack[] {
+	const savedMainWin = mainWin;
+	const savedTailEnd = ballTailEnd;
+	const savedUnlit = new Set(unlitNoteIds);
+	try {
+		return loadLinkTracks();
+	} finally {
+		mainWin = savedMainWin;
+		ballTailEnd = savedTailEnd;
+		unlitNoteIds = savedUnlit;
+	}
+}
+
+/**
+ * 分裂球自检：重新从连线图推导计划，与当前挂载状态逐项比对。
+ * 返回异常条目（空数组 = 全部符合口径）。只做判定，不改场景。
+ */
+function diagnoseSplitBranches(
+	plans: ReturnType<typeof loadLinkTracks>,
+): { track: number; issues: ReturnType<typeof diagnoseSplit> }[] {
+	const problems: { track: number; issues: ReturnType<typeof diagnoseSplit> }[] = [];
+	plans.forEach((lt, track) => {
+		const plan = lt.branches ?? null;
+		if (!plan) return;
+		const bt = ballTracks[track];
+		if (!bt) {
+			problems.push({ track, issues: [{ code: "missing-main-leg", message: "球轨未建立" }] });
+			return;
+		}
+		const sp = bt.split;
+		const s3 = sp ? bt.segs[sp.mainSeg] : undefined;
+		const s4 = sp ? bt.segs[sp.mainSeg2] : undefined;
+		const sb = sp ? bt.segs[sp.branchSeg] : undefined;
+		const sb2 = sp && sp.branchJoinSeg >= 0 ? bt.segs[sp.branchJoinSeg] : undefined;
+		const missing: ReturnType<typeof diagnoseSplit> = [];
+		if (!sp || !s3) missing.push({ code: "missing-main-leg", message: "主球第一腿未挂载" });
+		if (sp && !s4) missing.push({ code: "missing-join-leg", message: "主球第二腿（会合段）缺失" });
+		if (sp && !sb) missing.push({ code: "missing-branch-leg", message: "副球分支段缺失" });
+		if (sp && plan.branchJoinSeg >= 0 && !sb2) missing.push({ code: "missing-branch-join-leg", message: "副球中心→会合段缺失" });
+		if (missing.length) {
+			problems.push({ track, issues: missing });
+			return;
+		}
+		// 上面已排除空值；这里再次取 state 是为了让 mounted 的字段来源保持集中。
+		const state = bt.split!;
+		const mounted = {
+			splitX: state.p3.x,
+			splitY: state.p3.y,
+			centerX: state.centerPos.x,
+			centerY: state.centerPos.y,
+			joinX: state.p5.x,
+			joinY: state.p5.y,
+			firstMainTa: state.wFirstMain.ta,
+			firstMainTb: state.wFirstMain.tb,
+			firstBranchTa: state.wFirstBranch.ta,
+			firstBranchTb: state.wFirstBranch.tb,
+			secondMainTa: state.wSecondMain.ta,
+			secondMainTb: state.wSecondMain.tb,
+			secondBranchTa: state.wSecondBranch.ta,
+			secondBranchTb: state.wSecondBranch.tb,
+			expectedBranchJoinSeg: plan.branchJoinSeg,
+			mountedBranchJoinSeg: state.branchJoinSeg,
+		};
+		const issues = diagnoseSplit(plan, mounted);
+		if (issues.length) problems.push({ track, issues });
+	});
+	return problems;
+}
+
+/** 手动/自动修复分裂球：只重建球轨层，不重跑时间轴绑定，避免与旧修复互相覆盖。 */
+function repairSplitBranches(): void {
+	if (!allElems.length) return
+	initBalls()
+	clearAllTrailHist()
+	updateBalls(visTime)
+	relightToCurrent()
+	derivedDirty = true
 }
 
 
@@ -5707,6 +5957,10 @@ function bindTargetTimes(): void {
 	}
 	for (const t of playTargets)
 		t.channel = markCh.get(t.mark >= 0 ? t.mark : 0) ?? 0;
+	// time 可能被整批重写（首次绑定 / 音画对齐 / 首尾留白 / 手动修复）：
+	// 所有元素的 x→time 缓存必须失效，不能只依赖某个调用方记得调用。
+	invalidateElemTimeRanges();
+	playbackGridRevision++;
 }
 /** MusicXML tie 语义 → 延续音 noteId 挂回它延续的那颗音的 noteId（一条 tie 链统一指向链首）。
  *  分组键与 auto-links 的 tie 链合并完全一致（part|staff|voice|midi）；这里只读 XML，
@@ -5808,6 +6062,10 @@ let ballRadius = staffSpace * 0.5; // 球半径 = 球大小倍数 × 谱线间�
  *  世界 Y（parseScore 按内容包围盒拟合）。缺它时头/尾段会把 SVG 锚点当世界 Y，竖直跨度暴涨
  *  → 起落弧高、起终点竖线范围全部失真（不同宽高/多谱表/休止开头的谱各有异常的共同根因）。 */
 let anchorYMap: { a: number; b: number } | null = null;
+/** 第三页 SVG 用户单位 → 第五页内部世界单位（含当前谱面实际显示缩放）。
+ *  起终点线距离、首尾锚点 Y 与符头坐标必须共用这一比例，不能固定除以 170。 */
+let svgUserToWorldX = 1 / PX_PER_UNIT;
+let svgUserToWorldY = 1 / PX_PER_UNIT;
 /** 谱线 = 又宽又扁的 open 元素；取相邻 y 的中位差即一个谱线间距 */
 function measureStaffSpace(): void {
 	const ys = [
@@ -5866,11 +6124,17 @@ interface SplitState {
 	p5: THREE.Vector3; // 落点5（会合点）
 	mainSeg: number; // 分裂期主球当前 seg 索引（split1=第3edge，split2=第4edge）
 	mainSeg2: number; // split2 主球 seg 索引（第4edge）
-	branchSeg: number; // 被副球替代、不再独立活动的冗余段
+	branchSeg: number; // 被副球替代、不再独立活动的 SPLIT→CENTER 段
+	branchJoinSeg: number; // 同理，CENTER→JOIN 段也由副球负责；-1 = 图中无此边
 	centerNode: number; // 副球中心落点
 	joinNode: number; // 副球会合落点
 	centerHit: boolean;
 	joinHit: boolean;
+	/** 四条腿自己的时间窗（视觉秒）：主/副第一腿、主/副第二腿。 */
+	wFirstMain: { ta: number; tb: number };
+	wFirstBranch: { ta: number; tb: number };
+	wSecondMain: { ta: number; tb: number };
+	wSecondBranch: { ta: number; tb: number };
 	prevT: number | null;
 	/** 副球并回主球的时刻（绝对播放时间；-1 = 尚未合并）。合并后副球拖尾不截断，
 	 *  而是按「点龄」把每一环逐步折到主球同一时刻的位置上（见 renderTrailPipe 的 bend）。 */
@@ -5901,7 +6165,7 @@ let targetPaths: number[][] = [];
 // 「下落时间」也写回 store，回第三页时生效。
 // 同源的还有起/终点线「远离乐谱距离」（store.termStartGap/termEndGap，SVG 用户
 // 单位）：第三页拖竖线、本页「路径」页拖滑轨，写的都是同一个数。
-let axisLead = Math.max(0.1, surf.flightMs / 1000);
+let axisLead = Math.max(0, surf.flightMs / 1000);
 let axisTail = axisLead;
 /** 从 sessionStorage lumiscore.links 读第三页的首尾偏移（无数据/旧格式用本页默认） */
 function readOffsets(): void {
@@ -5916,7 +6180,7 @@ function readOffsets(): void {
 		};
 		const lead = Number(o.offStart);
 		const tail = Number(o.offEnd);
-		if (Number.isFinite(lead) && lead >= 0) axisLead = Math.min(5, Math.max(0.1, lead));
+		if (Number.isFinite(lead) && lead >= 0) axisLead = Math.min(5, lead);
 		if (Number.isFinite(tail) && tail >= 0) axisTail = Math.min(5, tail);
 		surf.flightMs = Math.round(axisLead * 1000); // 面板「下落时间」回显为生效值
 		const gl = Number(o.termStartGap);
@@ -5946,8 +6210,8 @@ let ballEndAudioClock = 0;
 const TERM_GAP_DEF = 90; // 默认起终点线「远离乐谱距离」（SVG 用户单位，=第三页 TERM_MARGIN）
 /** 起点/终点线「远离乐谱距离」（内部单位）：吃面板滑轨，与第三页竖线拖拽同一份数据。
  *  所有轨共用同一条竖线（下面的归一保证这一点）。 */
-const gapLeadU = (): number => Math.max(12, surf.termLeadGap || TERM_GAP_DEF) / PX_PER_UNIT;
-const gapTailU = (): number => Math.max(12, surf.termTailGap || TERM_GAP_DEF) / PX_PER_UNIT;
+const gapLeadU = (): number => Math.max(12, surf.termLeadGap || TERM_GAP_DEF) * svgUserToWorldX;
+const gapTailU = (): number => Math.max(12, surf.termTailGap || TERM_GAP_DEF) * svgUserToWorldX;
 /** 开着「跟随主路径高度」时，把生效弧高（抛物线高度 × 本段水平距离）写回高度滑轨的
  *  数值：面板显示的就是当前真实高度，关掉跟随或直接拖滑轨都不会凭空跳一段。 */
 function syncTermHeights(): void {
@@ -5969,7 +6233,7 @@ function scheduleTrackRebuild(): void {
 }
 /** 下落时间（surf.flightMs）→ axisLead（=第三页 offStart）并防抖重建球轨（head/tail 段起止时间依赖它） */
 function onFlightChanged(): void {
-	axisLead = Math.max(0.1, surf.flightMs / 1000);
+	axisLead = Math.max(0, surf.flightMs / 1000);
 	writeOffsets(axisLead); // 起始留白同源回写第三页（尾留白只在第三页调）
 	scheduleTrackRebuild();
 }
@@ -5981,7 +6245,7 @@ function onTermGapChanged(): void {
 }
 /** 首偏移量（=第三页 offStart）：顶栏「工具 ▾」滑轨与面板「下落时间」都走这里 */
 function setAxisLead(v: number): void {
-	axisLead = Math.min(5, Math.max(0.1, v));
+	axisLead = Math.min(5, Math.max(0, v));
 	surf.flightMs = Math.round(axisLead * 1000);
 	writeOffsets(axisLead);
 	queueSpecCommit("axis-lead");
@@ -5989,7 +6253,7 @@ function setAxisLead(v: number): void {
 }
 /** 尾偏移量（=第三页 offEnd）：所有尾球用这么久同时抵达终点线 */
 function setAxisTail(v: number): void {
-	axisTail = Math.min(5, Math.max(0.1, v));
+	axisTail = Math.min(5, Math.max(0, v));
 	writeOffsets(undefined, axisTail);
 	queueSpecCommit("axis-tail");
 	scheduleTrackRebuild();
@@ -6324,6 +6588,9 @@ function clearAllTrailHist(): void {
 	renderDirty = true;
 	clearImpacts(); // seek/重定位与拖尾同源清空：撞击短闪与圆晕一并清掉
 	followBallRef = null;
+	cameraFollowBallId = null;
+	cameraFollowVelocityX = 0;
+	lastCameraFollowTime = null;
 	for (const bt0 of ballTracks) {
 		bt0.splitLight.visible = false;
 		for (const b of bt0.pool) {
@@ -6520,16 +6787,7 @@ interface LinkTrack {
 	edges: [number, number][]; // 该 path 全部连线（含同刻），用于画静态轨迹线
 	manualEdges: [number, number][]; // 用户手动连线（第三页手动加的线）
 	/** 预计算分支（loadLinkTracks 一次性分析出度>1节点；无分叉时为 undefined） */
-	branches?: {
-		splitX: number; splitY: number;   // 分裂点位置（世界坐标）
-		centerX: number; centerY: number; // 分支目标（中心点，副球分道目的地）
-		joinX: number; joinY: number;     // 会合点位置
-		mainSeg: number;  // split1 主球 seg 索引
-		mainSeg2: number; // split2 主球 seg 索引
-		branchSeg: number; // 被副球替代的冗余分支段
-		centerNode: number; // 副球中心落点
-		joinNode: number; // 副球会合落点
-	};
+	branches?: SplitPlan;
 }
 /** 球轨加载：与第三页 link2d.ballPositionsAt 完全一致——每条连线边对应一个球，
  *  沿两端点时间匀速插值；无入边头端点从起点线飞入、无出边尾端点飞向终点线。
@@ -6586,13 +6844,18 @@ function loadLinkTracks(): LinkTrack[] {
 			if (typeof id === "string") unlitNoteIds.add(id);
 		}
 	}
-	const removed = new Set((store.removed ?? []).map((r) => r[0] + "|" + r[1]));
+	// 第三页删除自动边时，auto 数组会同步移除并把原边写入 removed；
+	// 因此这里必须同时尊重 auto/manual 与 removed 的无向语义，但不能只靠
+	// removed 再过滤一遍——manual 中与 removed 同端点的新边（重连/拆边）
+	// 是用户明确保留的最终结果，第三页 pathEdges 也不会过滤 manual。
+	const removed = new Set((store.removed ?? []).flatMap((r) => [r[0] + "|" + r[1], r[1] + "|" + r[0]]));
+	const isRemovedAuto = (e: [string, string]): boolean => removed.has(e[0] + "|" + e[1]);
 	const departT = visualStart();
 	const arriveT = visualEnd();
 	// 第三页起点/终点竖线上的锚点 Y：优先按显式 startLinks/endLinks 选择，
 	// 旧存档没有连接表时才退回最近锚点。没有锚点时退回音符自身 Y。
 	const toWorldAnchorY = (svgY: number): number =>
-		anchorYMap ? anchorYMap.a * svgY + anchorYMap.b : svgY;
+		anchorYMap ? anchorYMap.a * svgY + anchorYMap.b : -svgY * svgUserToWorldY;
 	const nearestY = (ys: number[] | undefined, y: number): number => {
 		if (!ys || !ys.length) return y;
 		// 锚点是第三页 SVG 用户 Y，先换算成本页世界 Y 再与符头 Y 比较/取值，
@@ -6631,19 +6894,18 @@ function loadLinkTracks(): LinkTrack[] {
 	const out: LinkTrack[] = [];
 	for (const p of store.paths ?? []) {
 		const edges: [number, number][] = [];
-		const pushEdge = (e: [string, string]) => {
-			if (removed.has(e[0] + "|" + e[1])) return;
+		const pushEdge = (e: [string, string], manual: boolean): void => {
+			if (!manual && isRemovedAuto(e)) return;
 			const fi = byId.get(e[0]);
 			const ti = byId.get(e[1]);
 			if (fi === undefined || ti === undefined) return;
 			edges.push([fi, ti]);
 		};
-		(p.auto ?? []).forEach(pushEdge);
-		(p.manual ?? []).forEach(pushEdge);
+		(p.auto ?? []).forEach((e) => { pushEdge(e, false); });
+		(p.manual ?? []).forEach((e) => { pushEdge(e, true); });
 		if (!edges.length) continue;
 		const manualEdges: [number, number][] = [];
 		(p.manual ?? []).forEach((e) => {
-			if (removed.has(e[0] + "|" + e[1])) return;
 			const fi = byId.get(e[0]);
 			const ti = byId.get(e[1]);
 			if (fi === undefined || ti === undefined) return;
@@ -6718,58 +6980,10 @@ function loadLinkTracks(): LinkTrack[] {
 		);
 		out.push({ color: p.color ?? "#888888", pathIdx: out.length, segs, prevSeg, edges, manualEdges });
 	}
-	// 只选择时间严格向前的有效分裂；同时发声的和弦/反向边不构成分裂动画。
-	for (const t of out) {
-		const segIdx1 = new Map<string, number>();
-		t.segs.forEach((s, i) => {
-			if (s.aNode >= 0 && s.bNode >= 0) segIdx1.set(s.aNode + "|" + s.bNode, i);
-		});
-		let found = false;
-		for (const [fi] of t.edges) {
-			const splitT = playTargets[fi]!.time;
-			const outs1 = t.edges
-				.filter((e) => e[0] === fi && playTargets[e[1]]!.time > splitT + 1e-6)
-				.sort((a, b) => playTargets[a[1]]!.time - playTargets[b[1]]!.time);
-			if (outs1.length < 2) continue;
-			const main1 = outs1[0]!;
-			const mainT = playTargets[main1[1]]!.time;
-			const p4next1 = t.edges
-				.filter((e) => e[0] === main1[1] && playTargets[e[1]]!.time > mainT + 1e-6)
-				.sort((a, b) => playTargets[a[1]]!.time - playTargets[b[1]]!.time)[0];
-			if (!p4next1) continue;
-			const joinT = playTargets[p4next1[1]]!.time;
-			for (const branch1 of outs1.slice(1)) {
-				const branchT = playTargets[branch1[1]]!.time;
-				if (branchT > joinT + 1e-6) continue;
-				const mainSeg = segIdx1.get(fi + "|" + main1[1]) ?? -1;
-				const mainSeg2 = segIdx1.get(main1[1] + "|" + p4next1[1]) ?? -1;
-				const branchSeg = segIdx1.get(fi + "|" + branch1[1]) ?? -1;
-				if (mainSeg < 0 || mainSeg2 < 0 || branchSeg < 0) continue;
-				const split = playTargets[fi]!;
-				const branch = playTargets[branch1[1]]!;
-				const join = playTargets[p4next1[1]]!;
-				const dx = join.x - split.x;
-				const dy = join.y - split.y;
-				const len = Math.hypot(dx, dy);
-				const mx = (split.x + join.x) * 0.5;
-				const my = (split.y + join.y) * 0.5;
-				const side = dx * (branch.y - my) - dy * (branch.x - mx) >= 0 ? 1 : -1;
-				const off = Math.max(0.25, len * 0.35);
-				t.branches = {
-					splitX: split.x, splitY: split.y,
-					centerX: len > 1e-6 ? mx - (dy / len) * off * side : branch.x,
-					centerY: len > 1e-6 ? my + (dx / len) * off * side : branch.y,
-					joinX: join.x, joinY: join.y,
-					mainSeg, mainSeg2, branchSeg,
-					centerNode: branch1[1], joinNode: p4next1[1],
-				};
-				found = true;
-				break;
-			}
-			if (found) break;
-		}
-	}
-	// ── 起点/终点归一（用户规则）：不管各轨首音前有多少休止/空拍，起点线只画
+	// 第三页的每一条边都是用户可见、可改的最终轨迹。此处不得再按“分叉/会合”
+	// 推导一套演示用副球：否则普通分支边会被隐藏，改由另一套阶段插值接管，
+	// 看起来就是第五页擅自改道。分叉/合并与第三页一样，每条边各自一个球。
+	// 起点/终点归一（用户规则）：不管各轨首音前有多少休止/空拍，起点线只画
 	// 一条 = MIDI 最早发音符头的位置（所有 head 段都从这条线起飞）；终点线同理
 	// = 最晚发音符头位置（所有 tail 段都飞向这条线）。多轨/两手首音 x 不同时
 	// 不再出现两条起点线。
@@ -6791,6 +7005,7 @@ function loadLinkTracks(): LinkTrack[] {
 	}
 	let winLo = Infinity;
 	let winHi = -Infinity;
+	let edgeHi = -Infinity;
 	let winX0 = 0;
 	let hasTail = false;
 	for (const t of out) {
@@ -6799,6 +7014,7 @@ function loadLinkTracks(): LinkTrack[] {
 				winLo = s.ta;
 				winX0 = s.ax;
 			}
+			if (s.kind === "edge") edgeHi = Math.max(edgeHi, s.tb);
 			if (s.kind === "tail") hasTail = true;
 			if (s.kind !== "edge" && s.kind !== "tail") continue;
 			if (s.tb > winHi) winHi = s.tb;
@@ -6810,7 +7026,7 @@ function loadLinkTracks(): LinkTrack[] {
 	// x0 会落在谱面中间，正是「进入时在中间」的根因）。
 	const startLineX = headXs.length ? Math.min(...headXs) : winX0;
 	mainWin = Number.isFinite(winLo)
-		? { lo: winLo, hi: winHi, x0: winX0, startX: startLineX }
+		? { lo: winLo, hi: winHi, edgeHi: Number.isFinite(edgeHi) ? edgeHi : winHi, x0: winX0, startX: startLineX }
 		: null;
 	if (typeof console !== "undefined") {
 		console.log(
@@ -7339,9 +7555,9 @@ function initBalls(): void {
 			// 消费 loadLinkTracks 预计算的分支信息（分离/合并是功能，不随测试台开关）
 			if (lt.branches && lt.branches.mainSeg >= 0 && lt.branches.mainSeg2 >= 0) {
 				const br = lt.branches;
-				const p3 = new THREE.Vector3(br.splitX, br.splitY, BALL_Z);
-				const p5 = new THREE.Vector3(br.joinX, br.joinY, BALL_Z);
-				const centerPos = new THREE.Vector3(br.centerX, br.centerY, BALL_Z);
+				const p3 = new THREE.Vector3(br.split.x, br.split.y, BALL_Z);
+				const p5 = new THREE.Vector3(br.join.x, br.join.y, BALL_Z);
+				const centerPos = new THREE.Vector3(br.center.x, br.center.y, BALL_Z);
 				const splitBall = new THREE.Mesh(ballGeo, mat);
 				splitBall.scale.setScalar(scaleK);
 				attachBallHalo(splitBall, haloMat);
@@ -7370,10 +7586,15 @@ function initBalls(): void {
 					mainSeg: br.mainSeg,
 					mainSeg2: br.mainSeg2,
 					branchSeg: br.branchSeg,
-					centerNode: br.centerNode,
-					joinNode: br.joinNode,
+					branchJoinSeg: br.branchJoinSeg,
+					centerNode: br.center.index,
+					joinNode: br.join.index,
 					centerHit: false,
 					joinHit: false,
+					wFirstMain: br.firstMainWindow,
+					wFirstBranch: br.firstBranchWindow,
+					wSecondMain: br.secondMainWindow,
+					wSecondBranch: br.secondBranchWindow,
 					prevT: null,
 					joinT: -1,
 				};
@@ -7531,11 +7752,16 @@ function captureDerivedScore(spec: ProjectSpec): DerivedScore {
 						mainSeg: track.split.mainSeg,
 						mainSeg2: track.split.mainSeg2,
 						branchSeg: track.split.branchSeg,
+						branchJoinSeg: track.split.branchJoinSeg,
 						centerNode: track.split.centerNode,
 						joinNode: track.split.joinNode,
 						p3: [track.split.p3.x, track.split.p3.y, track.split.p3.z] as const,
 						center: [track.split.centerPos.x, track.split.centerPos.y, track.split.centerPos.z] as const,
 						p5: [track.split.p5.x, track.split.p5.y, track.split.p5.z] as const,
+						firstMain: track.split.wFirstMain,
+						firstBranch: track.split.wFirstBranch,
+						secondMain: track.split.wSecondMain,
+						secondBranch: track.split.wSecondBranch,
 					},
 				}
 				: {}),
@@ -7581,7 +7807,12 @@ function applyTargetBase(
 	}
 }
 
-function applySceneState(state: SceneState, spec: ProjectSpec, derived: DerivedScore): void {
+function applySceneState(
+	state: SceneState,
+	spec: ProjectSpec,
+	derived: DerivedScore,
+	cameraMotion?: { dt: number; snap: boolean; force?: boolean },
+): void {
 	// 点亮/撞击/透明度等状态写回原 PBR 材质；Toon 只在实际渲染前临时替换。
 	if (surf.renderMode === "toon") toonMaterials.restore(scene);
 	toonOutlines.group.visible = surf.renderMode === "toon";
@@ -7640,15 +7871,98 @@ function applySceneState(state: SceneState, spec: ProjectSpec, derived: DerivedS
 	}
 
 	camMode = state.camera.mode;
-	focusX = state.camera.focusX;
+	// 内核 camera.focusX 是「当前最近球」的原始目标；实际预览焦点由
+	// 容忍度/平滑度推进，绝不能在这里每帧覆盖回原始值。
+	const rawFollowX = state.camera.focusX;
+	let followX = rawFollowX;
+	if (cameraMotion && !cameraMotion.force && camFollowing) {
+		if (cameraMotion.snap) {
+			cameraFollowBallId = null;
+			cameraFollowVelocityX = 0;
+			lastCameraFollowTime = null;
+		}
+		const previousBallId = cameraFollowBallId;
+		const activeBall = cameraFollowBallId
+			? state.balls.find((ball) => ball.id === cameraFollowBallId && ball.visible && ball.active && !ball.split)
+			: null;
+		if (activeBall) followX = activeBall.position[0];
+		else {
+			// 内核已按轨道/时间选出最近活动球；从同帧状态里取回它的稳定 id。
+			const candidates = state.balls.filter((ball) => ball.visible && ball.active && !ball.split
+				&& ball.segIndex !== ballTracks[Number(ball.trackId.slice(6))]?.split?.branchSeg
+				&& ball.segIndex !== ballTracks[Number(ball.trackId.slice(6))]?.split?.branchJoinSeg);
+			let nearest: BallState | null = null;
+			let best = Infinity;
+			for (const ball of candidates) {
+				const d = Math.abs(ball.position[0] - rawFollowX);
+				if (d < best) { best = d; nearest = ball; }
+			}
+			cameraFollowBallId = nearest?.id ?? null;
+			if (nearest) followX = nearest.position[0];
+		}
+		const nowT = state.visualTime;
+		if (previousBallId !== cameraFollowBallId || lastCameraFollowTime === null) {
+			cameraFollowVelocityX = 0;
+		} else {
+			const dT = nowT - lastCameraFollowTime;
+			if (dT > 1e-4 && dT < 0.25) {
+				const instant = (followX - lastCameraFollowX) / dT;
+				cameraFollowVelocityX = cameraFollowVelocityX * 0.55 + instant * 0.45;
+			} else if (dT <= 0 || dT >= 0.25) cameraFollowVelocityX = 0;
+		}
+		lastCameraFollowTime = nowT;
+		lastCameraFollowX = followX;
+	} else {
+		cameraFollowVelocityX = 0;
+		lastCameraFollowTime = null;
+	}
+	lastCameraTargetX = followX;
+	if (camMode === "timeline" && cameraMotion) {
+		if (camFollowing || cameraMotion.force) {
+			const visualT = state.visualTime;
+			const phase: CameraFollowPhase = mainWin && visualT < mainWin.lo
+				? "lead"
+				: ballTailEnd > 0 && visualT > (mainWin?.edgeHi ?? visualT) + 1e-6
+					? "tail"
+					: "main";
+			camAnchorX = smoothCameraFollowX({
+				currentX: camAnchorX,
+				targetX: followX,
+				dt: cameraMotion.dt,
+				tolerance: camCenterTol,
+				smooth: camFollowSmooth,
+				viewHalfWidth: camViewHalfWidthInternal(),
+				targetVelocityX: cameraFollowVelocityX,
+				phase,
+				snap: cameraMotion.snap,
+				minX: 0,
+				maxX: trackLength,
+			});
+			focusX = camAnchorX;
+		}
+		// camFollowing=false 是暂停后用户手动接管：保留当前焦点，不能用
+		// 内核原始球目标把用户刚摆好的镜头拽回去。
+	} else {
+		focusX = rawFollowX;
+		camAnchorX = focusX;
+	}
 	focusY = state.camera.focusY;
 	radius = state.camera.radius;
 	rotX = state.camera.rot[0];
 	rotY = state.camera.rot[1];
 	rotZ = state.camera.rot[2];
-	camAnchorX = focusX;
-	camCenterOffset = spec.camera.off;
-	camCenterOffsetY = spec.camera.offY;
+	camCenterOffset = clamp(finite(spec.camera.off, camCenterOffset), -3, 3);
+	camCenterOffsetY = clamp(finite(spec.camera.offY, camCenterOffsetY), -3, 3);
+	if (spec.camera.tolView === true) {
+		camCenterTol = clamp(finite(spec.camera.tol, camCenterTol), 0, 0.5);
+		syncCamTol(camCenterTol);
+	}
+	if (spec.camera.smooth !== undefined) {
+		camFollowSmooth = clamp(finite(spec.camera.smooth, camFollowSmooth), 0, 1);
+		syncCamSmooth(camFollowSmooth);
+	}
+	syncCamOff(camCenterOffset);
+	syncCamOffY(camCenterOffsetY);
 	if (camMode === "free") {
 		const pose = state.camera.freePose;
 		camera.position.set(pose[0] ?? 0, pose[1] ?? 300, pose[2] ?? 300);
@@ -7770,8 +8084,9 @@ function renderOnce(
 	spec: ProjectSpec,
 	derived: DerivedScore,
 	present = true,
+	cameraMotion?: { dt: number; snap: boolean; force?: boolean },
 ): void {
-	applySceneState(state, spec, derived);
+	applySceneState(state, spec, derived, cameraMotion);
 	if (present) {
 		if (surf.renderMode === "toon") {
 			try {
@@ -7792,7 +8107,7 @@ function updateBalls(t: number): void {
 			const s = bt.segs[i]!;
 			const b = bt.pool[i];
 			if (!b) continue;
-			if (bt.split && i === bt.split.branchSeg) {
+			if (bt.split && (i === bt.split.branchSeg || i === bt.split.branchJoinSeg)) {
 				b.visible = false;
 				b.userData.active = false;
 				b.userData.prevT = null;
@@ -7843,11 +8158,9 @@ function updateBalls(t: number): void {
 		const s3 = bt.segs[sp.mainSeg];
 		const s4 = bt.segs[sp.mainSeg2];
 		if (!s3 || !s4) continue;
-		const span3 = s3.span ??= Math.max(1e-6, s3.tb - s3.ta);
-		const span4 = s4.span ??= Math.max(1e-6, s4.tb - s4.ta);
-		if (sp.phase === "normal" && t >= s3.ta - 1e-6 && !sp.triggered) {
+		if (sp.phase === "normal" && t >= Math.min(sp.wFirstMain.ta, sp.wFirstBranch.ta) - 1e-6 && !sp.triggered) {
 			sp.triggered = true;
-			if (t >= s4.tb) {
+			if (t >= Math.max(sp.wSecondMain.tb, sp.wSecondBranch.tb)) {
 				sp.splitBall.visible = false;
 				sp.splitBall.userData.active = false;
 				continue;
@@ -7866,7 +8179,10 @@ function updateBalls(t: number): void {
 			sp.trailB.mesh.visible = false;
 		}
 		if (sp.phase === "split1") {
-			const par = Math.min(1, Math.max(0, (t - s3.ta) / span3));
+			// 副球第一腿使用 SPLIT→CENTER 的真实时间；主球由普通球池
+			// 按自己的段独立推进，琶音/多声部不互相等待。
+			const w = sp.wFirstBranch;
+			const par = Math.min(1, Math.max(0, (t - w.ta) / Math.max(1e-6, w.tb - w.ta)));
 			const dC = sp.centerPos.distanceTo(sp.p3);
 			sp.splitBall.position.set(
 				sp.p3.x + (sp.centerPos.x - sp.p3.x) * par,
@@ -7885,7 +8201,8 @@ function updateBalls(t: number): void {
 				// 中心落点撞击同样由内核 impacts 输出，这里不重复触发。
 			}
 		} else if (sp.phase === "split2") {
-			const par = Math.min(1, Math.max(0, (t - s4.ta) / span4));
+			const w = sp.wSecondBranch;
+			const par = Math.min(1, Math.max(0, (t - w.ta) / Math.max(1e-6, w.tb - w.ta)));
 			const dC = sp.splitTo.distanceTo(sp.splitFrom);
 			sp.splitBall.position.set(
 				sp.splitFrom.x + (sp.splitTo.x - sp.splitFrom.x) * par,
@@ -7977,8 +8294,12 @@ function visualToAudio(t: number): number {
 	const dur = timelineDuration();
 	if (dur <= 0) return 0;
 	if (t <= visualStart()) return audioFloor();
-	if (t >= visualMusicEnd()) return dur;
-	return Math.max(audioFloor(), Math.min(dur, t - avOffset));
+	// 原始 MIDI 有小节矫正时，visualMusicEnd 是网格时长；实际音频时长可能略不同，
+	// 边界应由反解结果判断，不能把网格末尾误当音频末尾而提前钳到 duration。
+	const endAudio = visualToAudioClock(visualMusicEnd());
+	if (t >= visualMusicEnd() && endAudio >= dur - 1e-6) return dur;
+	// 此处的 visualToAudioClock 只反解时间映射，不做边界钳制。
+	return Math.max(audioFloor(), Math.min(dur, visualToAudioClock(t)));
 }
 /** 黏住的跟随球：只在它退出时间窗时才换球，避免多轨同时活动时逐帧在两颗粒子间来回跳 */
 let followBallRef: THREE.Mesh | null = null;
@@ -8005,46 +8326,7 @@ function followBallX(): number | null {
 	const b = followBall();
 	return b ? b.position.x : null;
 }
-/** 时间轴推进 + 居中容忍度：容忍度内完全不动；超出后按「超出量」平滑拉回（不是按全误差，
- *  否则一出容忍度就猛冲，看起来就是一抖一抖的） */
-function followToward(want: number, dt: number): void {
-	if (camCenterTol <= 0) camAnchorX = want;
-	else {
-		const err = want - camAnchorX;
-		const excess = Math.abs(err) - camCenterTol;
-		if (excess > 0) {
-			const k = 1 - Math.exp(-dt * 6);
-			camAnchorX += Math.sign(err) * excess * k;
-		}
-	}
-	setFocusX(camAnchorX, true);
-}
-function updateFollowFocus(linearX: number, rawDt: number, t = 0, snap = false): void {
-	if (!camFollowing) return;
-	if ((globalThis as unknown as { __diagNoFollow?: boolean }).__diagNoFollow) return;
-	const dt = Math.min(rawDt, 1 / 30);
-	const apply = (base: number): void => {
-		if (snap) camAnchorX = base;
-		else {
-			followToward(base, dt);
-			return;
-		}
-		setFocusX(camAnchorX, true);
-	};
-	if (mainWin) {
-		if (t < mainWin.lo) {
-			apply(0);
-			return;
-		}
-		if (t > mainWin.hi) return;
-		const bx = followBallX();
-		if (bx !== null) apply(bx);
-		return;
-	}
-	const bx = followBallX();
-	apply(bx === null ? linearX : bx);
-}
-/** 无球轨时按显示进度线性移动；有球轨时由 updateFollowFocus 接管。 */
+/** 无球轨时按显示进度线性移动；有球轨时由内核给出原始跟随目标。 */
 function focusXAtTime(t: number, dur: number): number {
 	if ((dur > 0 ? dur : timelineDuration()) <= 0) return 0;
 	const total = dispTotal();
@@ -8316,6 +8598,7 @@ let textFont: import("opentype.js").Font | null = null;
 let musicFont: import("opentype.js").Font | null = null;
 let cjkFont: import("opentype.js").Font | null = null;
 let fontsTried = false;
+let fontLoadPromise: Promise<boolean> | null = null;
 async function loadOtf(url: string): Promise<import("opentype.js").Font | null> {
 	try {
 		const resp = await fetch(new URL(url, PUB_ROOT).href)
@@ -8327,18 +8610,35 @@ async function loadOtf(url: string): Promise<import("opentype.js").Font | null> 
 	}
 }
 async function ensureTextFont(): Promise<boolean> {
-	if (textFont || fontsTried) return !!textFont
+	if (textFont) return true
+	if (fontWarmTimer) { clearTimeout(fontWarmTimer); fontWarmTimer = 0 }
+	if (fontLoadPromise) return fontLoadPromise
 	fontsTried = true
-	const [latin, music, cjk] = await Promise.all([
-		loadOtf("fonts/Liberation.ttf"),
-		loadOtf("fonts/leland.otf"),
-		loadOtf("fonts/noto-7000.ttf"),
-	])
-	textFont = latin
-	musicFont = music
-	cjkFont = cjk
-	if (!latin) console.warn("[3D] Liberation 加载失败，文字转 path 退回贴图字块")
-	return !!latin
+	fontLoadPromise = (async () => {
+		// 三套字体按需并行加载，但调用方决定是否值得等待：已有冻结 path 的
+		// 谱面无需在首屏前等待 2MB+ 字体；只有遇到遗留 <text> 才 await。
+		const [latin, music, cjk] = await Promise.all([
+			loadOtf("fonts/Liberation.ttf"),
+			loadOtf("fonts/leland.otf"),
+			loadOtf("fonts/noto-7000.ttf"),
+		])
+		textFont = latin
+		musicFont = music
+		cjkFont = cjk
+		if (!latin) console.warn("[3D] Liberation 加载失败，文字转 path 退回贴图字块")
+		return !!latin
+	})()
+	return fontLoadPromise
+}
+/** 冻结 path 谱面的后台预热：首屏完成后再延迟加载，避免 2MB+ 字体解析
+ *  与几何构建争抢主线程；失败也不影响主流程。 */
+let fontWarmTimer = 0;
+function warmTextFonts(): void {
+	if (textFont || fontLoadPromise || fontWarmTimer) return;
+	fontWarmTimer = window.setTimeout(() => {
+		fontWarmTimer = 0;
+		void ensureTextFont().catch(() => false);
+	}, 800);
 }
 
 /** 字符 → 字体选择：SMuFL → Leland；文本类（歌词/标题/标注/和弦名）统一无衬线
@@ -8613,8 +8913,17 @@ interface ElemLight {
 	ai: number; // 最近的演奏目标（取路径色/亮度）
 	wx0: number; // 世界 x 区间：逐帧视野裁剪用（与 applyViewCrop 同一判据）
 	wx1: number;
+	/** timeAtInternalX 的缓存；时间轴重绑时统一失效（-1 = 待计算） */
+	ta: number;
+	tb: number;
 }
 let elemLights: ElemLight[] = [];
+let elemTimeRevision = -1;
+let timelineTimeRevision = 0;
+function invalidateElemTimeRanges(): void {
+	timelineTimeRevision++;
+	for (const el of elemLights) { el.ta = -1; el.tb = -1; }
+}
 /** 元素类别 → 对应的 surf 三档设置字段 */
 function litModeKeyOf(c: ElemCategory): "litTie" | "litSlur" | "litFingering" | "litChordMark" | "litLyric" {
 	return c === "tie"
@@ -8698,16 +9007,41 @@ function tieEndInternalPts(
 		end: { x: mesh.position.x + pos.getX(ri), y: mesh.position.y + pos.getY(ri) },
 	};
 }
-/** 按平面距离（x 与 y 一起）反查最近演奏目标：同 x 的和弦/别轨音不会误命中 */
+/** 按平面距离（x 与 y 一起）反查最近演奏目标：同 x 的和弦/别轨音不会误命中。
+ *  利用 targetsByX 从 x 插入点向两侧扩展；左右剩余点的水平距离都大于当前
+ *  最佳二维距离时即可停止，结果与全量扫描一致。 */
 function nearestTargetBy2D(x: number, y: number): number {
+	const n = targetsByX.length;
+	if (!n) return -1;
+	let lo = 0;
+	let hi = n;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (playTargets[targetsByX[mid]!]!.x < x) lo = mid + 1;
+		else hi = mid;
+	}
+	let left = lo - 1;
+	let right = lo;
 	let best = -1;
 	let bd = Infinity;
-	for (let i = 0; i < playTargets.length; i++) {
-		const p = playTargets[i]!;
-		const d = Math.hypot(p.x - x, p.y - y);
-		if (d < bd) {
-			bd = d;
-			best = i;
+	while (left >= 0 || right < n) {
+		const xl = left >= 0 ? playTargets[targetsByX[left]!]!.x : -Infinity;
+		const xr = right < n ? playTargets[targetsByX[right]!]!.x : Infinity;
+		const dl = left >= 0 ? Math.max(0, x - xl) : Infinity;
+		const dr = right < n ? Math.max(0, xr - x) : Infinity;
+		if (Math.min(dl, dr) > bd) break;
+		if (dl <= dr) {
+			const i = targetsByX[left]!;
+			const p = playTargets[i]!;
+			const d = Math.hypot(p.x - x, p.y - y);
+			if (d < bd || (d === bd && (best < 0 || i < best))) { bd = d; best = i; }
+			left--;
+		} else {
+			const i = targetsByX[right]!;
+			const p = playTargets[i]!;
+			const d = Math.hypot(p.x - x, p.y - y);
+			if (d < bd || (d === bd && (best < 0 || i < best))) { bd = d; best = i; }
+			right++;
 		}
 	}
 	return best;
@@ -8794,10 +9128,16 @@ function updateElemLights(t: number): void {
 			el.overlay.visible = false;
 			continue;
 		}
-		// 起止时刻一律现取现算（timeAtInternalX 按 x 插值，bindTargetTimes 重绑后自动跟随）。
-		// 端点落在休止/找不到音符时也能插值出时间；tb 兜底避免 ta==tb 让线一开播整条全亮。
-		const ta = timeAtInternalX(el.x0);
-		const tb = Math.max(timeAtInternalX(el.x1), ta + 1e-3);
+		if (elemTimeRevision !== timelineTimeRevision) {
+			for (const item of elemLights) { item.ta = -1; item.tb = -1; }
+			elemTimeRevision = timelineTimeRevision;
+		}
+		if (el.ta < 0) {
+			el.ta = timeAtInternalX(el.x0);
+			el.tb = Math.max(timeAtInternalX(el.x1), el.ta + 1e-3);
+		}
+		const ta = el.ta;
+		const tb = el.tb;
 		let p: number;
 		if (mode === "block") {
 			// 逐块：播放头经过元素左端时刻后，整块点亮（无渐变前沿），经过后保持亮
@@ -8866,7 +9206,11 @@ function mergeStaticScoreMeshes(): void {
 	}
 }
 
-function buildAll(): void {
+let buildAllGeneration = 0;
+async function buildAll(chunked = false): Promise<void> {
+	// 分片构建会让出主线程；期间若有滑块/材质重建同步发起，旧构建必须在
+	// 下一个让出点退出，否则会把已被新构建清空的 stage 再次塞满并产生重复 mesh。
+	const buildGen = ++buildAllGeneration;
 	recalcBallBaseZ(); // 凸起高度影响弧线落点/起终点线基准
 	clearImpacts();
 	toonMaterials.disposeAll();
@@ -8894,7 +9238,8 @@ function buildAll(): void {
 	playTargets.forEach((t, i) => {
 		if (t.id) noteIdx.set(t.id, i);
 	});
-	for (const el of allElems) {
+	for (let elIndex = 0; elIndex < allElems.length; elIndex++) {
+		const el = allElems[elIndex]!;
 		try {
 			let mesh: THREE.Mesh | null = null;
 			// 凸起厚度按元素类型缩放：合并五线谱线 ×0.7、小节线 ×0.85、符头 ×1.1
@@ -8997,11 +9342,19 @@ function buildAll(): void {
 						// 裁剪区间直接取 overlay 自己那份 userData，别留第二处真值
 						wx0: overlay.userData.worldX0 as number,
 						wx1: overlay.userData.worldX1 as number,
+						ta: -1,
+						tb: -1,
 					});
 				}
 			}
 		} catch (e) {
 			console.error("elem fail", el.tag, e);
+		}
+		// 大谱面的 Shape 三角化/挤出是长任务。每 96 个元素让出一帧，
+		// 让进度文字、取消/切页事件能插入；不改变生成顺序与最终几何。
+		if (chunked && (elIndex & 95) === 95) {
+			await yieldUI();
+			if (buildGen !== buildAllGeneration) return;
 		}
 	}
 	// 网络贴图模式：buildAll 重建了全部谱面材质（底板/ink/符头都是新实例），
@@ -9041,8 +9394,6 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	renderProg.set(0.05, t("p4.prog.font"));
 	await yieldUI(); // 让"渲染中…"先刷出来
 	if (epoch.value !== loadEpoch) return;
-	await ensureTextFont(); // 文字矢量挤出依赖 Liberation 轮廓（失败回退贴图字块）
-	if (epoch.value !== loadEpoch) return;
 	renderProg.set(0.15, t("p4.prog.parse"));
 	// 优先消费第三页存的纯 path 谱面（lumiscore.pathSvg：第二页编辑已原样应用、
 	// 全部 <text> 已冻结为矢量轮廓）——进入本页前只处理 path 元素，文字相关
@@ -9054,6 +9405,13 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	} catch {
 		svgStr = null;
 	}
+	// 先轻量判断是否真的存在 <text>。第三页冻结谱面通常已全部转 path，
+	// 不必为它等待拉丁/音乐/CJK 三套字体；后台预热供后续设置与回退使用。
+	let needsLegacyText = /<text(?:\s|>)/i.test(svgStr ?? "");
+	if (needsLegacyText) await ensureTextFont();
+	// 纯 path 谱面不在此预热：等首屏几何完成后再后台加载（见 renderScore 末尾），
+	// 避免 2MB+ 字体解析与 Shape 三角化/挤出争抢主线程。
+	if (epoch.value !== loadEpoch) return;
 	vtk.loadData(ensureNoteTypes(xml)); // 补 <type>：Verovio 无 type 不画符杆/符尾；pathSvg 命中时也加载（renderToTimemap 等下游仍依赖）
 	if (!svgStr) {
 		renderProg.set(0.25, t("p4.prog.layout"));
@@ -9077,10 +9435,12 @@ async function renderScore(name: string, xml: string): Promise<void> {
 		}
 		svgStr = fallback;
 	}
+	needsLegacyText = /<text(?:\s|>)/i.test(svgStr);
+	if (needsLegacyText && !textFont) await ensureTextFont();
 	await yieldUI();
 	if (epoch.value !== loadEpoch) return;
 	renderProg.set(0.45, t("p4.prog.map"));
-	const parsed = parseScore(svgStr);
+	const parsed = parseScore(svgStr, needsLegacyText);
 	allElems = mergeStaffLines(parsed.elems); // 谱线段间有 Verovio 留缝（2D 整页不可见，3D 局部放大断开）→ 同 y 段首尾相连
 	staffCount = Math.max(1, new Set(allElems.map((e) => e.staffIdx).filter((i) => i >= 0)).size);
 	if (surf.groundWidthAuto) {
@@ -9102,6 +9462,7 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	playEvents = loadPlayEvents();
 	repeatInfo = extractRepeats(xml);
 	bindTargetTimes(); // target ↔ MIDI 时间绑定（数量一致按序；否则 x 线性兜底）
+	invalidateElemTimeRanges();
 	paintRepeatInfo();
 	// 相机参数绑定谱宽
 	rMin = R_FACTOR_MIN * scoreH * SCORE_SCALE; // scoreH 是内部单位，相机在世界坐标里 → 同乘
@@ -9127,7 +9488,8 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	renderProg.set(0.7, t("p4.prog.geom"));
 	await yieldUI();
 	if (epoch.value !== loadEpoch) return;
-	buildAll();
+	await buildAll(true);
+	if (epoch.value !== loadEpoch) return;
 	renderProg.set(0.9, t("p4.prog.balls"));
 	initBalls(); // 小球轨迹（按轨分组 + 弧线链 + 球池），球初始停第一个音符
 	updateBalls(toVisTime(0));
@@ -9141,6 +9503,9 @@ async function renderScore(name: string, xml: string): Promise<void> {
 	renderProg.done(t("p4.prog.ready"));
 	queueSpecCommit("score");
 	derivedDirty = true;
+	// 首屏可交互后再预热字体：用户若马上进入导出/回退渲染，ensureTextFont
+	// 会复用同一个 Promise，不会重复下载或解析。
+	if (!needsLegacyText) warmTextFonts();
 }
 
 function escapeHtml(s: string): string {
@@ -9272,6 +9637,8 @@ if (!BENCH) {
 		// 进度条使用视觉显示轴，拖动时沿 toVisTime 的反函数回到音频时间。
 		seekFrac: (frac) => {
 			ballEnded = false;
+			camFollowing = camMode === "timeline";
+			cameraSeekPending = true;
 			clearAllTrailHist();
 			const vt = visualStart() + Math.max(0, Math.min(1, frac)) * dispTotal();
 			player?.seek(visualToAudio(vt));
@@ -9280,6 +9647,8 @@ if (!BENCH) {
 			const p0 = player;
 			if (!p0) return;
 			ballEnded = false;
+			camFollowing = camMode === "timeline";
+			cameraSeekPending = true;
 			clearAllTrailHist();
 			p0.seek(clamp(p0.currentTime + delta, audioFloor(), p0.duration));
 		},
@@ -9518,7 +9887,10 @@ new ResizeObserver(() => resize()).observe(container);
 // Tone.Transport 发声调度同源），墙钟只在结束飞行/暂停回显时兜底——不做墙钟
 // 累加 + 漂移硬校正：双时钟斜率差会周期性触发「画面抖一下矫正」。
 let visTime = 0; // 视觉播放位置（秒）
-let lastDriveT = -1; // 上一帧驱动给焦点/点亮的时间（非播放时仅在进度变化时驱动，避免抢手动相机）
+	let lastDriveT = -1; // 上一帧驱动给焦点/点亮的时间（非播放时仅在进度变化时驱动，避免抢手动相机）
+	let lastCameraFrameAt = 0;
+	/** 用户显式拖进度/进退：下一帧吸附；普通暂停的最后一帧不算 seek。 */
+	let cameraSeekPending = false;
 
 let lastAudioT = 0; // 上一帧的音频时钟读数（全站唯一时钟：平滑/水面/结束飞行增量全用它）
 /** 上一次 animate 真正跑起来的墙钟时刻（ms）：修复页签用它判断画面是不是冻住了 */
@@ -9592,6 +9964,9 @@ function animate(): void {
 
 function updateAndRenderFrame(): void {
 	flushLegacySpec();
+	const frameNow = performance.now();
+	const frameDt = lastCameraFrameAt > 0 ? Math.max(0, Math.min(0.25, (frameNow - lastCameraFrameAt) / 1000)) : 1 / 60;
+	lastCameraFrameAt = frameNow;
 	const nowA = audioClockNow();
 	lastAudioT = nowA;
 
@@ -9623,10 +9998,13 @@ function updateAndRenderFrame(): void {
 	}
 
 	const changed = Math.abs(visTime - lastDriveT) > 1e-6;
+	const timeJump = Math.abs(visTime - lastDriveT) > 0.35;
 	const tailActive = ballEnded && visTime < visualEnd() - 1e-4;
+	// 暂停但相机仍在死区外缓动时继续刷新；接近目标后由平滑函数自然停住。
+	const cameraSettling = camFollowing && camMode === "timeline" && Math.abs(lastCameraTargetX - camAnchorX) > camToleranceInternal() + 0.0002;
 	// 暂停且画面没有变化时不再跑球段、点亮、拖尾、水面与 Bloom；设置/相机/尺寸
 	// 变更会把 renderDirty 置真，因此只省掉真正静止的帧，不牺牲交互响应。
-	if (p && !playing && !tailActive && !changed && !renderDirty) {
+	if (p && !playing && !tailActive && !changed && !renderDirty && !cameraSettling && !cameraSeekPending) {
 		lastRenderAt = 0;
 		return;
 	}
@@ -9637,7 +10015,11 @@ function updateAndRenderFrame(): void {
 	const logicalFrame = Math.round((visTime - derived.visualStart) * 60);
 	const state = deterministicKernel.deriveAt(spec, derived, logicalFrame, spec.seed);
 	lastSceneState = state;
-	renderOnce(state, spec, derived, false);
+	renderOnce(state, spec, derived, false, {
+		dt: frameDt,
+		snap: timeJump || lastDriveT < 0 || cameraSeekPending,
+	});
+	cameraSeekPending = false;
 	lastDriveT = visTime;
 	// 帧率限制只跳过 GPU 渲染：音频时钟、动画状态、相机和特效仍每个 rAF 更新。
 	const minFrameMs = effectiveSurf().fpsLimit > 0 ? 1000 / effectiveSurf().fpsLimit : 0;
@@ -9715,6 +10097,9 @@ animate();
 		camRadius: +radius.toFixed(3),
 		ballScreen: ballScreen ? [+ballScreen.x.toFixed(4), +ballScreen.y.toFixed(4)] : null,
 		camAnchorX: +camAnchorX.toFixed(3),
+		kernelFocusX: lastSceneState ? +lastSceneState.camera.focusX.toFixed(3) : null,
+		camSmooth: +camFollowSmooth.toFixed(2),
+		camTol: +camCenterTol.toFixed(2),
 		followX: followBallRef ? +followBallRef.position.x.toFixed(3) : null,
 		followKind: followBallRef?.userData.segKind ?? null,
 		camTarget: followBallRef ? +followBallRef.position.x.toFixed(3) : null,
@@ -10303,6 +10688,26 @@ async function initPlayer(): Promise<void> {
 	}
 }
 
+window.addEventListener("lumi:playback-source", () => {
+	if (playerInit || !player) return;
+	const wasPlaying = player?.playing === true;
+	const savedVisual = visTime;
+	player?.dispose();
+	player = null;
+	playbackCorr = { key: "", anchors: [] };
+	playbackSourceKey = "";
+	playbackSourceRaw = null;
+	playbackXmlRevision = -1;
+	clearAllTrailHist();
+	void initPlayer().then(() => {
+		if (!player) return;
+		player.seek(visualToAudioClock(savedVisual));
+		visTime = toVisTime(player.currentTime);
+		relightToCurrent();
+		if (wasPlaying) void player.play();
+	});
+});
+
 async function togglePlay(): Promise<void> {
 	if (!player) {
 		await initPlayer();
@@ -10511,17 +10916,16 @@ function splitBallPosAt(
 	t: number,
 	out: THREE.Vector3,
 ): void {
-	const first = t < s4.ta;
-	const segment = first ? s3 : s4;
+	const first = t <= sp.wFirstBranch.tb;
+	const w = first ? sp.wFirstBranch : sp.wSecondBranch;
 	const from = first ? sp.p3 : sp.centerPos;
 	const to = first ? sp.centerPos : sp.p5;
-	const span = Math.max(1e-6, segment.tb - segment.ta);
-	const u = Math.min(1, Math.max(0, (t - segment.ta) / span));
+	const u = Math.min(1, Math.max(0, (t - w.ta) / Math.max(1e-6, w.tb - w.ta)));
 	const p = ballPositionAt(editor!.spec, { staffSpace, ballZ: BALL_Z }, {
 		id: "split",
 		kind: "edge",
-		ta: segment.ta,
-		tb: segment.tb,
+		ta: w.ta,
+		tb: w.tb,
 		ax: from.x,
 		ay: from.y,
 		bx: to.x,
@@ -10747,7 +11151,7 @@ function buildModelScene(opts: ModelExportOpts): BuiltModel {
 			}
 			const material = exportBallMaterialFor(bt);
 			for (let si = 0; si < bt.segs.length; si++) {
-				if (bt.split && si === bt.split.branchSeg) continue;
+				if (bt.split && (si === bt.split.branchSeg || si === bt.split.branchJoinSeg)) continue;
 				const s = bt.segs[si]!;
 				const ball = new THREE.Mesh(ballGeo, material);
 				ball.name = "ball";
@@ -10806,8 +11210,8 @@ function buildModelScene(opts: ModelExportOpts): BuiltModel {
 					const sb = new THREE.Mesh(ballGeo, material);
 					sb.name = "ball";
 					group.add(sb);
-					const winA = s3.ta;
-					const winB = Math.max(winA + 0.001, s4.tb);
+					const winA = sp.wFirstMain.ta;
+					const winB = Math.max(winA + 0.001, sp.wSecondMain.tb);
 					const span = winB - winA;
 					const steps = Math.max(2, Math.ceil(span * 30));
 					const pTimes: number[] = [];
@@ -11111,13 +11515,14 @@ function renderExportFrame(
 	fps: number,
 	spec: ProjectSpec,
 	derived: DerivedScore,
+	cameraMotion?: { dt: number; snap: boolean; force?: boolean },
 ): void {
 	const logicalFrame = exportFrameToLogical(frameIndex, fps);
 	frameScope.begin("export", logicalFrame);
 	try {
 		const state = deterministicKernel.deriveAt(spec, derived, logicalFrame, spec.seed);
 		lastSceneState = state;
-		renderOnce(state, spec, derived);
+		renderOnce(state, spec, derived, true, cameraMotion);
 	} catch (error) {
 		frameScope.abort(error instanceof Error ? error.message : String(error));
 		throw error;
@@ -11152,6 +11557,7 @@ async function exportVideoFile(
 	// 挂起交互播放与动画循环，独占 renderer
 	player?.pause();
 	const savedTime = player?.currentTime ?? 0;
+	const savedCamera = { focusX, camAnchorX, camFollowing, cameraFollowBallId };
 	clearAllTrailHist();
 	ballEnded = false;
 	for (const bt of ballTracks)
@@ -11256,7 +11662,11 @@ async function exportVideoFile(
 			},
 			onSeek: () => {
 				cancel();
-				renderExportFrame(exportFrameIndex, cfg.fps, frozenSpec, frozenDerived);
+				renderExportFrame(exportFrameIndex, cfg.fps, frozenSpec, frozenDerived, {
+					dt: 1 / cfg.fps,
+					snap: exportFrameIndex === 0,
+					force: true,
+				});
 			},
 			onRenderFrame: (_time: number) => {
 				cancel();
@@ -11285,6 +11695,11 @@ async function exportVideoFile(
 		player?.seek(savedTime);
 		player?.pause();
 		visTime = toVisTime(savedTime);
+		focusX = savedCamera.focusX;
+		camAnchorX = savedCamera.camAnchorX;
+		camFollowing = savedCamera.camFollowing;
+		cameraFollowBallId = savedCamera.cameraFollowBallId;
+		applyCam(false);
 		relightToCurrent();
 		flushLegacySpec();
 		replayQueuedInputs();
@@ -11305,6 +11720,7 @@ async function exportImageFile(
 	if (opts.mode === "vector") return exportVectorFile(opts, onProgress);
 
 	const savedTime = player?.currentTime ?? 0;
+	const savedCamera = { focusX, camAnchorX, camFollowing, cameraFollowBallId };
 	player?.pause();
 	flushLegacySpec();
 	const frozenSpec = editor!.frozenSnapshot();
@@ -11374,7 +11790,7 @@ async function exportImageFile(
 		try {
 			const state = deterministicKernel.deriveAt(frozenSpec, frozenDerived, imageLogicalFrame, frozenSpec.seed);
 			lastSceneState = state;
-			renderOnce(state, frozenSpec, frozenDerived);
+			renderOnce(state, frozenSpec, frozenDerived, true, { dt: 1 / 60, snap: true, force: true });
 			capture = new Promise<Blob>((resolve, reject) => {
 				renderer.domElement.toBlob(
 					(b) => (b ? resolve(b) : reject(new Error("canvas toBlob failed"))),
@@ -11402,6 +11818,11 @@ async function exportImageFile(
 		player?.seek(savedTime);
 		player?.pause();
 		visTime = toVisTime(savedTime);
+		focusX = savedCamera.focusX;
+		camAnchorX = savedCamera.camAnchorX;
+		camFollowing = savedCamera.camFollowing;
+		cameraFollowBallId = savedCamera.cameraFollowBallId;
+		applyCam(false);
 		relightToCurrent();
 		flushLegacySpec();
 		replayQueuedInputs();
@@ -11487,6 +11908,7 @@ async function exportVectorFile(
 ): Promise<void> {
 	if (!allElems.length) throw new Error(t("ex.noScore"));
 	const savedTime = player?.currentTime ?? 0;
+	const savedCamera = { focusX, camAnchorX, camFollowing, cameraFollowBallId };
 	player?.pause();
 
 	// 输出以 width 为基准，按实际裁剪比例归一化高度，避免画面变形
@@ -11515,6 +11937,11 @@ async function exportVectorFile(
 		player?.seek(savedTime);
 		player?.pause();
 		visTime = toVisTime(savedTime);
+		focusX = savedCamera.focusX;
+		camAnchorX = savedCamera.camAnchorX;
+		camFollowing = savedCamera.camFollowing;
+		cameraFollowBallId = savedCamera.cameraFollowBallId;
+		applyCam(false);
 		relightToCurrent();
 	}
 }

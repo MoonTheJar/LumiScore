@@ -109,7 +109,7 @@ function midiB64(): string {
   return bytesToBase64(new Uint8Array(midi.toArray()))
 }
 
-async function projectZip(options: { bindSvg: boolean; tamperSvg?: boolean; embedPathSvg?: boolean; includeSvg?: boolean }): Promise<Uint8Array> {
+async function projectZip(options: { bindSvg: boolean; tamperSvg?: boolean; embedPathSvg?: boolean; includeSvg?: boolean; malformedSvg?: boolean }): Promise<Uint8Array> {
   const midi = midiB64()
   const map = buildProjectIdMap(xml, midi)
   const svg = '<svg><g class="note" id="n1"/></svg>'
@@ -134,7 +134,11 @@ async function projectZip(options: { bindSvg: boolean; tamperSvg?: boolean; embe
     'project.json': new TextEncoder().encode(JSON.stringify(project)),
   }
   if (options.includeSvg !== false)
-    files['score.svg'] = new TextEncoder().encode(options.tamperSvg ? '<svg><g class="note" id="n9"/></svg>' : svg)
+    files['score.svg'] = new TextEncoder().encode(
+      options.malformedSvg ? '<svg><g class="note" id="n1"></svg>'
+        : options.tamperSvg ? '<svg><g class="note" id="n9"/></svg>'
+          : svg,
+    )
   files['manifest.json'] = encodeManifest(await buildProjectManifest(files))
   return zipSync(files)
 }
@@ -168,6 +172,16 @@ describe('inspectProjectZip / score.svg binding policy', () => {
 
     const embedded = await inspectProjectZip(await projectZip({ bindSvg: true, embedPathSvg: true }))
     expect(embedded!.errors.some((e) => e.includes('不应重复内嵌 lumiscore.pathSvg'))).toBe(true)
+  })
+
+  it('blocks a malformed score.svg with a readable parse error instead of crashing', async () => {
+    sessionStorage.clear()
+    const checked = await inspectProjectZip(await projectZip({ bindSvg: false, malformedSvg: true }))
+    expect(checked).not.toBeNull()
+    expect(checked!.scoreSvg).toBeNull()
+    expect(checked!.errors.some((e) => e.includes('score.svg 无法解析'))).toBe(true)
+    expect(() => applyInspectedProject(checked!)).toThrow()
+    expect(sessionStorage.getItem('lumiscore.xml')).toBeNull()
   })
 
   it('treats a v2 package with only a legacy embedded SVG as unbound, not a hard failure', async () => {

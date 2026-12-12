@@ -1,45 +1,19 @@
 import { defineConfig } from 'vitest/config'
-import type { Plugin } from 'vite'
 import apiPlugin from './vite-plugin-api'
-import solid from 'vite-plugin-solid'
-
-// Preload the body font (Inter 400) so the woff2 fetch starts in parallel
-// with HTML parse, not after CSS is parsed. Saves ~100-200 ms on LCP for
-// first-time visitors. Other weights / Instrument Serif / JetBrains Mono
-// load lazily via @font-face when the CSS resolves — fine, they're not
-// above-the-fold.
-const preloadBodyFont = (): Plugin => ({
-  name: 'preload-body-font',
-  apply: 'build',
-  transformIndexHtml: {
-    order: 'post',
-    handler(html, ctx) {
-      const bundle = ctx.bundle
-      if (!bundle) return html
-      const inter400 = Object.values(bundle).find(
-        (c) => c.type === 'asset' && /(^|\/)inter-latin-400-normal-[^/]+\.woff2$/.test(c.fileName),
-      )
-      if (!inter400) return html
-      const tag = `    <link rel="preload" as="font" type="font/woff2" crossorigin href="/${inter400.fileName}">\n`
-      return html.replace('</head>', `${tag}</head>`)
-    },
-  },
-})
+import webmscoreMemNamePlugin from './vite-plugin-webmscore-mem'
 
 export default defineConfig({
-  plugins: [solid(), preloadBodyFont(), apiPlugin()],
+  plugins: [apiPlugin(), webmscoreMemNamePlugin()],
   // Pre-bundle deps reached only via dynamic `import()` from the export path. Lazy
   // discovery can re-run the dep optimizer while the tab still references old
   // `node_modules/.vite/deps/*` URLs → 504 (Outdated Optimize Dep) + failed dynamic
-  // import. Mediabunny → `import('./export/VideoExporter')`; lamejs → MP3 audio export.
+  // import. Mediabunny → `import('./export/VideoExporter')`；fonteditor-core → woff2 解码。
   optimizeDeps: {
-    include: ['mediabunny', '@breezystack/lamejs', 'fonteditor-core'],
-  },
-  resolve: {
-    alias: {
-      // @tonejs/piano's MidiInput module imports Node's 'events' — polyfill for browser
-      events: 'events',
-    },
+    include: ['mediabunny', 'fonteditor-core'],
+    // webmscore 必须排除预打包：它的内存初始化镜像文件名要在构建期改写
+    // （vite-plugin-webmscore-mem），而预打包走 esbuild，不经过插件的 transform。
+    // 排除后 dev 直接以源码形式提供，改写生效，dev 与构建产物行为一致。
+    exclude: ['webmscore'],
   },
   build: {
     // 'hidden' emits .map files next to the .js bundles but omits the
@@ -56,30 +30,6 @@ export default defineConfig({
         '3dconfig': 'src/3dconfig/index.html',
         'import': 'src/import/index.html',
         'link2d': 'src/link2d/index.html',
-      },
-      output: {
-        // Force every pixi.js module into a single `pixi` chunk.
-        //
-        // Why: pixi's `Application.init()` dynamic-imports its renderer
-        // (`./gl/WebGLRenderer.mjs` etc. — see autoDetectRenderer.mjs).
-        // When rolldown's chunk-graph optimizer kicks in (any time pixi
-        // is shared between two dynamic boundaries — e.g. the main entry
-        // and a lazy LearnController), it splits the renderer into a
-        // separate chunk AND emits a top-level `new BaseClass()` in
-        // CanvasRenderer that depends on a class living in a sibling
-        // chunk. The two chunks form a circular dep at module-eval time
-        // → TDZ crash: `Uncaught TypeError: _ is not a constructor`.
-        //
-        // Bundling all of pixi into one chunk makes those dynamic
-        // imports same-chunk (transparent) and removes the cycle.
-        // Single 'pixi' chunk is fetched in parallel with the entry
-        // (Vite auto-preloads it as a static dep of index), so
-        // first-paint latency is effectively the same as inlining,
-        // with the bonus that the chunk stays cached across reloads
-        // even when the app shell changes.
-        manualChunks(id) {
-          if (id.includes('node_modules/pixi.js')) return 'pixi'
-        },
       },
     },
   },

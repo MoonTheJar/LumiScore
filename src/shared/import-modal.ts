@@ -45,7 +45,14 @@ export interface ImportModalHandle {
   /** 逐条确认：resolve(true)=同意，resolve(false)=取消/关闭。settle 恰好一次。 */
   requestConsent(item: ConsentItem): Promise<boolean>
   isClosed(): boolean
-  finish(mode: FinishMode, opts?: { hint?: string; hintName?: string; onContinue?: () => void; autoMs?: number }): void
+  finish(mode: FinishMode, opts?: {
+    hint?: string
+    hintName?: string
+    onContinue?: () => void
+    autoMs?: number
+    /** 终态时显示「打开引擎设置」；点击后关闭本弹窗并回调 */
+    onOpenEngine?: () => void
+  }): void
   close(): void
 }
 
@@ -88,6 +95,7 @@ export function openImportProcess(
         <div class="process-hint"></div>
         <div class="process-actions">
           <button class="sh-btn process-cancel" type="button" data-i18n="confirm.cancel"></button>
+          <button class="sh-btn process-engine-settings" type="button" data-i18n="engine.open" hidden></button>
           <button class="sh-btn sh-btn--primary process-continue" type="button" data-i18n="imp.continue" hidden></button>
           <button class="sh-btn sh-btn--primary process-agree" type="button" data-i18n="imp.consent.agree" hidden></button>
         </div>
@@ -108,6 +116,7 @@ export function openImportProcess(
   const hintEl = root.querySelector<HTMLElement>('.process-hint')!
   const cancelBtn = root.querySelector<HTMLButtonElement>('.process-cancel')!
   const continueBtn = root.querySelector<HTMLButtonElement>('.process-continue')!
+  const engineSettingsBtn = root.querySelector<HTMLButtonElement>('.process-engine-settings')!
   const agreeBtn = root.querySelector<HTMLButtonElement>('.process-agree')!
   const soundCheck = root.querySelector<HTMLInputElement>('.process-soundfont')!
 
@@ -292,7 +301,16 @@ export function openImportProcess(
       if (closed) return
       settleConsent(false) // 终态到来时不应还有挂起的确认
       agreeBtn.hidden = true
-      const { hint, hintName, onContinue, autoMs = 900 } = opts ?? {}
+      engineSettingsBtn.hidden = true
+      engineSettingsBtn.onclick = null
+      const { hint, hintName, onContinue, autoMs = 900, onOpenEngine } = opts ?? {}
+      if (onOpenEngine) {
+        engineSettingsBtn.hidden = false
+        engineSettingsBtn.onclick = () => {
+          close()
+          onOpenEngine()
+        }
+      }
       const tones: Record<FinishMode, ProcessTone> = {
         running: 'running',
         unsupported: 'error',

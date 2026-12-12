@@ -220,6 +220,7 @@ const PREF_LABEL: Record<string, string> = {
   'lumiscore.speed': '播放速度',
   'lumiscore.trailPct': '拖尾长度 %',
   'lumiscore.avOffset': '音画对齐（秒）',
+  'lumiscore.svgTextToPath': 'SVG 文字导出（1=转轮廓，0=保留文字）',
 }
 
 /** 组装时派生的有效选择（三态音色 → 旧的两个布尔） */
@@ -307,6 +308,9 @@ ${resLines.length ? `## 已下载资源（可一键重下）\n\n${resLines.join(
 
 /** 组装 ZIP v2：核心三文件独立存放并计算 SHA-256，后续页面参数保持可编辑。 */
 export async function buildProjectZip(step: number, sel: ProjectExportSelection): Promise<Uint8Array> {
+  // 直接调用 buildProjectZip 的导出路径（不经过下载按钮）也要拿到尚未
+  // 走完 800ms 防抖的相机/场景状态；同步事件会立即写盘。
+  window.dispatchEvent(new Event('lumi:flush-state'))
   const files: Record<string, Uint8Array> = {}
   const xml = read('lumiscore.xml')
   const midi = read('lumiscore.midi')
@@ -425,13 +429,38 @@ let closeProjectModal: (() => void) | null = null
  * 第二 / 三 / 五页的导出弹窗：观感与第五页导出弹窗一致。
  * 只有「工程文件」可用，视频项禁用并标注「不支持」。
  */
+/** 第二页独立 SVG 导出选项 */
+export interface SvgExportOptions {
+  /** true=文字转字形轮廓（跨机一致）；false=保留 <text>（可继续编辑文字） */
+  textToPath: boolean
+}
+
+const SVG_TEXT_MODE_KEY = 'lumiscore.svgTextToPath'
+
+/** 读取上次的 SVG 文字处理偏好；默认转轮廓（交付优先） */
+export function readSvgTextToPathPref(): boolean {
+  try {
+    return localStorage.getItem(SVG_TEXT_MODE_KEY) !== '0'
+  } catch {
+    return true
+  }
+}
+function writeSvgTextToPathPref(v: boolean): void {
+  try {
+    localStorage.setItem(SVG_TEXT_MODE_KEY, v ? '1' : '0')
+  } catch {
+    /* 隐私模式下仅本次生效 */
+  }
+}
+
 export function openProjectExportDialog(
   step: number,
   opts: {
     /** 第二页：SVG 是独立导出格式，不与 ZIP 的“谱面视觉”选项混用 */
-    svgExport?: () => void | Promise<void>
+    svgExport?: (options: SvgExportOptions) => void | Promise<void>
   } = {},
 ): void {
+  let svgTextToPath = readSvgTextToPathPref()
   closeProjectModal?.()
   const sel: ProjectExportSelection = {
     includeOrigMidi: true,
@@ -483,6 +512,29 @@ export function openProjectExportDialog(
   const settings = buildSettings()
   right.append(settings)
 
+  // SVG 专属选项：文字转轮廓（跨机一致）/ 保留文字（可继续编辑）。
+  // 只在选中 SVG 格式时显示；选择会记住，下次导出沿用。
+  const svgOptions = h('div', 'ex-form')
+  const svgTextRow = h('div', 'ex-row')
+  const svgTextLabel = h('span', 'ex-row__label')
+  svgTextLabel.textContent = t('ex.svg.textMode')
+  const svgTextBtn = cycleTextButton(
+    [
+      { value: 'path' as const, label: t('ex.svg.textPath') },
+      { value: 'text' as const, label: t('ex.svg.textKeep') },
+    ],
+    svgTextToPath ? 'path' : 'text',
+    (v) => {
+      svgTextToPath = v === 'path'
+      writeSvgTextToPathPref(svgTextToPath)
+    },
+  )
+  svgTextRow.append(svgTextLabel, svgTextBtn)
+  const svgTextNote = h('div', 'ex-note')
+  svgTextNote.textContent = t('ex.svg.textNote')
+  svgOptions.append(svgTextRow, svgTextNote)
+  right.append(svgOptions)
+
   function paintFormat(next: 'project' | 'svg'): void {
     format = next
     projectKind.classList.toggle('ex-kind--on', next === 'project')
@@ -490,6 +542,7 @@ export function openProjectExportDialog(
     desc.textContent = next === 'svg' ? t('ex.svgDesc') : t('ex.projectDesc')
     prevPh.textContent = next === 'svg' ? t('ex.svgPreview') : t('ex.projectPreview')
     settings.hidden = next === 'svg'
+    svgOptions.hidden = next !== 'svg'
     exportBtn.textContent = next === 'svg' ? t('p2.exportSvg') : t('ex.export')
   }
   projectKind.addEventListener('click', () => paintFormat('project'))
@@ -623,7 +676,7 @@ export function openProjectExportDialog(
     progFill.style.width = '10%'
     progNote.textContent = format === 'svg' ? t('p2.exportSvg') : t('ex.gatherProject')
     try {
-      if (format === 'svg' && opts.svgExport) await opts.svgExport()
+      if (format === 'svg' && opts.svgExport) await opts.svgExport({ textToPath: svgTextToPath })
       else await downloadProjectZip(step, sel)
       progFill.style.width = '100%'
       progNote.textContent = format === 'svg' ? t('ex.svgDone') : t('ex.done')

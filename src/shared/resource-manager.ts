@@ -15,7 +15,7 @@
 //   - download: 取一个资源，返回 { value, bytes }（value 存进 IndexedDB）
 //   - inUse:    该资源当前是否被场景占用（决定状态显示「使用中/闲置中」）
 
-export type ResCategory = 'soundfont' | 'texture' | 'score'
+export type ResCategory = 'soundfont' | 'texture' | 'score' | 'engine'
 export type ResStatus = 'idle' | 'queued' | 'downloading' | 'done' | 'failed' | 'error'
 
 export interface ResState {

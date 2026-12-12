@@ -40,9 +40,9 @@
 | **Leland** — Martin Keary、Simon Smith 为 MuseScore 设计；版权与保留字体名见上游字体许可 | SIL OFL 1.1 · [MuseScore 字体目录](https://github.com/MuseScore/MuseScore/tree/master/fonts/leland) | 随包 `leland.otf`，用于 SMuFL 字形轮廓 |
 | **Liberation** — Copyright © Google Corporation（Arimo/Tinos/Cousine 保留名）及 Red Hat, Inc.（Liberation 保留名） | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/Liberation-OFL-1.1.txt) | 随包 Liberation 字体与西文谱面文字 |
 | **Noto 中文子集** — The Noto Project Authors | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/Noto-OFL-1.1.txt) | 随包 `noto-7000.ttf/.woff2` 中文常用字子集；子集仍按 OFL 提供 |
-| **Inter** — The Inter Project Authors | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/Inter-OFL-1.1.txt) · [主页](https://github.com/rsms/inter) | 界面西文字体及系统字体回退 |
-| **JetBrains Mono** — The JetBrains Mono Project Authors | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/JetBrainsMono-OFL-1.1.txt) | 等宽字体回退 |
-| **Instrument Serif** — The Instrument Serif Project Authors | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/InstrumentSerif-OFL-1.1.txt) | `preset-lab` 实验页，不属于五步主流程 |
+| **Inter** — The Inter Project Authors | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/Inter-OFL-1.1.txt) · [主页](https://github.com/rsms/inter) | 字体栈首选名；未随包内嵌字体文件，缺失时回退系统 UI 字体 |
+| **JetBrains Mono** — The JetBrains Mono Project Authors | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/JetBrainsMono-OFL-1.1.txt) | 历史许可保留；当前界面使用系统等宽字体，未打包该字体 |
+| **Instrument Serif** — The Instrument Serif Project Authors | SIL OFL 1.1 · [原文](THIRD_PARTY_LICENSES/InstrumentSerif-OFL-1.1.txt) | 历史许可保留；依赖已从主工程移除 |
 
 ### 3. 音频采样、在线资源与示例乐谱
 
@@ -66,7 +66,7 @@
 - **jsdom** — jsdom contributors，MIT：<https://github.com/jsdom/jsdom>。
 - **@vitest/coverage-v8** — Vitest contributors，MIT：<https://github.com/vitest-dev/vitest>。
 - **@resvg/resvg-js** — yisibl & contributors，MPL-2.0；用于把 SVG 图标源渲染为 PNG：<https://github.com/yisibl/resvg-js>。
-- **three.quarks / meshline** — 仓库中仍有依赖与许可文本，但当前五步主流程没有对应 import；仅在旧代码或实验代码恢复使用时继续适用：[three.quarks MIT](THIRD_PARTY_LICENSES/three-quarks-MIT.txt)、[meshline MIT](THIRD_PARTY_LICENSES/meshline-MIT.txt)。
+- **meshline** — 第五页拖尾丝带的运行时依赖，MIT：[meshline MIT](THIRD_PARTY_LICENSES/meshline-MIT.txt)。`three.quarks` 的依赖已移除，历史许可文本保留在 `THIRD_PARTY_LICENSES/`；若日后重新引入，需恢复对应署名。
 
 ### 5. 设计参考与项目自研代码
 
@@ -117,9 +117,9 @@ The following fonts are bundled or used as system/web-font fallbacks. SIL OFL 1.
 | **Leland** — designed by Martin Keary and Simon Smith for MuseScore; see upstream font license for exact copyright and reserved names | SIL OFL 1.1 · [MuseScore fonts](https://github.com/MuseScore/MuseScore/tree/master/fonts/leland) | Bundled `leland.otf` for SMuFL outlines |
 | **Liberation** — Copyright © Google Corporation (Arimo/Tinos/Cousine reserved names) and Red Hat, Inc. (Liberation reserved name) | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/Liberation-OFL-1.1.txt) | Bundled Liberation files and Latin score text |
 | **Noto Chinese subset** — The Noto Project Authors | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/Noto-OFL-1.1.txt) | Bundled `noto-7000.ttf/.woff2` common-character subset |
-| **Inter** — The Inter Project Authors | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/Inter-OFL-1.1.txt) · [project](https://github.com/rsms/inter) | Latin UI font and system fallbacks |
-| **JetBrains Mono** — The JetBrains Mono Project Authors | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/JetBrainsMono-OFL-1.1.txt) | Monospace fallback |
-| **Instrument Serif** — The Instrument Serif Project Authors | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/InstrumentSerif-OFL-1.1.txt) | `preset-lab` only; not part of the five-step workflow |
+| **Inter** — The Inter Project Authors | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/Inter-OFL-1.1.txt) · [project](https://github.com/rsms/inter) | First choice in the UI font stack; no font file is bundled, so systems without Inter fall back to system UI fonts |
+| **JetBrains Mono** — The JetBrains Mono Project Authors | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/JetBrainsMono-OFL-1.1.txt) | Historical notice retained; current UI uses system monospace fonts and does not bundle this font |
+| **Instrument Serif** — The Instrument Serif Project Authors | SIL OFL 1.1 · [text](THIRD_PARTY_LICENSES/InstrumentSerif-OFL-1.1.txt) | Historical notice retained; dependency removed from the main project |
 
 ### 3. Audio samples, online assets and bundled scores
 
@@ -143,7 +143,7 @@ These tools support source checks, tests or builds and normally do not enter the
 - **jsdom** — jsdom contributors, MIT: <https://github.com/jsdom/jsdom>.
 - **@vitest/coverage-v8** — Vitest contributors, MIT: <https://github.com/vitest-dev/vitest>.
 - **@resvg/resvg-js** — yisibl & contributors, MPL-2.0; used to render SVG icon sources to PNG: <https://github.com/yisibl/resvg-js>.
-- **three.quarks / meshline** — dependency entries and license texts remain in the repository, but the current five-step workflow has no corresponding imports. Their licenses continue to apply if old or experimental code is restored: [three.quarks MIT](THIRD_PARTY_LICENSES/three-quarks-MIT.txt), [meshline MIT](THIRD_PARTY_LICENSES/meshline-MIT.txt).
+- **meshline** — runtime dependency for page-5 trail ribbons, MIT: [meshline MIT](THIRD_PARTY_LICENSES/meshline-MIT.txt). The `three.quarks` dependency has been removed; its historical license text remains in `THIRD_PARTY_LICENSES/` and must be re-attributed if reintroduced.
 
 ### 5. Design reference and project-developed code
 

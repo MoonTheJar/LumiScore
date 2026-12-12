@@ -27,15 +27,28 @@ export interface KernelSegment {
   dist: number
 }
 
+export interface KernelSplitWindow {
+  ta: number
+  tb: number
+}
+
 export interface KernelSplit {
   mainSeg: number
   mainSeg2: number
   branchSeg: number
+  /** CENTER→JOIN 段；可选以兼容旧实验页，-1/缺省表示无此普通段 */
+  branchJoinSeg?: number
   centerNode: number
   joinNode: number
   p3: Vec3
   center: Vec3
   p5: Vec3
+  /** 主/副球各条腿自己的真实飞行窗口（秒）。
+   *  可选：旧实验页未提供时由内核回退到主球段窗口。 */
+  firstMain?: KernelSplitWindow
+  firstBranch?: KernelSplitWindow
+  secondMain?: KernelSplitWindow
+  secondBranch?: KernelSplitWindow
 }
 
 export interface KernelTrack {

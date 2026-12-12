@@ -88,7 +88,7 @@ function spec(revision = 0): ProjectSpec {
       repair: { patrolOn: false, autoApply: false, intervalSec: 30, onBoot: false, onSetting: false, onVisible: false, onContext: false },
     // 事务测试只读取少量 surf 字段，无需构造完整的最新版场景设置。
     } as unknown as ProjectSpec['surf'],
-    camera: { mode: 'timeline', focusX: 0, focusY: 0, radius: 100, rot: [52, 0, 0], freePose: [0, 300, 300, 0, 0, 0], followTargetId: null, tol: 0, off: 0, offY: 0 },
+    camera: { mode: 'timeline', focusX: 0, focusY: 0, radius: 100, rot: [52, 0, 0], freePose: [0, 300, 300, 0, 0, 0], followTargetId: null, tol: 0, smooth: 0.45, tolView: true, off: 0, offY: 0 },
     time: { avOffsetSec: 0, axisLead: 0.7, axisTail: 0.7, speed: 1 },
     device: {
       tier: 3, detectedTier: 3, mode: 'balanced', renderer: 'auto', maxFps: 60, maxDpr: 1.5,
