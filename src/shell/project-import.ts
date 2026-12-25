@@ -313,8 +313,24 @@ export function applyInspectedProject(inspection: ProjectInspection, opts: { all
   const step = applyProjectState(state, { preferences: 'keep' })
   sessionStorage.setItem('lumiscore.xml', core.xml)
   sessionStorage.setItem('lumiscore.midi', core.midiB64)
-  if (core.linksRaw) sessionStorage.setItem('lumiscore.links', core.linksRaw)
-  else sessionStorage.removeItem('lumiscore.links')
+  if (core.linksRaw) {
+    // ZIP 中的连线是用户导出时的明确结果。旧包没有迁移标记时补为已完成，
+    // 否则下次进入第三页会把包内刻意删除的倚音边再次自动补回。
+    try {
+      const links = JSON.parse(core.linksRaw) as {
+        paths?: Array<{ graceEdgesMigrated?: unknown }>
+      }
+      if (Array.isArray(links.paths)) {
+        for (const path of links.paths) {
+          if (path && path.graceEdgesMigrated !== true) path.graceEdgesMigrated = true
+        }
+      }
+      sessionStorage.setItem('lumiscore.links', JSON.stringify(links))
+    } catch {
+      // 后续校验/第三页会报告非法 JSON；这里保持原样，不静默伪造数据。
+      sessionStorage.setItem('lumiscore.links', core.linksRaw)
+    }
+  } else sessionStorage.removeItem('lumiscore.links')
   if (core.origMidiB64) sessionStorage.setItem('lumiscore.midiOrig', core.origMidiB64)
   else sessionStorage.removeItem('lumiscore.midiOrig')
   // 只有绑定通过，或用户在本次导入明确选择兼容采用未绑定 SVG 时才回填。

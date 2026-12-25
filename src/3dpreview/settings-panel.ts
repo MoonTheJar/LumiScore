@@ -23,7 +23,15 @@ import { createFloatingWindow } from "../shell/floating";
 import { canvasRect } from "../shell/dock";
 import { openDeviceCenter } from "../shell/device-center";
 import { getDevicePolicy } from "../shared/device-capabilities";
-import { onLocaleChange, t } from "../shell/i18n";
+import { getLocale, onLocaleChange, t } from "../shell/i18n";
+import {
+	colorValueToNumber,
+	normalizeColorValue,
+	type PresetColor,
+	type PresetColorValue,
+	type PresetControl,
+	type ScenePresetPanelApi,
+} from "../shared/scene-presets";
 import { bringToFront } from "../shell/layer";
 import { createSelect } from "../shell/select";
 import type { ShellHandle } from "../shell/shell";
@@ -444,6 +452,7 @@ export function createSettingsPanel(
 	shell?: ShellHandle,
 	onResetAll?: () => void,
 	onResetPage?: (page: string, envTab: string, motionTab: string) => void,
+	presetApi?: ScenePresetPanelApi,
 ): SettingsPanelHandle {
 	const host = document.createElement("div");
 	host.className = "sp-host sp-host--wide";
@@ -594,11 +603,15 @@ export function createSettingsPanel(
 	content.className = "sp-content";
 
 	split.append(nav, content);
+	// ── 场景预设栏（数据文件驱动：自定义 + N 套预设 + 预设模式控件 + 导入/导出） ──
+	const presetHost = document.createElement("div");
+	presetHost.className = "sp-presets";
+	presetHost.hidden = true;
 	const fpsControl: FpsControlHandle = createFpsControl({
 		isVisible: () => settings.showFps,
 		onOpenPerformance: () => openDeviceCenter(),
 	});
-	host.append(head, split, fpsControl.root);
+	host.append(head, presetHost, split, fpsControl.root);
 
 	// ── 悬浮弹层（材质下拉 / 颜色下拉窗共用：fixed 挂在 body，避免被滚动区裁剪） ──
 	let popEl: HTMLElement | null = null;
@@ -1037,6 +1050,211 @@ export function createSettingsPanel(
 		);
 	}
 
+	// ── 场景预设栏（渲染与交互，状态与落盘由 main.ts 通过 presetApi 承担） ──
+	let presetErr = "";
+	function presetLabelText(o: { name: string; nameEn?: string }): string {
+		return getLocale().startsWith("zh") ? o.name : o.nameEn || o.name;
+	}
+	function presetColorHex(num: number): string {
+		return `#${(num & 0xffffff).toString(16).padStart(6, "0")}`;
+	}
+	function presetColorLabel(cur: PresetColorValue, c: PresetColor): string {
+		if (cur.mode === "theme") return t("sp.presetBar.theme");
+		if (cur.mode === "preset" && cur.value && c.palette) {
+			const hit = c.palette.find((p) => p.id === cur.value || p.value === cur.value);
+			if (hit) return presetLabelText(hit);
+		}
+		return cur.value ?? presetColorHex(0xffffff);
+	}
+	function openPresetColorPop(anchor: HTMLElement, control: PresetColor, cur: PresetColorValue): void {
+		const api = presetApi!;
+		if (popEl) {
+			closePop();
+			return;
+		}
+		const pop = document.createElement("div");
+		pop.className = "sp-ddpop sp-preset-colorpop";
+		for (const p of control.palette ?? []) {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className =
+				"sp-dditem" +
+				(cur.mode === "preset" && (cur.value === p.value || cur.value === p.id) ? " sp-dditem--on" : "");
+			const dot = document.createElement("span");
+			dot.className = "sp-preset-colorpop__sw";
+			dot.style.background = p.value;
+			const txt = document.createElement("span");
+			txt.textContent = presetLabelText(p);
+			b.append(dot, txt);
+			b.addEventListener("click", () => {
+				api.onControl(control.id, { mode: "preset", value: p.value } as PresetColorValue);
+				api.onCommit();
+				closePop();
+			});
+			pop.append(b);
+		}
+		if (control.allowTheme !== false) {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = "sp-dditem" + (cur.mode === "theme" ? " sp-dditem--on" : "");
+			b.textContent = t("sp.presetBar.theme");
+			b.addEventListener("click", () => {
+				api.onControl(control.id, { mode: "theme" } as PresetColorValue);
+				api.onCommit();
+				closePop();
+			});
+			pop.append(b);
+		}
+		if (control.allowCustom !== false) {
+			const r = document.createElement("div");
+			r.className = "sp-preset-colorpop__row";
+			const input = document.createElement("input");
+			input.type = "color";
+			input.value = presetColorHex(colorValueToNumber(cur, api.themeAccent(), control.palette));
+			const txt = document.createElement("span");
+			txt.textContent = t("sp.presetBar.customColor");
+			input.addEventListener("input", () => {
+				api.onControl(control.id, { mode: "custom", value: input.value } as PresetColorValue);
+			});
+			input.addEventListener("change", () => {
+				api.onControl(control.id, { mode: "custom", value: input.value } as PresetColorValue);
+				api.onCommit();
+				closePop();
+			});
+			r.append(input, txt);
+			pop.append(r);
+		}
+		openPop(anchor, pop);
+	}
+	function renderPresetControl(c: PresetControl, values: Record<string, unknown>): HTMLElement {
+		const api = presetApi!;
+		const label = presetLabelText(c);
+		if (c.type === "slider") {
+			const raw = values[c.id];
+			const val = typeof raw === "number" && Number.isFinite(raw) ? raw : c.default;
+			const step = c.step ?? (c.max - c.min) / 100;
+			const ctl = slider(c.min, c.max, step, val, (v) => api.onControl(c.id, v));
+			// 松手后再整页刷新同步原面板控件；拖动中不重绘，避免打断滑轨（键盘方向键也不丢焦点）
+			ctl.range.addEventListener("pointerup", () => api.onCommit());
+			ctl.num.addEventListener("change", () => window.setTimeout(() => api.onCommit(), 0));
+			return row(c.unit ? `${label} (${c.unit})` : label, ctl);
+		}
+		if (c.type === "toggle") {
+			const raw = values[c.id];
+			const on = typeof raw === "boolean" ? raw : c.default;
+			const cb = checkbox(on, (v) => {
+				api.onControl(c.id, v);
+				api.onCommit();
+			});
+			return row(label, cb);
+		}
+		const cur = normalizeColorValue(values[c.id], c.default);
+		const num = colorValueToNumber(cur, api.themeAccent(), c.palette);
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "sp-chip sp-chip--lg sp-preset-color";
+		const sw = document.createElement("span");
+		sw.className = "sp-chip__sw";
+		sw.style.background = presetColorHex(num);
+		const lab = document.createElement("span");
+		lab.className = "sp-chip__lab";
+		lab.textContent = presetColorLabel(cur, c);
+		const caret = document.createElement("span");
+		caret.className = "sp-chip__caret";
+		caret.textContent = "▾";
+		btn.append(sw, lab, caret);
+		btn.addEventListener("click", (e) => {
+			e.stopPropagation();
+			openPresetColorPop(btn, c, cur);
+		});
+		return row(label, btn);
+	}
+	function renderPresets(): void {
+		presetHost.textContent = "";
+		if (!presetApi) {
+			presetHost.hidden = true;
+			return;
+		}
+		presetHost.hidden = false;
+		const list = presetApi.list();
+		const activeId = presetApi.activeId();
+		const chips = document.createElement("div");
+		chips.className = "sp-preset-chips";
+		const customBtn = document.createElement("button");
+		customBtn.type = "button";
+		customBtn.className = "sp-objtab sp-preset-chip" + (activeId === null ? " sp-objtab--on" : "");
+		customBtn.textContent = t("sp.presetBar.custom");
+		customBtn.addEventListener("click", () => {
+			presetErr = "";
+			presetApi!.onSelect(null);
+		});
+		chips.append(customBtn);
+		for (const p of list) {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = "sp-objtab sp-preset-chip" + (p.id === activeId ? " sp-objtab--on" : "");
+			b.title = getLocale().startsWith("zh")
+				? p.note ?? p.name
+				: p.noteEn ?? p.note ?? p.nameEn ?? p.name;
+			const dot = document.createElement("span");
+			dot.className = "sp-preset-dot";
+			dot.style.background = p.swatch?.[0] ?? "var(--sh-accent)";
+			b.append(dot, document.createTextNode(presetLabelText(p)));
+			b.addEventListener("click", () => {
+				presetErr = "";
+				presetApi!.onSelect(p.id);
+			});
+			chips.append(b);
+		}
+		const actions = document.createElement("span");
+		actions.className = "sp-preset-actions";
+		const importBtn = document.createElement("button");
+		importBtn.type = "button";
+		importBtn.textContent = t("sp.presetBar.import");
+		const fileInput = document.createElement("input");
+		fileInput.type = "file";
+		fileInput.accept = ".json,application/json";
+		fileInput.hidden = true;
+		fileInput.addEventListener("change", () => {
+			const f = fileInput.files?.[0];
+			if (!f) return;
+			void f.text().then((text) => {
+				const res = presetApi!.onImport(text);
+				if (!res.ok) {
+					presetErr = res.errors[0] ?? t("sp.presetBar.importFail");
+					renderPresets();
+				} else {
+					// 导入成功但本地持久化失败时仍显示警告；errors 为空才完全清除。
+					presetErr = res.errors[0] ?? "";
+					if (presetErr) renderPresets();
+				}
+				fileInput.value = "";
+			});
+		});
+		importBtn.addEventListener("click", () => fileInput.click());
+		const exportBtn = document.createElement("button");
+		exportBtn.type = "button";
+		exportBtn.textContent = t("sp.presetBar.export");
+		exportBtn.addEventListener("click", () => presetApi!.onExport());
+		actions.append(importBtn, exportBtn, fileInput);
+		chips.append(actions);
+		presetHost.append(chips);
+		if (presetErr) {
+			const err = document.createElement("div");
+			err.className = "sp-preset-err";
+			err.textContent = presetErr;
+			presetHost.append(err);
+		}
+		const active = activeId ? list.find((p) => p.id === activeId) : null;
+		if (active && active.controls.length) {
+			const box = document.createElement("div");
+			box.className = "sp-preset-controls";
+			const values = presetApi.values();
+			for (const c of active.controls) box.append(renderPresetControl(c, values));
+			presetHost.append(box);
+		}
+	}
+
 	// ── 页面切换 ──
 	// 默认页要落在 NAV_ITEMS 里真实存在的项上：原来初始化成 "material"，
 	// 而导航里没有这一项 → renderPage 走 else 分支显示「通用」，但六个 tab 一个都不高亮。
@@ -1069,6 +1287,7 @@ export function createSettingsPanel(
 		else if (activePage === "path") renderMotionPage(content, "track");
 		else if (activePage === "env") renderEnvPage(content);
 		else renderScorePage(content);
+		renderPresets();
 	}
 
 	/** 顶部一排子 tabs（环境：通用/光照/水面/雾效；运动：小球/拖尾/点亮/轨迹线） */

@@ -251,18 +251,29 @@ function createMeasureCheck() {
     return { ok: true, unmeasured: false, q: total, label: labels.join('+') }
   }
 
-  function readStartMeter(contentEl) {
-    let meter = null
+  function readStartMeters(contentEl) {
+    let global = null
+    const byStaff = new Map()
     for (const el of childElements(contentEl)) {
       const tag = localName(el)
       if (tag === 'note' || tag === 'forward' || tag === 'backup') break
       if (tag !== 'attributes') continue
       for (const timeEl of children(el, 'time')) {
         const parsed = readTimeSignature(timeEl)
-        if (parsed.ok) meter = parsed
+        if (!parsed.ok) continue
+        const staffNo = attr(timeEl, 'number')
+        if (staffNo) {
+          // 谱表专用拍号（number="2"）只作用于对应谱表，不能作为全局拍号借给其他声部
+          parsed.staff = staffNo
+          byStaff.set(staffNo, parsed)
+        } else {
+          parsed.staff = null
+          global = parsed
+          byStaff.clear()
+        }
       }
     }
-    return meter
+    return { global, byStaff }
   }
 
   // ── 文档规范化：partwise / timewise 统一成“每个 part 的小节序列” ──
@@ -424,25 +435,35 @@ function createMeasureCheck() {
 
     // 某些分谱省略拍号：仅在该声部尚未有拍号时，允许借用其它声部同小节的拍号。
     // 已有拍号的声部绝不被覆盖，避免误伤真正的多拍号 / 复拍音乐。
+    // 全局拍号与谱表专用拍号分开记录：number="..." 的拍号只跟随它声明的谱表，
+    // 不能跨谱表 / 跨声部变成整行拍号（否则左手 9/8 会把右手 4/4 误判溢出阻断）。
     const scoreMeters = new Map()
     for (const raw of rawMeasures) {
       if (scoreMeters.has(raw.index)) continue
-      const meter = readStartMeter(raw.contentEl)
-      if (meter && meter.ok) scoreMeters.set(raw.index, meter)
+      const m = readStartMeters(raw.contentEl)
+      if (m.global || m.byStaff.size) scoreMeters.set(raw.index, m)
     }
 
     for (const group of groups) {
       let divisions = ONE
       let divisionsKnown = false
-      let meter = scoreMeters.get(0) || null
+      let meter = scoreMeters.get(0)?.global || null
+      let staffMeters = new Map(scoreMeters.get(0)?.byStaff || [])
+      let borrowed = scoreMeters.has(0)
       let lastStaff = ''
 
       for (const raw of group.measures) {
-        if (!meter && scoreMeters.has(raw.index)) meter = scoreMeters.get(raw.index) || null
-        const result = scanMeasure(raw, divisions, meter, divisionsKnown, lastStaff)
+        if (!borrowed && !meter && scoreMeters.has(raw.index)) {
+          const b = scoreMeters.get(raw.index)
+          meter = b.global
+          staffMeters = new Map(b.byStaff)
+          borrowed = true
+        }
+        const result = scanMeasure(raw, divisions, meter, divisionsKnown, lastStaff, staffMeters)
         divisions = result.divisionsAfter
         divisionsKnown = result.divisionsKnownAfter
         meter = result.meterAfter
+        staffMeters = result.staffMetersAfter
         lastStaff = result.staffAfter
         measures.push(result)
       }
@@ -508,12 +529,12 @@ function createMeasureCheck() {
 
   const ONE = frac(1n, 1n)
 
-  function scanMeasure(raw, inheritedDivisions, inheritedMeter, inheritedDivisionsKnown, inheritedStaff) {
+  function scanMeasure(raw, inheritedDivisions, inheritedMeter, inheritedDivisionsKnown, inheritedStaff, inheritedStaffMeters) {
     const content = raw.contentEl
     const issues = []
     let divisions = inheritedDivisions || ONE
     let divisionsKnown = !!inheritedDivisionsKnown
-    let meter = inheritedMeter || null
+    let meter = inheritedMeter && !inheritedMeter.staff ? inheritedMeter : null
     let expectedMeter = meter
     let expectedKnown = !!meter
     let expected = expectedKnown && expectedMeter && expectedMeter.ok && !expectedMeter.unmeasured
@@ -537,8 +558,8 @@ function createMeasureCheck() {
     let ownStartMeter = false
     let timelineUncertain = false
     const uncertaintyReasons = []
-    let staffSpecificMeter = false
-    const staffMeters = new Map()
+    let staffSpecificMeter = !!(inheritedStaffMeters && inheritedStaffMeters.size)
+    const staffMeters = new Map(inheritedStaffMeters || [])
     const startMeters = []
     const timeMarks = []
     const voiceTracks = new Map()
@@ -754,15 +775,24 @@ function createMeasureCheck() {
           }
         }
 
+        const staffDeclaredHere = []
         for (const timeEl of children(el, 'time')) {
           const parsed = readTimeSignature(timeEl)
           const timeStaff = attr(timeEl, 'number') || null
           parsed.staff = timeStaff
-          if (timeStaff) staffSpecificMeter = true
           if (!parsed.ok) {
             invalid = true
             addIssue('INVALID_TIME', 'error', parsed.error)
             continue
+          }
+          if (timeStaff) {
+            staffSpecificMeter = true
+            staffMeters.set(timeStaff, parsed)
+            staffDeclaredHere.push([timeStaff, parsed])
+          } else {
+            // 全局拍号作用于整行：清掉此前继承的谱表专用拍号，但保留同一 attributes 内已声明的
+            staffMeters.clear()
+            for (const [k, v] of staffDeclaredHere) staffMeters.set(k, v)
           }
           const sameAsStart = expectedMeter && expectedMeter.ok && parsed.ok &&
             expectedMeter.unmeasured === parsed.unmeasured &&
@@ -777,25 +807,29 @@ function createMeasureCheck() {
           }
           timeMarks.push(mark)
           if (timingEvents === 0) {
-            // 小节真正开始前（包括第一个音符前）的拍号 = 本小节拍号。
-            if (ownStartMeter && !timeStaff && expectedMeter && expectedMeter.ok && parsed.ok && !sameAsStart) {
-              meterConflict = true
-              addIssue('CONFLICTING_TIME', 'error',
-                `同一小节开头出现互相冲突的拍号：${expectedMeter.label} / ${parsed.label}`)
-            }
-            // 本小节自己的第一组拍号覆盖继承值；只有重复的不同起始拍号才冲突。
-            // 谱表专用拍号不覆盖适用于所有谱表的全局拍号。
-            if (!timeStaff || !expectedMeter || expectedMeter.staff) {
+            // 小节真正开始前（包括第一个音符前）的全局拍号 = 本小节拍号。
+            // 谱表专用拍号（number="..."）只描述该谱表：不覆盖全局拍号、不参与
+            // 全局起始拍号冲突判断、也不写入跨小节继承的全局拍号。
+            if (!timeStaff) {
+              if (ownStartMeter && expectedMeter && expectedMeter.ok && parsed.ok && !sameAsStart) {
+                meterConflict = true
+                addIssue('CONFLICTING_TIME', 'error',
+                  `同一小节开头出现互相冲突的拍号：${expectedMeter.label} / ${parsed.label}`)
+              }
               expectedMeter = parsed
+              // 起始拍号可能与继承自上一小节的拍号不同（例如 9/8 → 4/4）。
+              // 必须立即同步 expected：下方 rest measure="yes" 的时值归一化和
+              // backup 都发生在扫描过程中，不能仍沿用上一小节的长度。
+              expected = parsed.ok && !parsed.unmeasured ? parsed.q : null
+              meter = parsed
+              ownStartMeter = true
+              expectedKnown = true
             }
-            expectedKnown = true
-            ownStartMeter = true
             startMeters.push(parsed)
-            meter = parsed
           } else {
             // 先记录；扫描结束后根据其后是否还有音乐，区分“小节中部换拍”
-            // 与“写在小节末尾、实际给下一小节用的拍号”。
-            meter = parsed
+            // 与“写在小节末尾、实际给下一小节用的拍号”。谱表专用拍号不改写全局继承。
+            if (!timeStaff) meter = parsed
           }
         }
         continue
@@ -1052,7 +1086,7 @@ function createMeasureCheck() {
     // 只有其后仍有音乐的中部换拍才让本小节进入“无法按单一拍号断言”。
     for (const mark of timeMarks) {
       const hasMusicAfter = mark.eventIndex < timingEvents
-      if (!hasMusicAfter || mark.atStart) continue
+      if (!hasMusicAfter || mark.atStart || mark.meter.staff) continue
       // 有些导出器会在 backup 后的第二声部再次复制相同拍号；
       // 只要与本小节起始拍号相同，就不是“中部换拍”，与它出现的位置无关。
       if (expectedMeter && expectedMeter.ok && mark.meter.ok &&
@@ -1117,8 +1151,13 @@ function createMeasureCheck() {
       return [...byStaff.values()].some((n) => n > 1)
     })()
 
-    const differingStaffMeters = staffSpecificMeter && startMeters.length > 1 &&
-      new Set(startMeters.filter((m) => m.ok && !m.unmeasured).map((m) => formatFraction(m.q))).size > 1
+    // 谱表专用拍号（含从上一小节继承的）与全局拍号长度不同时（如左手 9/8、右手 4/4），
+    // 整小节共用的 expected 不能套到所有声部上；交给 STAFF_TIME_DIFFERS 人工确认而非报溢出阻断。
+    const staffMeterList = [...staffMeters.values()].filter((m) => m.ok)
+    const staffMeterConflictsGlobal = staffMeterList.length > 0 && !!expectedMeter && expectedMeter.ok &&
+      staffMeterList.some((m) => m.staff &&
+        (m.unmeasured !== expectedMeter.unmeasured || (!m.unmeasured && !fEq(m.q, expectedMeter.q))))
+    const differingStaffMeters = staffMeterConflictsGlobal
 
     if (expected && !unmeasured && !midMeter && !differingStaffMeters) {
       for (const tr of trackList) {
@@ -1149,6 +1188,7 @@ function createMeasureCheck() {
       divisionsKnownAfter: divisionsKnown,
       staffAfter: activeStaff,
       meterAfter: meter,
+      staffMetersAfter: staffMeters,
       noteCount,
       forwardCount,
       backupCount,
@@ -1183,12 +1223,18 @@ function createMeasureCheck() {
     } else if (timelineUncertain && fEq(actual, expected)) {
       result.status = 'review'
       addIssue('TIMELINE_UNCERTAIN', 'review', [...new Set(uncertaintyReasons)].join('；'))
-    } else if (staffSpecificMeter && startMeters.length > 1) {
-      const lengths = [...new Set(startMeters.filter((m) => m.ok && !m.unmeasured).map((m) => formatFraction(m.q)))]
-      if (lengths.length > 1) {
+    } else if (staffSpecificMeter && staffMeterList.length > 0 &&
+      (staffMeterConflictsGlobal || !expectedMeter || !expectedMeter.ok)) {
+      const lengths = new Set(staffMeterList.filter((m) => !m.unmeasured).map((m) => formatFraction(m.q)))
+      if (expected && !unmeasured) lengths.add(formatFraction(expected))
+      if (lengths.size > 1) {
+        const labels = [...new Set([
+          expectedMeter && expectedMeter.ok ? expectedMeter.label : null,
+          ...staffMeterList.map((m) => m.label),
+        ].filter(Boolean))]
         result.status = 'review'
         addIssue('STAFF_TIME_DIFFERS', 'review',
-          `不同谱表使用不同拍号（${startMeters.map((m) => m.label).join(' / ')}），不能用单一小节长度断言整体溢出或不满；需按谱表分别确认`)
+          `不同谱表使用不同拍号（${labels.join(' / ')}），不能用单一小节长度断言整体溢出或不满；需按谱表分别确认`)
       } else if (!expected) {
         result.status = 'review'
         addIssue('NO_TIME', 'review', '拍号只作用于指定谱表，尚未找到适用于整行的拍号')

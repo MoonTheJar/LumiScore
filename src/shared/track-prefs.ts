@@ -73,6 +73,38 @@ export function writeTrackPrefs(scoreName: string, prefs: TrackPrefs): void {
   }
 }
 
+export function clearTrackPrefs(scoreName: string): void {
+  writeTrackPrefs(scoreName, {})
+}
+
+/**
+ * 曲名被用户修改后，把旧曲名下的音色/音量/静音/自定义名迁到新曲名（新 key 已有值优先）。
+ * 返回目标曲名。用于跨页持久化键与用户可编辑标题解耦。
+ */
+export function migrateTrackPrefsName(oldName: string | null | undefined, newName: string): string {
+  const from = oldName?.trim()
+  const to = newName.trim() || 'score'
+  if (!from || from === to) return to
+  const oldPrefs = readTrackPrefs(from)
+  if (Object.keys(oldPrefs).length) {
+    const toPrefs = readTrackPrefs(to)
+    const merged: TrackPrefs = { ...oldPrefs }
+    for (const [k, v] of Object.entries(toPrefs)) merged[k] = { ...merged[k], ...v }
+    writeTrackPrefs(to, merged)
+    clearTrackPrefs(from)
+  }
+  return to
+}
+
+/** 读当前会话曲名（动态读取，避免用户改标题后仍写进 load 时缓存的旧 key） */
+export function currentScorePrefsName(): string {
+  try {
+    return (sessionStorage.getItem('lumiscore.name') ?? '').trim() || 'score'
+  } catch {
+    return 'score'
+  }
+}
+
 /** 合并写入单轨偏好；name 传空串 = 清除自定义名 */
 export function patchTrackPref(scoreName: string, channel: number, patch: Partial<TrackPref>): void {
   const all = readTrackPrefs(scoreName)

@@ -9,7 +9,9 @@ import { Gain, Limiter, getContext, getDestination, start as toneStart } from 't
 import { playbackEngine } from '../engine/playback/PlaybackEngine'
 import { setSoundfontInUseProvider } from './smplr-soundfont'
 import { createInstrument, gmProgramToInstrumentId, matchInstrumentName, resolveSoundfontName, type CreateInstrumentOptions, type InstrumentId, type InstrumentRuntime, type SoundSourceKind } from './instruments'
-import { patchTrackPref, readTrackPrefs, type TrackPref, type TrackSoundPref } from '../shared/track-prefs'
+import type { SoundLoadDetail } from './smplr-soundfont'
+import { migrateTrackPrefsName, patchTrackPref, readTrackPrefs, type TrackPref, type TrackSoundPref } from '../shared/track-prefs'
+import { SoundTaskRunner } from './sound-tasks'
 
 export type PlayerState = 'idle' | 'loading' | 'ready' | 'playing'
 
@@ -30,12 +32,24 @@ function prefToTarget(p: TrackSoundPref): SoundTarget {
   return { kind: 'auto' }
 }
 
-/** 每轨音色状态（供面板显示当前生效音源与下载进度） */
+/** 每轨音色状态（供面板显示当前生效音源与加载进度） */
 export interface TrackSoundState {
+  /** 当前实际正在发声的音源（后台加载期间保持原音色发声） */
   source: SoundSourceKind | 'loading'
-  /** 0-1 在线逐音下载进度；null = 无进行中的下载 */
+  /** 0-1 综合加载进度；null = 无进行中的加载 */
   progress: number | null
+  /** 用户选择的目标音色 */
   target: SoundTarget
+  /** 是否正在后台加载目标音色 */
+  loading?: boolean
+  /** 当前加载阶段（下载 / 解码 / 激活） */
+  phase?: SoundLoadDetail['phase'] | null
+  /** 当前阶段 0–1 进度 */
+  phaseRatio?: number | null
+  phaseLoaded?: number
+  phaseTotal?: number
+  /** 目标音色加载失败原因；null/undefined 表示正常（失败时保留原音色发声） */
+  error?: string | null
 }
 
 export interface MidiNote {
@@ -202,6 +216,11 @@ interface TrackRuntime {
   gain: Gain
   volume: number // 0-1.5（用户音量，100% 默认 = 1.0）
   muted: boolean
+  source?: SoundSourceKind
+}
+
+function safeDisposeRuntime(inst: InstrumentRuntime): void {
+  try { inst.dispose() } catch { /* noop */ }
 }
 
 export class ScorePlayer {
@@ -227,9 +246,13 @@ export class ScorePlayer {
   // 能把窗口内全部取消（Sampler 路径 source.stop(t<start) 天然取消）。
   private schedIdx: number[] = []
   private schedTimer: number | null = null
-  // 音色状态（每轨当前生效音源 / 在线下载进度 / 用户选择），面板订阅刷新
+  // 音色状态（每轨当前生效音源 / 加载进度 / 用户选择），面板订阅刷新
   private soundState = new Map<string, TrackSoundState>()
   private soundListeners = new Set<(trackIds: string[]) => void>()
+  /** 每轨独立的音色请求调度器（latest-wins；纯逻辑见 sound-tasks.ts） */
+  private soundRunner = new SoundTaskRunner()
+  /** 热替换退场的旧音色：先 releaseAll 让余音自然衰减，延迟 dispose 防咔哒声 */
+  private retired = new Map<InstrumentRuntime, number>()
   /** load/dispose 代数：热切换异步完成后校验，防止把旧结果接进新谱 */
   private loadGen = 0
   /** 音轨偏好键用的曲名（与工程包 / 第三页路径同口径的 sessionStorage 曲名） */
@@ -260,12 +283,17 @@ export class ScorePlayer {
     this.callbacks.onState(s)
   }
 
-  /** 加载 MIDI + 各轨音色（幂等）。onProgress 用于把音色加载并入界面加载弹窗 */
+  /**
+   * 加载 MIDI 并立即准备好可播放状态（非阻塞音色）：先为每轨装本地合成器兜底并
+   * setState('ready')，乐谱渲染/下一步不再干等在线音色下载与解码；在线音色/采样
+   * 在后台按每轨独立代数热替换，完成后通过 onTrackSound 通知面板与发声链。
+   */
   async load(bytes: Uint8Array, name?: string, onProgress?: (frac: number, label?: string) => void): Promise<void> {
     this.stop()
     this.loadGen++
     const gen = this.loadGen
     this.soundState.clear()
+    this.soundRunner.cancelAll()
     this.setState('loading')
     this.prefsName = name ?? sessionStorage.getItem('lumiscore.name') ?? 'score'
     const trackPrefs = readTrackPrefs(this.prefsName)
@@ -275,119 +303,138 @@ export class ScorePlayer {
       this.midi = parsed
       this.disposeTracks()
       if (!this.master) {
-        // 主链：各轨 Gain → master → Limiter → 输出。
-        // Limiter 兜住多轨叠加的瞬时峰值（爆音/削波），-1dB 阈值对听感几乎无损。
         this.limiter = new Limiter(-1)
         this.limiter.toDestination()
         this.master = new Gain(this.masterVol).connect(this.limiter)
       }
-      // 音量策略：每轨固定 100%（1.0），不做按轨数衰减（那会让总谱整体过小）。
-      // 多轨叠加的峰值交给主链 limiter 做「上限固定的动态调节」：
-      // 超过 -1dB 的瞬时按比例压缩，既不削波爆音，也不会把正常音量压得很小。
       const perTrackGain = 1.0
-      // 各轨音色（三级兜底链：在线竞速 → 钢琴采样 → 合成器）。
-      // 单轨任何环节失败都不能阻断整曲：createInstrument 自身永不抛错，
-      // 这里再用 allSettled 兜一层，失败轨用基础音色重建（可视化优先，播放必须可用）。
-      //
-      // 并发限制：20 轨总谱若全部同时去抢网络/解码，会把连接池打满、
-      // 进度条乱跳、CPU 尖峰导致播放断续。这里限制同时构建 4 轨，
-      // 其余排队，并按「已完成轨数」推进加载弹窗。
       const trackList = this.midi.tracks
-      const total = Math.max(1, trackList.length)
-      let doneCount = 0
-      const report = (): void => {
-        const frac = doneCount / total
-        onProgress?.(frac, `正在加载音色 ${doneCount}/${total}`)
-      }
-      report()
-      const built = await mapLimit(trackList, 4, async (tr) => {
-        // 音轨偏好（跨页/刷新/导入还原）：有保存的音色选择就按它建，否则自动兜底链
-        const pref = trackPrefs[`t${tr.channel}`]
-        const target: SoundTarget = pref?.sound ? prefToTarget(pref.sound) : { kind: 'auto' }
-        this.soundState.set(tr.id, { source: 'loading', progress: null, target })
-        const inst = await this.buildInstrument(tr, target)
-        if (gen !== this.loadGen) {
-          inst.dispose()
-          throw new DOMException('Stale player load', 'AbortError')
-        }
+      // 占位音色立即并行建好（纯本地 synth，零网络/零采样解码）
+      const placeholders = await Promise.all(trackList.map(async (tr) => {
+        const inst = await createInstrument(tr.instrumentId, null, { force: 'synth' })
         const gain = new Gain(perTrackGain).connect(this.master!)
         safeConnectOutput(inst, gain)
-        doneCount++
-        report()
         return { tr, inst, gain }
-      })
-      const rts = await Promise.all(
-        built.map(async (r, i) => {
-          if (gen !== this.loadGen) return null
-          if (r.status === 'fulfilled') return r.value
-          console.warn('[播放] 音轨音色初始化失败，使用基础音色：', r.reason)
-          const tr = this.midi!.tracks[i]!
-          const inst = await createInstrument('piano', null)
-          const gain = new Gain(perTrackGain).connect(this.master!)
-          safeConnectOutput(inst, gain)
-          return { tr, inst, gain }
-        }),
-      )
+      }))
       if (gen !== this.loadGen) {
-        // 期间被新 load/dispose 打断：释放刚建好的音色，避免残留占用
-        for (const runtime of rts) {
-          if (!runtime) continue
-          try { runtime.inst.dispose(); runtime.gain.dispose() } catch { /* noop */ }
-        }
+        for (const p of placeholders) { safeDisposeRuntime(p.inst); try { p.gain.dispose() } catch { /* noop */ } }
         return
       }
-      const liveTracks = rts.filter((runtime): runtime is NonNullable<typeof runtime> => runtime !== null)
-      for (const { tr, inst, gain } of liveTracks) {
-        this.trackMap.set(tr.id, { inst, gain, volume: 1.0, muted: false })
-      }
-      // 应用保存的每轨音量/静音（直接写值，加载期不需要平滑过渡）
-      for (const { tr } of liveTracks) {
+      for (const { tr, inst, gain } of placeholders) {
         const pref: TrackPref | undefined = trackPrefs[`t${tr.channel}`]
-        const rt = this.trackMap.get(tr.id)
-        if (!pref || !rt) continue
-        if (pref.volume !== undefined) rt.volume = Math.max(0, Math.min(1.5, pref.volume))
-        if (pref.muted !== undefined) rt.muted = pref.muted
+        const rt: TrackRuntime = { inst, gain, volume: 1.0, muted: false, source: 'synth' }
+        if (pref?.volume !== undefined) rt.volume = Math.max(0, Math.min(1.5, pref.volume))
+        if (pref?.muted !== undefined) rt.muted = pref.muted
         rt.gain.gain.value = rt.muted ? 0 : rt.volume
+        this.trackMap.set(tr.id, rt)
+        const target: SoundTarget = pref?.sound ? prefToTarget(pref.sound) : { kind: 'auto' }
+        this.soundState.set(tr.id, { source: 'synth', progress: target.kind === 'synth' ? null : 0, target, loading: target.kind !== 'synth', phase: target.kind === 'synth' ? null : 'download', phaseRatio: 0 })
       }
       this.offset = 0
       this.ended = false
       playbackEngine.setDuration(this.midi.duration)
-      playbackEngine.stop() // MusicTime = 0，非播放态（播放头随新谱归零）
+      playbackEngine.stop()
       this.setState('ready')
+      onProgress?.(1, '')
+
+      // 后台异步构建目标音色：同 sfName 底层共享同一个下载/解码任务，不阻塞 ready。
+      // 限制 4 个外部流程并发推进，避免多轨同时读 IndexedDB/解析文本尖峰。
+      void mapLimit(trackList, 4, async (tr) => {
+        if (gen !== this.loadGen) return
+        const target = this.soundState.get(tr.id)?.target ?? { kind: 'auto' as const }
+        if (target.kind === 'synth') {
+          // 占位本身就是 synth，直接标记已生效
+          this.soundState.set(tr.id, { source: 'synth', progress: null, target, loading: false, phase: null, phaseRatio: null, error: null })
+          this.emitSound([tr.id])
+          return
+        }
+        await this.runSoundTask(tr, target, gen, false)
+      })
     } catch (e) {
       if (gen === this.loadGen) this.setState('idle')
       throw e
     }
   }
 
-  /** 按目标构建一轨音色（三级兜底链），过程进度/落点写 soundState 并广播 */
-  private async buildInstrument(tr: MidiTrack, target: SoundTarget): Promise<InstrumentRuntime> {
-    const gen = this.loadGen
-    const setState = (patch: Partial<TrackSoundState>): void => {
-      if (gen !== this.loadGen) return
-      const cur = this.soundState.get(tr.id)
-      if (!cur) return
-      Object.assign(cur, patch)
-      this.emitSound([tr.id])
-    }
-    setState({ source: 'loading', progress: null, target })
-    const opts: CreateInstrumentOptions = {
-      onProgress: (l, t) => setState({ progress: t > 0 ? Math.min(1, l / t) : null }),
-      onSource: (src) => setState({ source: src, progress: null }),
-    }
-    if (target.kind === 'pianoSample') opts.force = 'pianoSample'
-    else if (target.kind === 'synth') opts.force = 'synth'
-    else if (target.kind === 'online') opts.force = 'online'
-    const sfName = target.kind === 'online' ? target.sfName : target.kind === 'auto' ? tr.sfName : null
-    const inst = await createInstrument(tr.instrumentId, sfName, opts)
-    if (gen !== this.loadGen) {
-      inst.dispose()
-      throw new DOMException('Stale instrument load', 'AbortError')
-    }
-    return inst
+  /** 当前谱面动态偏好键：用户改过曲名时把旧曲名偏好迁到新曲名，避免跨页/刷新后“音色丢失”。 */
+  private effectivePrefsName(): string {
+    try {
+      const ssName = sessionStorage.getItem('lumiscore.name')?.trim()
+      if (ssName && ssName !== this.prefsName) this.prefsName = migrateTrackPrefsName(this.prefsName, ssName)
+    } catch { /* noop */ }
+    return this.prefsName
   }
 
-  /** 读取每轨音色状态（当前生效音源 / 下载进度 / 用户选择） */
+  private retireRuntime(inst: InstrumentRuntime): void {
+    try { inst.releaseAll() } catch { /* noop */ }
+    const timer = window.setTimeout(() => {
+      this.retired.delete(inst)
+      safeDisposeRuntime(inst)
+    }, 1600)
+    this.retired.set(inst, timer)
+  }
+
+  /** 构建一轨目标音色（纯构建，不做热替换决策） */
+  private async buildInstrumentDetailed(
+    tr: MidiTrack,
+    target: SoundTarget,
+    onDetail: (d: SoundLoadDetail) => void,
+  ): Promise<{ inst: InstrumentRuntime; source: SoundSourceKind }> {
+    let source: SoundSourceKind = 'synth'
+    const buildOpts: CreateInstrumentOptions = {
+      onDetail,
+      onSource: (src: SoundSourceKind) => { source = src },
+    }
+    if (target.kind === 'pianoSample' || target.kind === 'synth' || target.kind === 'online') buildOpts.force = target.kind
+    const sfName = target.kind === 'online' ? target.sfName : target.kind === 'auto' ? tr.sfName : null
+    const inst = await createInstrument(tr.instrumentId, sfName, buildOpts)
+    return { inst, source }
+  }
+
+  /** 单轨音色任务（latest-wins）：成功原子热替换，失败保留当前发声音色并记录原因 */
+  private runSoundTask(tr: MidiTrack, target: SoundTarget, gen: number, persist: boolean): Promise<void> {
+    if (persist) {
+      const name = this.effectivePrefsName()
+      patchTrackPref(name, tr.channel, { sound: targetToPref(target) })
+    }
+    const prev = this.soundState.get(tr.id)
+    return this.soundRunner.run<InstrumentRuntime, { target: SoundTarget; source: SoundSourceKind | 'loading' }>({
+      key: tr.id,
+      meta: { target, source: prev?.source ?? 'synth' },
+      initialPhase: target.kind === 'synth' ? null : 'download',
+      isAlive: () => this.loadGen === gen && this.trackMap.has(tr.id),
+      onUpdate: (st) => {
+        this.soundState.set(tr.id, {
+          source: st.meta.source,
+          target: st.meta.target,
+          loading: st.loading,
+          progress: st.progress,
+          phase: st.phase ?? null,
+          phaseRatio: st.phaseRatio ?? null,
+          phaseLoaded: st.phaseLoaded ?? 0,
+          phaseTotal: st.phaseTotal ?? 0,
+          error: st.error ?? null,
+        })
+        this.emitSound([tr.id])
+      },
+      build: async (_isCurrent, onDetail) => {
+        const { inst, source } = await this.buildInstrumentDetailed(tr, target, onDetail)
+        return { value: inst, meta: { target, source } }
+      },
+      commit: (inst) => {
+        const rt = this.trackMap.get(tr.id)
+        if (!rt) return false
+        safeConnectOutput(inst, rt.gain)
+        this.retireRuntime(rt.inst)
+        this.trackMap.set(tr.id, { inst, gain: rt.gain, volume: rt.volume, muted: rt.muted })
+        return true
+      },
+      releaseOld: () => undefined, // 旧实例已在 commit 中 retireRuntime
+      dispose: safeDisposeRuntime,
+    })
+  }
+
+  /** 读取每轨音色状态（当前实际发声音源 / 加载进度 / 用户目标 / 错误） */
   getTrackSoundState(trackId: string): TrackSoundState | null {
     return this.soundState.get(trackId) ?? null
   }
@@ -405,8 +452,8 @@ export class ScorePlayer {
   }
 
   /**
-   * 手动切换一组轨的音色（音轨面板下拉）：热替换 inst，gain/音量/静音保留，
-   * 播放中可切换（调度读 trackMap，替换是同步原子）。失败自动走兜底链。
+   * 手动切换一组轨的音色：立即持久化目标并把面板置为加载态，后台就绪后热替换
+   * （gain/音量/静音保留，播放中可切）；同一轨多次切换只认最后一次，失败保留原音色并提示。
    */
   setTrackSound(trackIds: string[], target: SoundTarget): void {
     if (!this.midi) return
@@ -414,22 +461,14 @@ export class ScorePlayer {
     for (const id of trackIds) {
       const tr = this.midi.tracks.find((t) => t.id === id)
       if (!tr) continue
-      patchTrackPref(this.prefsName, tr.channel, { sound: targetToPref(target) })
-      void (async () => {
-        try {
-          const inst = await this.buildInstrument(tr, target)
-          if (gen !== this.loadGen) { try { inst.dispose() } catch { /* noop */ } return }
-          const old = this.trackMap.get(tr.id)
-          if (!old) { try { inst.dispose() } catch { /* noop */ } return }
-          safeConnectOutput(inst, old.gain)
-          try { old.inst.dispose() } catch { /* noop */ }
-          this.trackMap.set(tr.id, { inst, gain: old.gain, volume: old.volume, muted: old.muted })
-          this.emitSound([tr.id])
-        } catch (err) {
-          console.warn('[播放] 手动切换音色失败：', err)
-        }
-      })()
+      void this.runSoundTask(tr, target, gen, true)
     }
+  }
+
+  /** 失败后按当前目标重试该轨音色 */
+  retryTrackSound(trackId: string): void {
+    const target = this.soundState.get(trackId)?.target
+    if (target) this.setTrackSound([trackId], target)
   }
 
   /** 主音量（0-1.5，100% 默认），播放条音量滑杆。上限由主链 limiter 固定 */
@@ -445,7 +484,7 @@ export class ScorePlayer {
     tr.volume = Math.max(0, Math.min(1.5, v))
     if (!tr.muted) tr.gain.gain.rampTo(tr.volume, 0.05)
     const midi = this.midi?.tracks.find((t) => t.id === trackId)
-    if (midi) patchTrackPref(this.prefsName, midi.channel, { volume: tr.volume })
+    if (midi) patchTrackPref(this.effectivePrefsName(), midi.channel, { volume: tr.volume })
   }
 
   /** 读取每轨当前音量（0-1.5；不存在返回默认 1.0），供音量滑杆回显 */
@@ -460,7 +499,7 @@ export class ScorePlayer {
     tr.muted = muted
     tr.gain.gain.rampTo(muted ? 0 : tr.volume, 0.05)
     const midi = this.midi?.tracks.find((t) => t.id === trackId)
-    if (midi) patchTrackPref(this.prefsName, midi.channel, { muted })
+    if (midi) patchTrackPref(this.effectivePrefsName(), midi.channel, { muted })
   }
 
   /** 读取每轨静音状态（面板回显以播放器真实状态为准，换谱后不再脱节） */
@@ -608,6 +647,9 @@ export class ScorePlayer {
   }
 
   private disposeTracks(): void {
+    for (const timer of this.retired.values()) window.clearTimeout(timer)
+    for (const inst of this.retired.keys()) safeDisposeRuntime(inst)
+    this.retired.clear()
     for (const tr of this.trackMap.values()) {
       try { tr.inst.dispose(); tr.gain.dispose() } catch { /* noop */ }
     }
@@ -637,6 +679,7 @@ export class ScorePlayer {
   dispose(): void {
     this.playGeneration++
     this.loadGen++
+    this.soundRunner.cancelAll()
     this.stopSchedTimer()
     playbackEngine.stop()
     this.releaseAll()

@@ -93,7 +93,7 @@ initUiMode()
 const FEEDBACK_URL = 'https://b23.tv/uG8sv2m'
 // 开源仓库
 const GITHUB_URL = 'https://github.com/MoonTheJar/LumiScore'
-const APP_VERSION = 'v0.1.9'
+const APP_VERSION = 'v0.2.0'
 
 export type ShellStep = 1 | 2 | 3 | 4 | 5
 
@@ -362,19 +362,7 @@ function playCtlLabel(): string {
   return getLocale() === 'en' ? 'Playback' : '播控'
 }
 
-/** 同上：音轨分组标题优先复用现有 key，缺省用局部文案。 */
-function tracksGroupLabel(): string {
-  const raw = t('topbar.tracks')
-  return raw === 'topbar.tracks' ? (getLocale() === 'en' ? 'Tracks' : '音轨') : raw
-}
 
-/** 播控面板内的小标题；新 key 缺失时不暴露 key 原文。 */
-function playbackSectionLabel(): string {
-  const key = 'playback.section'
-  const raw = t(key)
-  if (raw !== key) return raw
-  return getLocale() === 'en' ? 'Playback settings' : '播放设置'
-}
 
 /** 下拉顶部的浮窗入口；后续补 key 时无需再改结构。 */
 function floatPanelLabel(): string {
@@ -1071,12 +1059,12 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   toolsDrop.hidden = true
   toolsMenu.append(toolsBtn, toolsDrop)
 
-  // 播控 ▾（仅 2D / 连线 / 3D 播放页传入）：播放源、跳转步长 + 音轨分组。
+  // 播控 ▾（仅 2D / 连线 / 3D 播放页传入）：与第五页工具一致的顶按钮分类——
+  // ① 音色（原音轨面板） ② 混音器（预留入口，留白） ③ 播放设置（播放源/跳转步长）。
   let tracksMenu: HTMLElement | null = null
   let tracksBtn: HTMLButtonElement | null = null
   let tracksDrop: HTMLElement | null = null
   let playbackPrefs: HTMLElement | null = null
-  let tracksGroupTitle: HTMLElement | null = null
   if (opts.tracks) {
     tracksMenu = el('div', 'sh-menu')
     tracksBtn = iconBtn(SVG.tracks, 'topbar.playback')
@@ -1084,16 +1072,65 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     tracksBtn.setAttribute('aria-expanded', 'false')
     tracksDrop = el('div', 'sh-dropdown sh-dropdown--playback')
     tracksDrop.hidden = true
-    playbackPrefs = el('div', 'sh-playback-prefs')
-    const tracksGroup = el('section', 'sh-playback-group')
-    tracksGroupTitle = el('div', 'sh-playback-group__title')
+
+    const tabBar = el('div', 'sh-playback-tabs')
+    tabBar.setAttribute('role', 'tablist')
+    tabBar.setAttribute('aria-label', playCtlLabel())
+    const panels = el('div', 'sh-playback-panels')
+
+    const soundPanel = el('section', 'sh-playback-panel')
+    soundPanel.dataset.playbackPanel = 'sound'
+    soundPanel.setAttribute('role', 'tabpanel')
     const tracksBody = el('div', 'sh-playback-group__body')
     tracksBody.append(opts.tracks)
-    tracksGroup.append(tracksGroupTitle, tracksBody)
-    tracksDrop.append(playbackPrefs, el('div', 'sh-dd-sep'), tracksGroup)
+    soundPanel.append(tracksBody)
+
+    const mixerPanel = el('section', 'sh-playback-panel sh-playback-panel--mixer')
+    mixerPanel.dataset.playbackPanel = 'mixer'
+    mixerPanel.setAttribute('role', 'tabpanel')
+    mixerPanel.hidden = true
+    const emptyMixer = el('div', 'sh-playback-empty', t('playback.mixer.empty'))
+    emptyMixer.dataset.i18n = 'playback.mixer.empty'
+    mixerPanel.append(emptyMixer)
+
+    playbackPrefs = el('div', 'sh-playback-prefs sh-playback-panel')
+    playbackPrefs.dataset.playbackPanel = 'settings'
+    playbackPrefs.setAttribute('role', 'tabpanel')
+    playbackPrefs.hidden = true
+
+    const tabDefs: Array<{ id: 'sound' | 'mixer' | 'settings'; key: string; panel: HTMLElement }> = [
+      { id: 'sound', key: 'playback.tab.sound', panel: soundPanel },
+      { id: 'mixer', key: 'playback.tab.mixer', panel: mixerPanel },
+      { id: 'settings', key: 'playback.tab.settings', panel: playbackPrefs },
+    ]
+    const tabBtns: HTMLButtonElement[] = []
+    const applyTab = (id: 'sound' | 'mixer' | 'settings'): void => {
+      for (const b of tabBtns) {
+        const on = b.dataset.playbackTab === id
+        b.classList.toggle('sh-playback-tab--on', on)
+        b.setAttribute('aria-selected', on ? 'true' : 'false')
+      }
+      for (const d of tabDefs) d.panel.hidden = d.id !== id
+    }
+    for (const d of tabDefs) {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'sh-playback-tab'
+      b.dataset.playbackTab = d.id
+      b.dataset.i18n = d.key
+      b.setAttribute('role', 'tab')
+      b.textContent = t(d.key)
+      b.addEventListener('click', (e) => {
+        e.stopPropagation()
+        applyTab(d.id)
+      })
+      tabBtns.push(b)
+      tabBar.append(b)
+    }
+    panels.append(soundPanel, mixerPanel, playbackPrefs)
+    tracksDrop.append(tabBar, panels)
     tracksMenu.append(tracksBtn, tracksDrop)
-    // 首次渲染（包括开机恢复为悬浮/侧栏）前先把静态标题填好。
-    tracksGroupTitle.textContent = tracksGroupLabel()
+    applyTab('sound')
   }
 
   // 画面比例 ▾（仅 3D 页传入：裁剪辅助虚线 + 置黑）
@@ -1193,6 +1230,23 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   )
   document.body.append(topbar)
   document.documentElement.dataset.topbar = 'expanded'
+  // 各页 main 顶层装配完成后会调用 __lumiReady()；包一层主动通知 hash 外壳
+  // 撤掉启动遮罩，避免只依赖外层 load/轮询在宿主换帧时失效。
+  const asmWindow = window as unknown as { __lumiReady?: () => void }
+  const reportAssembled = asmWindow.__lumiReady
+  const stepMatch = /\/(?:pages|src)\/([a-z0-9]+)\/index\.html/i.exec(location.pathname)
+  const pageStep = stepMatch?.[1]
+  asmWindow.__lumiReady = (): void => {
+    reportAssembled?.()
+    if (window.parent && window.parent !== window) {
+      try {
+        // 外层可能在 bilibili.com，而应用 iframe 在 bilibilitoy.com：targetOrigin
+        // 不能填内层自己的 origin，否则浏览器会丢弃消息。这里只发送非敏感的
+        // “某步骤已就绪”状态；外层仍校验 source === 当前 iframe。
+        window.parent.postMessage({ lumiscore: 'ready', ready: true, step: pageStep }, '*')
+      } catch { /* 独立打开或 file:// 下忽略 */ }
+    }
+  }
 
   // ── 浮层定位 ────────────────────────────────────────────────
   // 竖屏第二行与超宽屏侧栏的功能区都是滚动容器，absolute 下拉会被裁剪，
@@ -1815,7 +1869,6 @@ export function mountShell(opts: ShellOptions): ShellHandle {
   function renderPlaybackPrefs(): void {
     if (!playbackPrefs) return
     playbackPrefs.textContent = ''
-    playbackPrefs.append(el('div', 'sh-playback-group__title', playbackSectionLabel()))
 
     const useOrig = readPref('lumiscore.playOriginal') === '1'
     const sourceRow = el('div', 'sh-dd-audio sh-playback-audio')
@@ -2666,10 +2719,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       e.stopPropagation()
       // 设置/播控每次打开重建对应偏好区，确保外部改动与当前语言已同步。
       if (btn === setBtn) renderSettings()
-      if (btn === tracksBtn) {
-        renderPlaybackPrefs()
-        if (tracksGroupTitle) tracksGroupTitle.textContent = tracksGroupLabel()
-      }
+      if (btn === tracksBtn) renderPlaybackPrefs()
       if (!drop.hidden) {
         shutDrop(drop, btn)
         btn.setAttribute('aria-expanded', 'false')
@@ -3116,7 +3166,7 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     renderTools()
     renderSettings()
     renderPlaybackPrefs()
-    if (tracksGroupTitle) tracksGroupTitle.textContent = tracksGroupLabel()
+    if (tracksDrop) applyI18n(tracksDrop)
     refreshDropFloatEntries()
     for (const d of dockItems) {
       if (dock.formOf(d.id) === 'side') {

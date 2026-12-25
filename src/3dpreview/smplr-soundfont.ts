@@ -4,8 +4,8 @@
 // 运行时不再另开直连镜像的下载路径。已下载整包从 IndexedDB 激活到内存，
 // smplr 只消费缓存文本；整体超时或失败 → 上层兜底链（钢琴采样 / 合成器）。
 import { getContext } from 'tone'
-import { Soundfont, getSoundfontNames } from 'smplr'
-import { getStored, registerCategory, requestResource } from '../shared/resource-manager'
+import { Instrument, getSoundfontNames, soundfontToPreset, type SmplrPreset } from 'smplr'
+import { getState, getStored, registerCategory, requestResource, subscribe as subscribeRes } from '../shared/resource-manager'
 import { SOUND_BASES, wholeUrl } from '../shared/soundfont-urls'
 import { getAutoPoll, getDownloadMirror } from '../shared/audio-prefs'
 import { t } from '../shell/i18n'
@@ -40,15 +40,7 @@ export function setSoundfontInUseProvider(fn: ((sfName: string) => boolean) | nu
   inUseProvider = fn
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`音色加载超时(${ms}ms): ${label}`)), ms)
-    }),
-  ]).finally(() => clearTimeout(timer))
-}
+
 
 // ── 镜像轮询：整包 .js 文本下载（资源管理器 download 驱动共用） ──────
 function rewriteToBase(urlPath: string, base: string): string {
@@ -92,32 +84,7 @@ async function fetchTextMirrors(urlPath: string, onProgress?: (p: number) => voi
   }
   throw lastErr ?? new Error('所有音色镜像不可用')
 }
-// Response body 只能消费一次：缓存解析后的文本，同音色多轨并发共享
-const textCache = new Map<string, Promise<string>>()
-/** 下载字节数（统计用：文本按 UTF-16 估算） */
-const textBytes = new Map<string, number>()
-function cachedText(urlPath: string): Promise<string> {
-  let p = textCache.get(urlPath)
-  if (!p) {
-    p = fetchTextMirrors(urlPath).then((text) => {
-      textBytes.set(urlPath, text.length * 2)
-      return text
-    })
-    textCache.set(urlPath, p)
-    p.catch(() => { textCache.delete(urlPath); textBytes.delete(urlPath) })
-  }
-  return p
-}
 
-/** 注入给 smplr 的存储：每次返回独立 body 的 Response，可被多乐器并发消费 */
-const mirrorStorage = {
-  fetch(url: string): Promise<Response> {
-    if (!/^https?:\/\//.test(url)) return fetch(url)
-    return cachedText(url).then(
-      (text) => new Response(text, { status: 200, headers: { 'Content-Type': 'text/javascript' } }),
-    )
-  },
-}
 
 // ── GM 程序号（0-127）→ midi-js-soundfonts 音色名 ─────────────────
 export const GM_PROGRAM_NAMES = [
@@ -246,61 +213,310 @@ export function resolveSoundfontName(program: number | null | undefined, family:
   return null
 }
 
-// ── 在线方案 A：smplr 整包 ─────────────────────────────────────
-function loadWhole(sfName: string): Promise<InstrumentRuntime> {
+// ── 在线方案 A：smplr 整包（带跨轨/跨页解码缓存 + 分阶段进度） ──────────
+/** 音色加载阶段明细：download=网络下载（未下载时），decode=采样解码/缓存重建，activate=挂接发声实例 */
+export interface SoundLoadDetail {
+  phase: 'download' | 'decode' | 'activate'
+  /** 当前阶段 0–1 */
+  ratio: number
+  loaded: number
+  total: number
+  cached: boolean
+}
+
+interface PcmPack {
+  sampleRate: number
+  notes: Map<string, Float32Array<ArrayBufferLike>[]>
+  bytes: number
+}
+interface SharedPcmCache {
+  packs: Map<string, PcmPack>
+  totalBytes: number
+}
+
+/** 本页 AudioBuffer 缓存：同一 iframe 内多轨/反复切换同音色零解码复用 */
+const audioBufferCache = new Map<string, Map<string, AudioBuffer>>()
+/** 本地窗口兜底缓存（跨源外层不可写时仍在本页内共享） */
+const localPcmCache: SharedPcmCache = { packs: new Map(), totalBytes: 0 }
+const SHARED_PCM_KEY = '__lumiSfPcmSharedV1__'
+/** PCM 共享上限（约 256MB，LRU 淘汰最久未使用的乐器） */
+const PCM_LIMIT_BYTES = 256 * 1024 * 1024
+
+function sharedPcmCache(): SharedPcmCache {
+  try {
+    const w = (window.top ?? window) as unknown as Record<string, unknown>
+    void w.document // 触发跨源安全检查：不可访问会抛 SecurityError
+    let c = w[SHARED_PCM_KEY] as SharedPcmCache | undefined
+    if (!c || !(c.packs instanceof Map)) {
+      c = { packs: new Map(), totalBytes: 0 }
+      w[SHARED_PCM_KEY] = c
+    }
+    return c
+  } catch {
+    return localPcmCache
+  }
+}
+
+function touchSharedPack(cache: SharedPcmCache, sfName: string, pack: PcmPack): void {
+  if (cache.packs.has(sfName)) cache.packs.delete(sfName)
+  cache.packs.set(sfName, pack)
+}
+
+function saveSharedPack(cache: SharedPcmCache, sfName: string, pack: PcmPack): void {
+  const prev = cache.packs.get(sfName)
+  if (prev) cache.totalBytes = Math.max(0, cache.totalBytes - prev.bytes)
+  cache.packs.delete(sfName)
+  cache.packs.set(sfName, pack)
+  cache.totalBytes += pack.bytes
+  // LRU 淘汰：保留刚写入的当前音色，其余按最久未使用顺序释放
+  for (const key of [...cache.packs.keys()]) {
+    if (cache.totalBytes <= PCM_LIMIT_BYTES) break
+    if (key === sfName) continue
+    const old = cache.packs.get(key)
+    if (!old) continue
+    cache.packs.delete(key)
+    cache.totalBytes = Math.max(0, cache.totalBytes - old.bytes)
+  }
+}
+
+function dropCachedSoundfont(sfName: string): void {
+  audioBufferCache.delete(sfName)
+  soundfontPresetCache.delete(sfName)
+  for (const cache of new Set([localPcmCache, sharedPcmCache()])) {
+    const pack = cache.packs.get(sfName)
+    if (pack) {
+      cache.packs.delete(sfName)
+      cache.totalBytes = Math.max(0, cache.totalBytes - pack.bytes)
+    }
+  }
+}
+
+function midiJsToJson(source: string): Record<string, string> {
+  const header = source.indexOf('MIDI.Soundfont.')
+  if (header < 0) throw new Error('Invalid MIDI.js Soundfont format')
+  const start = source.indexOf('=', header) + 2
+  const end = source.lastIndexOf(',')
+  return JSON.parse(source.slice(start, end) + '}') as Record<string, string>
+}
+function removeBase64Prefix(s: string): string {
+  return s.slice(s.indexOf(',') + 1)
+}
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const bin = atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  return bytes.buffer
+}
+
+async function mapPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const i = next++
+      if (i >= items.length) return
+      await fn(items[i]!)
+    }
+  })
+  await Promise.all(workers)
+}
+
+/** 从 PCM 共享缓存重建本页 AudioBuffer（跨 iframe 切页后无需再 decodeAudioData） */
+function rebuildFromPcm(ctx: BaseAudioContext, pack: PcmPack): Map<string, AudioBuffer> {
+  const out = new Map<string, AudioBuffer>()
+  for (const [name, chans] of pack.notes) {
+    if (!chans.length || !chans[0]!.length) continue
+    const buf = ctx.createBuffer(chans.length, chans[0]!.length, pack.sampleRate)
+    for (let ch = 0; ch < chans.length; ch++) buf.copyToChannel(chans[ch]! as Float32Array<ArrayBuffer>, ch)
+    out.set(name, buf)
+  }
+  return out
+}
+
+function packFromBuffers(buffers: Map<string, AudioBuffer>): PcmPack {
+  const notes = new Map<string, Float32Array<ArrayBufferLike>[]>()
+  let bytes = 0
+  let sampleRate = 44100
+  for (const [name, buf] of buffers) {
+    sampleRate = buf.sampleRate || sampleRate
+    const chans: Float32Array<ArrayBufferLike>[] = []
+    for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+      const data = buf.getChannelData(ch)
+      chans.push(data)
+      bytes += data.byteLength
+    }
+    notes.set(name, chans)
+  }
+  return { sampleRate, notes, bytes }
+}
+
+function presetSampleNames(preset: SmplrPreset): string[] {
+  const names = new Set<string>()
+  for (const g of preset.groups) for (const r of g.regions) names.add(r.sample)
+  return [...names]
+}
+
+/** 共享解码任务：同一 sfName 并发请求只下载/解码一次，各调用方分别收到进度回调 */
+interface DecodeJob {
+  promise: Promise<{ preset: SmplrPreset; buffers: Map<string, AudioBuffer> }>
+  listeners: Set<(d: SoundLoadDetail) => void>
+}
+const decodeJobs = new Map<string, DecodeJob>()
+
+async function ensureSoundfontText(sfName: string, notify: (d: SoundLoadDetail) => void): Promise<string> {
+  const pre = await getStored(sfName).catch(() => undefined)
+  if (typeof pre === 'string' && pre) return pre
+  // 未下载：统一走资源管理器，保证下载进度/落盘/登记同口径；已在下载的会共享进度与完成 Promise
+  let lastRatio = -1
+  const unsub = subscribeRes(() => {
+    const st = getState(sfName)
+    if (!st) return
+    if (st.status === 'downloading') {
+      const r = Math.max(0, Math.min(1, st.progress / 100))
+      if (r !== lastRatio) { lastRatio = r; notify({ phase: 'download', ratio: r, loaded: Math.round(r * 100), total: 100, cached: false }) }
+    } else if (st.status === 'queued') {
+      notify({ phase: 'download', ratio: 0, loaded: 0, total: 100, cached: false })
+    }
+  })
+  try {
+    const st = await requestResource(sfName)
+    if (st.status !== 'done') throw new Error(st.error || `音色下载未完成（${st.status}）`)
+  } finally {
+    unsub()
+  }
+  const stored = await getStored(sfName).catch(() => undefined)
+  if (typeof stored === 'string' && stored) return stored
+  throw new Error(`音色下载后不可读：${sfName}`)
+}
+
+function loadDecodedPack(
+  ctx: BaseAudioContext,
+  sfName: string,
+  onDetail?: (d: SoundLoadDetail) => void,
+): Promise<{ preset: SmplrPreset; buffers: Map<string, AudioBuffer> }> {
+  const cachedBufs = audioBufferCache.get(sfName)
+  const cachedPreset = soundfontPresetCache.get(sfName)
+  if (cachedBufs && cachedBufs.size > 0 && cachedPreset) {
+    // 命中本页解码缓存：下一微任务回调完成，保持异步语义一致
+    queueMicrotask(() => onDetail?.({ phase: 'activate', ratio: 1, loaded: 1, total: 1, cached: true }))
+    return Promise.resolve({ preset: cachedPreset, buffers: cachedBufs })
+  }
+  const existing = decodeJobs.get(sfName)
+  if (existing) {
+    if (onDetail) {
+      existing.listeners.add(onDetail)
+      existing.promise.then(
+        () => existing.listeners.delete(onDetail!),
+        () => existing.listeners.delete(onDetail!),
+      )
+    }
+    return existing.promise
+  }
+
+  const job: DecodeJob = {
+    listeners: new Set(onDetail ? [onDetail] : []),
+    promise: Promise.resolve(null as unknown as { preset: SmplrPreset; buffers: Map<string, AudioBuffer> }),
+  }
+  const notify = (d: SoundLoadDetail): void => {
+    for (const fn of job.listeners) {
+      try { fn(d) } catch { /* 单个面板回调异常不影响加载 */ }
+    }
+  }
+  job.promise = (async () => {
+    const shared = sharedPcmCache()
+    // 先查跨页共享 PCM：有就直接重建 AudioBuffer，完全跳过读几 MB 文本和 decodeAudioData
+    const hitPcm = shared.packs.get(sfName) ?? localPcmCache.packs.get(sfName)
+    if (hitPcm && hitPcm.notes.size > 0) {
+      const total = Math.max(1, hitPcm.notes.size)
+      notify({ phase: 'decode', ratio: 0.5, loaded: Math.floor(total / 2), total, cached: true })
+      const buffers = rebuildFromPcm(ctx, hitPcm)
+      touchSharedPack(shared, sfName, hitPcm)
+      if (buffers.size > 0) {
+        const preset = soundfontToPreset([...hitPcm.notes.keys()])
+        audioBufferCache.set(sfName, buffers)
+        soundfontPresetCache.set(sfName, preset)
+        notify({ phase: 'activate', ratio: 1, loaded: total, total, cached: true })
+        return { preset, buffers }
+      }
+    }
+
+    const source = await ensureSoundfontText(sfName, notify)
+    const json = midiJsToJson(source)
+    const preset = soundfontToPreset(Object.keys(json))
+    const names = presetSampleNames(preset)
+    const total = Math.max(1, names.length)
+    const buffers = new Map<string, AudioBuffer>()
+    let loaded = 0
+    notify({ phase: 'decode', ratio: 0, loaded: 0, total, cached: false })
+    await mapPool(names, 6, async (name) => {
+      const data = json[name]
+      if (!data) { loaded++; return }
+      try {
+        const buf = await ctx.decodeAudioData(base64ToArrayBuffer(removeBase64Prefix(data)))
+        buffers.set(name, buf)
+      } catch { /* 单个坏采样不拖死整个音色，smplr 会按可用采样发音 */ }
+      loaded++
+      notify({ phase: 'decode', ratio: loaded / total, loaded, total, cached: false })
+    })
+    if (buffers.size === 0) throw new Error(`音色没有可用采样：${sfName}`)
+    audioBufferCache.set(sfName, buffers)
+    soundfontPresetCache.set(sfName, preset)
+    const pack = packFromBuffers(buffers)
+    saveSharedPack(shared, sfName, pack)
+    notify({ phase: 'activate', ratio: 1, loaded: total, total, cached: true })
+    return { preset, buffers }
+  })().finally(() => {
+    decodeJobs.delete(sfName)
+  })
+  decodeJobs.set(sfName, job)
+  return job.promise
+}
+const soundfontPresetCache = new Map<string, SmplrPreset>()
+
+/** 用官方 Instrument 插件接口挂接预解码的 buffers；每个实例仍有独立的输出、调度器与 gain */
+const CachedSoundfont = Instrument<{ preset: SmplrPreset; buffers: Map<string, AudioBuffer> }>(
+  (_ctx, options, smplr) => smplr.loadInstrument(options.preset, options.buffers),
+)
+
+function loadWhole(sfName: string, onDetail?: (d: SoundLoadDetail) => void): Promise<InstrumentRuntime> {
   const ctx = getContext().rawContext as AudioContext
   const bus = ctx.createGain()
-  // extraGain 曾设为 5：FluidR3 采样本身已接近满刻度，再乘 5 后多轨叠加必然
-  // 削波爆音（甚至触发浏览器输出限幅的「噗」声）。这里保持原电平，
-  // bus 压到 0.8 留少量 headroom，整体响度由 player 侧 limiter 统一兜底。
   bus.gain.value = 0.8
-  const sf = Soundfont(ctx, {
-    kit: 'FluidR3_GM',
-    instrument: sfName,
-    storage: mirrorStorage,
-    destination: bus,
-    extraGain: 1,
-  })
-  return sf.ready.then(() => ({
-    triggerAttackRelease: (note, duration, time, velocity) => {
-      sf.start({ note, duration, time, velocity: Math.max(1, Math.round(velocity * 127)) })
-    },
-    releaseAll: () => sf.stop(),
-    dispose: () => sf.dispose(),
-    // bus 是原生 GainNode（rawContext 创建）。直连 Tone 节点包装对象时，
-    // standardized-audio-context 的包装表在并发 dispose 竞态下会抛
-    // “A value with the given key could not be found”；统一改连 Tone 节点的
-    // 原生入口（.input/_gainNode），原生→原生不走包装查询。
-    output: {
-      connect(dest: unknown): void {
-        const d = dest as { input?: unknown; _gainNode?: AudioNode } | null
-        const target = (d?.input ?? d?._gainNode ?? dest) as AudioNode
-        bus.connect(target)
+  return loadDecodedPack(ctx, sfName, onDetail).then(async ({ preset, buffers }) => {
+    const sf = CachedSoundfont(ctx, { preset, buffers, destination: bus })
+    await sf.ready
+    return {
+      triggerAttackRelease: (note, duration, time, velocity) => {
+        sf.start({ note, duration, time, velocity: Math.max(1, Math.round(velocity * 127)) })
       },
-    },
-  }))
+      releaseAll: () => sf.stop(),
+      dispose: () => sf.dispose(),
+      // bus 是原生 GainNode（rawContext 创建）。直连 Tone 节点包装对象时，
+      // standardized-audio-context 的包装表在并发 dispose 竞态下会抛错；统一连原生入口。
+      output: {
+        connect(dest: unknown): void {
+          const d = dest as { input?: unknown; _gainNode?: AudioNode } | null
+          const target = (d?.input ?? d?._gainNode ?? dest) as AudioNode
+          bus.connect(target)
+        },
+      },
+    }
+  })
 }
 
 /**
- * 加载在线音色：整包一律经资源管理器（已下载读 IndexedDB，未下载进统一
- * 下载队列并登记），15 秒整体超时。任何失败都向上抛，由调用方走兜底链；
- * 超时后资源管理器的下载仍会继续，完成即登记为已下载，下次加载直接命中。
+ * 加载在线音色：已下载读 IndexedDB 并复用解码缓存；未下载进资源管理器队列并实时上报
+ * 下载/解码进度。不再用 15 秒硬超时把慢下载永久判死为兜底音色——下载完成后总能切回
+ * 用户目标音色；真正下载失败才向上抛错，由调用方决定回退与提示。
  */
 export async function createSoundfontRuntime(
   sfName: string,
   onProgress?: (loaded: number, total: number) => void,
+  onDetail?: (detail: SoundLoadDetail) => void,
 ): Promise<InstrumentRuntime> {
-  let stored = await getStored(sfName)
-  if (!stored) {
-    const st = await withTimeout(requestResource(sfName), 15000, '音色下载')
-    if (st.status !== 'done') throw new Error(`音色下载失败：${sfName}（${st.error ?? st.status}）`)
-    stored = await getStored(sfName)
-    if (!stored) throw new Error(`音色下载后仍不可读：${sfName}`)
-  }
-  const url = wholeUrl(sfName)
-  textCache.set(url, Promise.resolve(stored as string))
-  textBytes.set(url, (stored as string).length * 2)
-  const rt = await withTimeout(loadWhole(sfName), 15000, '整包')
+  const rt = await loadWhole(sfName, (d) => {
+    onDetail?.(d)
+    onProgress?.(Math.round(d.ratio * 100), 100)
+  })
   onProgress?.(1, 1)
   return rt
 }
@@ -322,15 +538,12 @@ registerCategory('soundfont', {
     onProgress(100)
     return { value: text, bytes: text.length * 2 }
   },
-  activate: (id, value) => {
-    const url = wholeUrl(id)
-    textCache.set(url, Promise.resolve(value as string))
-    textBytes.set(url, (value as string).length * 2)
+  activate: (id) => {
+    // 重新下载/导入后让旧解码缓存失效，下次取用新数据
+    dropCachedSoundfont(id)
   },
   deactivate: (id) => {
-    const url = wholeUrl(id)
-    textCache.delete(url)
-    textBytes.delete(url)
+    dropCachedSoundfont(id)
   },
   inUse: (id) => inUseProvider?.(id) ?? false,
 })

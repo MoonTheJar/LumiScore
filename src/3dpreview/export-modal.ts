@@ -9,6 +9,7 @@ import { createSelect } from '../shell/select'
 import { hideUiSurface, showUiSurface } from '../shell/ui-mode'
 import { getDevicePolicy } from '../shared/device-capabilities'
 import { ASPECT_RATIOS, loadCustomAspect, ratioById, saveCustomAspect } from './aspect-ratio'
+import { QUALITY_HEIGHT } from './video-export-plan'
 
 export type ModelFormat = 'glb' | 'obj' | 'stl'
 export type VideoFps = 24 | 30 | 60
@@ -114,6 +115,17 @@ export type ExportStage =
 /** 导出进度回调：stage 当前阶段；pct 该阶段内进度 0..1；note 可显示在进度条下 */
 export type ExportProgress = (stage: ExportStage, pct: number, note?: string) => void
 
+/** 视频导出自动降级信息：主流程在真正编码前回传，由弹窗明确告知用户并等待选择 */
+export interface VideoDegradeInfo {
+  requested: { width: number; height: number; fps: number }
+  actual: { width: number; height: number; fps: number }
+  reasons: string[]
+  policyCapped: boolean
+  browserCapped: boolean
+  policyLimit: { maxHeight: number; maxFps: number; tier: number }
+}
+export type VideoDegradeChoice = 'accept' | 'force' | 'cancel'
+
 export interface ExportApi {
   /** 是否有可导出的乐谱（无乐谱时禁用导出） */
   hasScore(): boolean
@@ -124,7 +136,12 @@ export interface ExportApi {
   /** 探测浏览器原生支持的位图导出格式（MIME，如 image/png / image/jpeg / image/webp） */
   probeRasterFormats(): string[]
   exportModel(opts: ModelExportOpts, onProgress: ExportProgress): Promise<void>
-  exportVideo(opts: VideoExportOpts, onProgress: ExportProgress, isCancelled: () => boolean): Promise<void>
+  exportVideo(
+    opts: VideoExportOpts,
+    onProgress: ExportProgress,
+    isCancelled: () => boolean,
+    onDegrade?: (info: VideoDegradeInfo) => Promise<VideoDegradeChoice>,
+  ): Promise<void>
   exportImage(opts: ImageExportOpts, onProgress: ExportProgress): Promise<void>
   /** 导出工程 zip：MIDI / MusicXML / 各页配置说明 */
   exportProject(opts: ProjectExportOpts, onProgress: ExportProgress): Promise<void>
@@ -339,7 +356,12 @@ function buildModal(api: ExportApi): HTMLElement {
   // 成功收尾标记：自动关窗只认它，不认提示文案（文案会随语言变，也不该当状态用）
   let finished = false
   let autoClose = 0
-  abortRunning = () => { cancelled = true }
+  // 自动降级确认弹层的取消回调：导出中取消 / 重开弹窗都要把它收掉，避免 Promise 悬空
+  let pendingDegradeCancel: (() => void) | null = null
+  abortRunning = () => {
+    cancelled = true
+    pendingDegradeCancel?.()
+  }
   function close(): void {
     if (state.exporting) return
     clearTimeout(autoClose)
@@ -365,6 +387,7 @@ function buildModal(api: ExportApi): HTMLElement {
   cancelBtn.addEventListener('click', () => {
     if (state.exporting) {
       cancelled = true // 导出中：取消导出
+      pendingDegradeCancel?.()
       return
     }
     close()
@@ -407,6 +430,58 @@ function buildModal(api: ExportApi): HTMLElement {
       : t('ex.progress', { stage: label, pct: p })
   }
 
+  /** 自动降级确认弹层：明确告知降级前后参数与原因，用户可选接受、无视风险按原清晰度导出或取消 */
+  function askDegrade(info: VideoDegradeInfo): Promise<VideoDegradeChoice> {
+    return new Promise((resolve) => {
+      const mask = h('div', 'ex-degrade')
+      mask.setAttribute('role', 'alertdialog')
+      mask.setAttribute('aria-modal', 'true')
+      const card = h('div', 'ex-degrade__card')
+      const title = h('div', 'ex-degrade__title')
+      title.textContent = t('ex.degrade.title')
+      const msg = h('div', 'ex.degrade__msg')
+      msg.textContent = t('ex.degrade.detail', {
+        want: `${info.requested.width}×${info.requested.height} · ${info.requested.fps}fps`,
+        actual: `${info.actual.width}×${info.actual.height} · ${info.actual.fps}fps`,
+      })
+      const list = h('ul', 'ex-degrade__reasons')
+      for (const r of info.reasons) {
+        const li = h('li')
+        li.textContent = r
+        list.append(li)
+      }
+      const warn = h('div', 'ex-degrade__warn')
+      warn.textContent = t('ex.degrade.forceHint')
+      const btns = h('div', 'ex-degrade__btns')
+      const finish = (choice: VideoDegradeChoice): void => {
+        pendingDegradeCancel = null
+        mask.remove()
+        resolve(choice)
+      }
+      const cancel = h('button', 'sh-btn')
+      cancel.type = 'button'
+      cancel.textContent = t('confirm.cancel')
+      cancel.addEventListener('click', () => {
+        cancelled = true
+        finish('cancel')
+      })
+      const force = h('button', 'sh-btn')
+      force.type = 'button'
+      force.textContent = t('ex.degrade.force')
+      force.addEventListener('click', () => finish('force'))
+      const accept = h('button', 'sh-btn sh-btn--primary')
+      accept.type = 'button'
+      accept.textContent = t('ex.degrade.accept')
+      accept.addEventListener('click', () => finish('accept'))
+      btns.append(cancel, force, accept)
+      card.append(title, msg, list, warn, btns)
+      mask.append(card)
+      pendingDegradeCancel = () => finish('cancel')
+      wrap.append(mask)
+      accept.focus()
+    })
+  }
+
   exportBtn.addEventListener('click', async () => {
     if (state.exporting) return
     if (!api.hasScore()) {
@@ -428,7 +503,8 @@ function buildModal(api: ExportApi): HTMLElement {
         onProgress('preparing', 0.05, t('ex.gatherProject'))
         await api.exportProject(state.project, onProgress)
       } else {
-        await api.exportVideo(state.video, onProgress, () => cancelled)
+        onProgress('preparing', 0, t('ex.note.checkParams'))
+        await api.exportVideo(state.video, onProgress, () => cancelled, askDegrade)
       }
       onProgress('done', 1)
       setExporting(false)
@@ -525,36 +601,57 @@ function buildModal(api: ExportApi): HTMLElement {
     )
     box.append(row(t('ex.row.audio'), audioSel))
 
-    const policy = getDevicePolicy()
+    // 帧率 / 画质始终列出全部档位：设备上限以顶栏「设备与性能」为准，
+    // 超出时只在下方明确提示，真正导出前还会让用户选择接受降级或无视风险按原清晰度导出。
+    const policyHint = h('div', 'ex-note')
+    const syncPolicyHint = (): void => {
+      const policy = getDevicePolicy()
+      const wantH = QUALITY_HEIGHT[state.video.quality]
+      const wantFps = state.video.fps
+      const over = wantH > policy.exportMaxHeight || wantFps > policy.exportMaxFps
+      const lines = [
+        t('ex.videoDevice', {
+          tier: policy.tier,
+          h: policy.exportMaxHeight,
+          fps: policy.exportMaxFps,
+        }),
+      ]
+      if (over) lines.push(t('ex.videoCapWarn', { wantH, wantFps }))
+      policyHint.textContent = lines.join(' ')
+      policyHint.className = 'ex-note' + (over ? ' ex-note--warn' : '')
+    }
     const fpsOptions = [
       { value: '24' as const, label: '24 fps' },
       { value: '30' as const, label: '30 fps' },
       { value: '60' as const, label: '60 fps', tag: t('ex.tag.highPerf') },
-    ].filter((item) => Number(item.value) <= policy.exportMaxFps)
-    if (!fpsOptions.some((item) => Number(item.value) === state.video.fps))
-      state.video.fps = Number(fpsOptions[fpsOptions.length - 1]!.value) as VideoFps
+    ]
     const fpsSel = selectFrom(
       fpsOptions,
       String(state.video.fps) as '24' | '30' | '60',
-      (v) => (state.video.fps = Number(v) as VideoFps),
+      (v) => {
+        state.video.fps = Number(v) as VideoFps
+        syncPolicyHint()
+      },
     )
     box.append(row(t('ex.row.fps'), fpsSel))
 
-    const qualityHeight = { '720p': 720, '1080p': 1080, '1440p': 1440, '2160p': 2160 } as const
     const qualityOptions = [
       { value: '720p' as const, label: t('ex.quality.720p') },
       { value: '1080p' as const, label: t('ex.quality.1080p') },
       { value: '1440p' as const, label: '2K QHD' },
       { value: '2160p' as const, label: t('ex.quality.2160p'), tag: t('ex.tag.highPerf') },
-    ].filter((item) => qualityHeight[item.value] <= policy.exportMaxHeight)
-    if (!qualityOptions.some((item) => item.value === state.video.quality))
-      state.video.quality = qualityOptions[qualityOptions.length - 1]!.value
+    ]
     const qSel = selectFrom(
       qualityOptions,
       state.video.quality,
-      (v) => (state.video.quality = v),
+      (v) => {
+        state.video.quality = v
+        syncPolicyHint()
+      },
     )
     box.append(row(t('ex.row.quality'), qSel))
+    box.append(policyHint)
+    syncPolicyHint()
 
     // 画面比例：居中裁掉两边（与顶栏辅助虚线同一 contain 口径）
     const ratioSel = selectFrom(

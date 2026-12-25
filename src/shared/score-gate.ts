@@ -1,5 +1,5 @@
 // ScoreGate 适配层：把 src/shared/kernel/ 下的两个 UMD 内核
-// （measure-core.js v2.1 + score-gate.js v1.1，原样复制、一字未改）
+// （measure-core.js v2.1 + score-gate.js v1.1；移植后仅追加有回归覆盖的本地修复）
 // 以稳定的 ESM 入口暴露给主项目。
 //
 // 内核是 UMD 普通脚本：dev 下作为原生 ESM 执行时没有 export 语句，

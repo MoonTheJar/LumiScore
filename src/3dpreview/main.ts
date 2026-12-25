@@ -27,7 +27,7 @@ import {
 	createSelectiveBloom,
 	type GlowMat,
 } from "./selectiveBloom";
-import { applyI18n, onLocaleChange, t } from "../shell/i18n";
+import { applyI18n, getLocale, onLocaleChange, t } from "../shell/i18n";
 import { registerCommands } from "../shell/keyboard";
 import { createContrastProbe } from "../shell/contrast";
 import { createSelect, isSelectUI } from "../shell/select";
@@ -69,6 +69,7 @@ import { PreviewSnapshot } from "../engine/frame/preview-snapshot";
 import { RecordingController } from "../engine/frame/recording-controller";
 import { exportFrameToLogical } from "../engine/kernel/time";
 import { ballPositionAt, DeterministicKernel, invalidateImpactEventCache } from "../engine/kernel/derive";
+import { RING_DISCARD_ALPHA, ringMetrics } from "../engine/kernel/ring-metrics";
 import type { BallState, DerivedScore, KernelSegment, SceneState } from "../engine/kernel/types";
 import { hash32 } from "../engine/kernel/rng";
 import { TransactionalEditor } from "../engine/frame/transaction";
@@ -85,9 +86,22 @@ import {
 import { mergeTieEvents, parseMidiEvents, type PlayEvent } from "../score/midiEvents";
 import { alignHeadsToEvents, audioAtVis, corrAt, measureCorrectionAnchors, type CorrAnchor } from "../score/midiAlign";
 import { diagnoseSplit, type SplitPlan } from "../score/split-branch";
-import { parseXmlHeads } from "../shared/auto-links";
+import { isLinkableHead, normalizeGraceTimes, parseXmlHeads } from "../shared/auto-links";
 import { ensureNoteTypes } from "../shared/score-preprocess";
 import { PUB_ROOT } from "../shared/pub-root";
+import {
+	defaultControlValues,
+	diffSurfPatch,
+	loadBuiltinPresets,
+	presetFromSurf,
+	resolvePresetSurf,
+	serializePreset,
+	validatePreset,
+	type PresetColorValue,
+	type PresetControl,
+	type ScenePreset,
+	type ScenePresetPanelApi,
+} from "../shared/scene-presets";
 import {
 	applySymbolEdits,
 	convertSvgTextsToPaths,
@@ -100,6 +114,7 @@ import {
 	defaultObjMat,
 	ensureEnvironment,
 	inkColorOf,
+	isAnyPreset,
 	isGlassPreset,
 	type MatOverrides,
 	type MatTune,
@@ -140,8 +155,16 @@ import {
 	type ExportProgress,
 	type ImageExportOpts,
 	type ModelExportOpts,
+	type VideoDegradeChoice,
+	type VideoDegradeInfo,
 	type VideoExportOpts,
 } from "./export-modal";
+import {
+	BITRATE_TIER_MUL,
+	QUALITY_HEIGHT,
+	codecCandidatesFor,
+	planVideoConfig,
+} from "./video-export-plan";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { OBJExporter } from "three/examples/jsm/exporters/OBJExporter.js";
 import { STLExporter } from "three/examples/jsm/exporters/STLExporter.js";
@@ -886,6 +909,22 @@ function sceneDefaultPatch(): Partial<SurfSettings> {
 		},
 	};
 }
+/** 材质组配置的防御性归一化：存档 / 工程包 / 预设里 preset 为 null 或未知值、
+ *  source 非法、颜色/缩放不是有限数时，按默认材质配置补齐，避免第五页材质构造崩溃。 */
+function normalizeObjMatConfig(cfg: ObjMatConfig, def: ObjMatConfig): void {
+	const c = cfg as unknown as Record<string, unknown>;
+	const d = def as unknown as Record<string, unknown>;
+	if (c.source !== "preset" && c.source !== "network") c.source = d.source;
+	if (!isAnyPreset(c.preset)) c.preset = d.preset;
+	if (typeof c.tex !== "string") c.tex = d.tex;
+	for (const k of ["color", "inkColor"] as const) {
+		const v = c[k];
+		if (v !== null && !(typeof v === "number" && Number.isFinite(v))) c[k] = d[k];
+	}
+	if (typeof c.texScale !== "number" || !Number.isFinite(c.texScale) || c.texScale <= 0)
+		c.texScale = d.texScale;
+}
+
 /** 逐项把 surf 里的数值修成「有限数」，并对有口径要求的几项钳回合法区间；
  *  嵌套的 lighting / mat / matTune 缺项时按默认补。不认识的键原样留着。 */
 function normalizeSurf(): void {
@@ -930,13 +969,26 @@ function normalizeSurf(): void {
 	if (!surf.matTune || typeof surf.matTune !== "object") surf.matTune = structuredClone(surfDefaults.matTune);
 	for (const o of ["score", "ground", "ball"] as const) {
 		if (!surf.mat[o] || typeof surf.mat[o] !== "object") surf.mat[o] = structuredClone(surfDefaults.mat[o]);
+		normalizeObjMatConfig(surf.mat[o], surfDefaults.mat[o]);
 		if (!surf.matTune[o] || typeof surf.matTune[o] !== "object")
 			surf.matTune[o] = structuredClone(surfDefaults.matTune[o]);
+		const tune = surf.matTune[o] as unknown as Record<string, unknown>;
+		const tuneDef = surfDefaults.matTune[o] as unknown as Record<string, unknown>;
+		for (const k of ["rough", "metal"]) {
+			if (typeof tune[k] !== "number" || !Number.isFinite(tune[k] as number)) tune[k] = tuneDef[k];
+		}
 		surf.matTune[o].trans = clamp(
 			Number.isFinite(surf.matTune[o].trans) ? surf.matTune[o].trans : 1,
 			0,
 			1,
 		);
+	}
+	// 逐路径字符串（球材质预设）同样可能来自旧存档/外部工程：非法值直接丢弃
+	for (const [k, v] of Object.entries(surf.pathStrs as Record<string, unknown>)) {
+		if (!v || typeof v !== "object") { delete (surf.pathStrs as Record<string, unknown>)[k]; continue }
+		for (const [idx, val] of Object.entries(v as Record<string, unknown>)) {
+			if (!isAnyPreset(val)) delete (v as Record<string, unknown>)[idx];
+		}
 	}
 	if (!Array.isArray(surf.pathColors)) surf.pathColors = [];
 	if (!Array.isArray(surf.pathDefaultColors)) surf.pathDefaultColors = [];
@@ -3032,6 +3084,18 @@ function applySurf(patch: Partial<SurfSettings>): void {
 		ball: { ...surf.matTune.ball },
 	};
 	Object.assign(surf, patch);
+	// 任何来源（预设 / 工程包 / 面板）写入 mat 后都再兜底一次 preset 合法性，
+	// 防止 null 或未知预设穿透到材质构造；缺省对象按默认补回。
+	if (patch.mat !== undefined || patch.matTune !== undefined) {
+		if (!surf.mat || typeof surf.mat !== "object") surf.mat = structuredClone(surfDefaults.mat);
+		if (!surf.matTune || typeof surf.matTune !== "object") surf.matTune = structuredClone(surfDefaults.matTune);
+		for (const o of ["score", "ground", "ball"] as const) {
+			if (!surf.mat[o] || typeof surf.mat[o] !== "object") surf.mat[o] = structuredClone(surfDefaults.mat[o]);
+			normalizeObjMatConfig(surf.mat[o], surfDefaults.mat[o]);
+			if (!surf.matTune[o] || typeof surf.matTune[o] !== "object")
+				surf.matTune[o] = structuredClone(surfDefaults.matTune[o]);
+		}
+	}
 	surf.device = getDevicePolicy().renderer;
 	if (surf.renderMode === "toon" && (patch.mat !== undefined || patch.matTune !== undefined)) {
 		// 后续 rebuild/update 必须写原始 PBR 材质，不能写到当前帧的临时 Toon 材质。
@@ -5645,7 +5709,7 @@ function diagnoseTimeline(): TimelineDiag {
  * 最小步长极小（亚毫秒），只用于消除球轨零时长段与点亮顺序歧义，不改变可感知节奏。
  * 返回被推进的音符数。
  */
-function enforceTimelineMonotonic(trustedIds: Set<string>, durHint = 0): number {
+function enforceTimelineMonotonic(trustedIds: Set<string>, durHint = 0, graceIds: ReadonlySet<string> = new Set()): number {
 	const order = playTargetOrderByX();
 	const trusted: number[] = [];
 	for (const idx of order) {
@@ -5676,11 +5740,14 @@ function enforceTimelineMonotonic(trustedIds: Set<string>, durHint = 0): number 
 	for (const idx of order) {
 		const pt = playTargets[idx]!;
 		const isTrusted = pt.id != null && trustedIds.has(pt.id);
+		const isGrace = pt.id != null && graceIds.has(pt.id);
+		// 倚音可以在很小的横向距离内连续出现，不能套用普通旋律的密度下限。
+		const useDensityFloor = !isTrusted && !isGrace;
 		let t = pt.time;
 		if (pt.x > prevX + 1e-9) {
 			const dx = pt.x - prevX;
-			let minT = prevT + tEps;
-			if (!isTrusted && minDtPerX > 0) minT = Math.max(minT, prevT + dx * minDtPerX);
+			let minT = prevT + (isGrace ? Math.min(tEps, 0.002) : tEps);
+			if (useDensityFloor && minDtPerX > 0) minT = Math.max(minT, prevT + dx * minDtPerX);
 			if (!isTrusted && t < minT - 1e-9) {
 				t = minT;
 				repaired++;
@@ -5840,20 +5907,18 @@ function bindTargetTimes(): void {
 	const xml = sessionStorage.getItem("lumiscore.xml") ?? "";
 	const midiEvs = cachedMidiEvents();
 	musicDuration = midiEvs.reduce((end, e) => Math.max(end, e.time + e.dur), 0);
-	const soundingHeads = xml
-		? parseXmlHeads(xml).filter(
-				(h) =>
-					!h.rest && !h.tieCont && !h.grace && h.midi !== null && h.noteId,
-			)
-		: [];
+	const allXmlHeads = xml ? parseXmlHeads(xml) : [];
+	const soundingHeads = allXmlHeads.filter((h) => isLinkableHead(h) && !h.grace);
 	if (soundingHeads.length) {
 		if (midiEvs.length)
 			for (const [id, t] of alignHeadsToEvents(soundingHeads, midiEvs))
 				headTime.set(id, t);
 	}
-	// MIDI 命中项是权威时间戳；没有 MIDI 时才允许 timemap 兜底。
+	// MIDI 命中项是普通主音的权威时间戳；没有 MIDI，或仍有倚音缺时间时，
+	// 允许 timemap 只补这些未绑定节点，已有 MIDI 时间不覆盖。
 	const trustedIds = new Set(headTime.keys());
-	if (!midiEvs.length && playTargets.some((t) => !t.id || !headTime.has(t.id)) && vtk) {
+	const needsGraceTime = allXmlHeads.some((h) => h.grace && isLinkableHead(h) && !headTime.has(h.noteId));
+	if ((!midiEvs.length || needsGraceTime) && playTargets.some((t) => !t.id || !headTime.has(t.id)) && vtk) {
 		try {
 			for (const row of vtk.renderToTimemap?.() ?? []) {
 				if (!row.on || row.tstamp === undefined) continue;
@@ -5864,13 +5929,18 @@ function bindTargetTimes(): void {
 			/* timemap 不可用 → 未覆盖符头走线性兜底 */
 		}
 	}
+	// 倚音只整理自身步骤时间；普通主音的 MIDI 时间和对齐结果完全不变。
+	const normalizedGrace = normalizeGraceTimes(allXmlHeads, headTime);
+	headTime.clear();
+	for (const [id, t] of normalizedGrace) headTime.set(id, t);
 	// 画面一致性兜底：timemap 给 tie 延续/装饰音的是「起音时间」，长延音跨小节时会
 	// 远早于该符头的画面 x 位置（如 x=49 却拿到 37s）。后果是球轨段 ta/tb 错位、轨迹
 	// 在某音终止后从下下个音才续接，且 setLitProgress 在画面到达前就点亮（残余音符）。
 	// 对未被 MIDI 命中的符头，若 timemap/线性给的时间与「按 x 在可信邻居间插值」的
 	// 画面时间差超过 1s，改用插值时间——保证 time 随 x 单调，视觉与轨迹都连续。
+	const graceIds = new Set(allXmlHeads.filter((h) => h.grace && h.noteId).map((h) => h.noteId));
 	const anchorPts = playTargets
-		.filter((t) => t.id && trustedIds.has(t.id))
+		.filter((t) => t.id && trustedIds.has(t.id) && !graceIds.has(t.id))
 		.map((t) => ({ x: t.x, t: headTime.get(t.id!)! }))
 		.sort((a, b) => a.x - b.x);
 	const interpTimeAtX = (x: number): number => {
@@ -5907,7 +5977,7 @@ function bindTargetTimes(): void {
 	const fallbackDur = dur > 0 ? dur : trackLength / 1.5;
 	for (const t of playTargets) {
 		let hit = t.id ? headTime.get(t.id) : undefined;
-		if (hit !== undefined && t.id && !trustedIds.has(t.id)) {
+		if (hit !== undefined && t.id && !trustedIds.has(t.id) && !graceIds.has(t.id)) {
 			const et = interpTimeAtX(t.x);
 			if (!Number.isNaN(et) && Math.abs(hit - et) > 1) hit = et;
 		}
@@ -5921,7 +5991,7 @@ function bindTargetTimes(): void {
 	}
 	// 全局兜底：无论 timemap / 线性给了什么，最终保证 time 随画面 x 单调——
 	// 这是「残余音符 / 轨迹断裂」的结构性根因，亚阈值错位（如 0:04–0:05）也一并消除
-	enforceTimelineMonotonic(trustedIds, dur);
+	enforceTimelineMonotonic(trustedIds, dur, graceIds);
 	// time 升序；同 time 按 y 升序（高音谱表在上）
 	playTargets.sort((a, b) => a.time - b.time || a.y - b.y);
 	// 同 time 桶内按序绑定 channel（events 原始轨序 = staff 顺序，与 y 顺序对应）
@@ -6086,9 +6156,8 @@ function measureStaffSpace(): void {
 	if (med > 0) staffSpace = med;
 	ballRadius = clamp(surf.ballSize * staffSpace, 1e-4, 10);
 	recalcBallBaseZ();
-	// 撞击圆晕平面尺寸跟随谱线间距（覆盖最大扩散半径，避免裁剪）
-	const rh = staffSpace * RING_SPAN_MUL;
-	for (const r of ringPool) r.mesh.scale.setScalar(rh);
+	// 圆晕起始半径跟随谱线间距；实际平面尺寸在每帧按当前扩散半径设置。
+	for (const r of ringPool) r.r0 = staffSpace * 0.5;
 }
 const MAX_PARALLEL = 8; // 每轨最大并行球（和弦拆球上限）
 
@@ -6643,11 +6712,12 @@ const RING_FS = /* glsl */ `
 		if (a < 0.002) discard;
 		gl_FragColor = vec4(uColor * a, a);
 	}`;
-// 圆晕平面半边长 = staffSpace × RING_SPAN_MUL（归一化几何 ±1，实际尺寸靠 mesh.scale；
-// 覆盖 ringSpread 到 ~19 的最大扩散半径，避免裁剪）。本页 z 向上、谱面在 XY 平面，
-// PlaneGeometry 默认法线 +z 正好平躺在谱面上，不需要像测试台（地面在 XZ）那样转 -90°。
-const RING_SPAN_MUL = 10;
+// 每个圆晕按「当前环半径 + 可见高斯尾部」单独设置平面尺寸。旧实现所有环
+// 都使用 20 个谱线间距的大平面，早期小小的环也要填满整块屏幕的片元；
+// 尺寸随环扩散增长后，既不裁边，也显著减少透明/ discard 像素。
+// 本页 z 向上、谱面在 XY 平面，PlaneGeometry 默认法线 +z 正好平躺在谱面上。
 const ringGeo = new THREE.PlaneGeometry(2, 2);
+const RING_INITIAL_POOL = 16;
 /** 圆晕 shader 的 uniform 集（类型化，避免 ShaderMaterial.uniforms 索引返回 undefined） */
 interface RingUniforms {
 	uColor: { value: THREE.Color };
@@ -6666,7 +6736,7 @@ interface RingSlot {
 	r0: number; // 起始半径（内部单位）
 }
 const ringPool: RingSlot[] = [];
-for (let ri = 0; ri < 8; ri++) {
+function createRingSlot(): RingSlot {
 	const color = new THREE.Color(0xffffff);
 	const u: RingUniforms = {
 		uColor: { value: color },
@@ -6686,13 +6756,15 @@ for (let ri = 0; ri < 8; ri++) {
 	});
 	mat.userData.glowColor = color; // selectiveBloom 对该材质改的是这个颜色实例
 	const mesh = new THREE.Mesh(ringGeo, mat);
-	mesh.scale.setScalar(staffSpace * RING_SPAN_MUL);
 	mesh.frustumCulled = false;
 	mesh.layers.enable(BLOOM_LAYER); // 圆晕进发光缓冲（像符头一样）
 	mesh.visible = false;
 	world.add(mesh); // 圆晕属于常驻特效层，不能随谱面 buildAll 清空
-	ringPool.push({ mesh, mat, u, color, targetIdx: -1, t: 0, r0: 0 });
+	const slot: RingSlot = { mesh, mat, u, color, targetIdx: -1, t: 0, r0: staffSpace * 0.5 };
+	ringPool.push(slot);
+	return slot;
 }
+for (let ri = 0; ri < RING_INITIAL_POOL; ri++) createRingSlot();
 
 const SPARK_MAX = 360;
 const sparkPos = new Float32Array(SPARK_MAX * 3);
@@ -7999,46 +8071,74 @@ function applySceneState(
 	updateLitBloomLayers();
 	updateElemLights(state.scoreTime);
 
-	for (const ring of ringPool) {
-		ring.mesh.visible = false;
-		ring.u.uAlpha.value = 0;
-	}
-	for (const ring of state.impacts.rings) {
-		const slot = ringPool[ring.slot];
-		if (!slot || surf.renderMode === "toon" || !spec.surf.fx.ringEnabled || spec.surf.fx.ring <= 0) continue;
-		const dur = Math.max(1e-4, spec.surf.fx.ringDur);
-		if (ring.age >= dur) continue;
-		const k = ring.age / dur;
+	const ringEffectsAllowed = surf.renderMode !== "toon"
+		&& spec.surf.fx.ringEnabled && spec.surf.fx.ring > 0;
+	const activeRings = ringEffectsAllowed ? state.impacts.rings : [];
+	const dur = Math.max(1e-4, spec.surf.fx.ringDur);
+	for (let i = 0; i < activeRings.length; i++) {
+		const ring = activeRings[i]!;
+		const slot = ringPool[i] ?? createRingSlot();
+		const k = clamp(ring.age / dur, 0, 1);
 		const ease = 1 - (1 - k) * (1 - k);
-		const half = staffSpace * RING_SPAN_MUL;
+		const alpha = spec.surf.fx.ring * Math.pow(1 - k, 1.5);
+		if (alpha <= RING_DISCARD_ALPHA) {
+			slot.mesh.visible = false;
+			slot.u.uAlpha.value = 0;
+			continue;
+		}
+		// 几何与片元 shader 共用同一套参数（含最小归一化带宽与软边钳位），
+		// 极端参数下平面仍完整包住可见高斯尾部，不再被边缘裁切。
+		const m = ringMetrics({
+			r0: slot.r0,
+			spread: spec.surf.fx.ringSpread,
+			width: spec.surf.fx.ringWidth,
+			wave: spec.surf.fx.ringWave,
+			ease,
+			soft: spec.surf.fx.ringSoft,
+			alpha,
+			staffSpace,
+		});
 		slot.mesh.visible = true;
-		slot.mesh.position.set(ring.position[0], ring.position[1], 0.002);
+		slot.mesh.position.set(ring.position[0], ring.position[1], ring.position[2] || 0.002);
+		slot.mesh.scale.setScalar(m.half);
 		slot.targetIdx = ring.targetIdx;
 		slot.t = ring.age;
-		slot.r0 = staffSpace * 0.5;
 		slot.color.setHex(ring.color);
-		slot.u.uR.value = (slot.r0 * (1 + spec.surf.fx.ringSpread * ease)) / half;
-		slot.u.uW.value = (spec.surf.fx.ringWidth * staffSpace * (1 + spec.surf.fx.ringWave * ease * 3)) / half;
-		slot.u.uP.value = spec.surf.fx.ringSoft;
-		slot.u.uAlpha.value = spec.surf.fx.ring * Math.pow(1 - k, 1.5);
+		slot.u.uR.value = m.uR;
+		slot.u.uW.value = m.uW;
+		slot.u.uP.value = m.soft;
+		slot.u.uAlpha.value = alpha;
+	}
+	// 只隐藏本帧序号之后的槽；活跃事件不会被另一个事件的定时关闭波及。
+	for (let i = activeRings.length; i < ringPool.length; i++) {
+		const slot = ringPool[i]!;
+		if (!slot.mesh.visible && slot.u.uAlpha.value === 0) continue;
+		slot.mesh.visible = false;
+		slot.u.uAlpha.value = 0;
+		slot.targetIdx = -1;
 	}
 
-	sparkLife.fill(0);
-	sparkCol.fill(0);
-	for (const spark of state.impacts.sparks) {
-		const i3 = spark.slot * 3;
-		sparkPos[i3] = spark.position[0];
-		sparkPos[i3 + 1] = spark.position[1];
-		sparkPos[i3 + 2] = spark.position[2];
-		sparkCol[i3] = spark.color[0];
-		sparkCol[i3 + 1] = spark.color[1];
-		sparkCol[i3 + 2] = spark.color[2];
-		sparkLife[spark.slot] = spark.life;
+	const sparksAllowed = surf.renderMode !== "toon" && spec.surf.fx.sparkEnabled;
+	if (sparksAllowed) {
+		sparkLife.fill(0);
+		sparkCol.fill(0);
+		for (const spark of state.impacts.sparks) {
+			const i3 = spark.slot * 3;
+			sparkPos[i3] = spark.position[0];
+			sparkPos[i3 + 1] = spark.position[1];
+			sparkPos[i3 + 2] = spark.position[2];
+			sparkCol[i3] = spark.color[0];
+			sparkCol[i3 + 1] = spark.color[1];
+			sparkCol[i3 + 2] = spark.color[2];
+			sparkLife[spark.slot] = spark.life;
+		}
 	}
-	sparkPoints.visible = surf.renderMode !== "toon" && state.impacts.sparks.length > 0 && spec.surf.fx.sparkEnabled;
+	sparkPoints.visible = sparksAllowed && state.impacts.sparks.length > 0;
 	sparkMat.size = spec.surf.fx.sparkSize;
-	sparkGeo.attributes.position!.needsUpdate = true;
-	sparkGeo.attributes.color!.needsUpdate = true;
+	if (sparksAllowed) {
+		sparkGeo.attributes.position!.needsUpdate = true;
+		sparkGeo.attributes.color!.needsUpdate = true;
+	}
 
 	const currentFlashTargets = new Set<number>();
 	for (const flash of state.impacts.flashes) {
@@ -9663,7 +9763,14 @@ function applySurfDiff(next: Partial<SurfSettings>): void {
 			(patch as Record<string, unknown>)[key] = next[key];
 		}
 	}
-	if (Object.keys(patch).length) applySurf(patch);
+	if (!Object.keys(patch).length) return;
+	surfaceDirty = true;
+	// 预设与面板走同一条拖尾持久化路径；否则启动时旧 TRAIL_KEY 会覆盖
+	// 预设里的 surf.trailPct，工程 ZIP 也会保存互相冲突的两份值。
+	if (patch.trailPct !== undefined) {
+		try { localStorage.setItem(TRAIL_KEY, String(patch.trailPct)); } catch { /* noop */ }
+	}
+	applySurf(patch);
 }
 function resetAllSurf(): void {
 	const runtime = {
@@ -9736,6 +9843,232 @@ function resetSurfPage(page: string, envTab: string): void {
 	}, 0);
 }
 
+// ── 场景预设（数据文件驱动：src/shared/scene-presets/*.json，文件夹有多少展示多少） ──
+const PRESET_ACTIVE_KEY = "lumiscore.preset.active.v1";
+const PRESET_VALUES_KEY = "lumiscore.preset.values.v1";
+const PRESET_USER_KEY = "lumiscore.presets.user.v1";
+function runtimeSurfOf(s: SurfSettings): Partial<SurfSettings> {
+	return {
+		pathNames: s.pathNames,
+		pathColors: s.pathColors,
+		pathDefaultColors: s.pathDefaultColors,
+		selectedPaths: s.selectedPaths,
+		pathNums: s.pathNums,
+		pathStrs: s.pathStrs,
+	};
+}
+function loadUserPresets(): ScenePreset[] {
+	const out: ScenePreset[] = [];
+	try {
+		const raw = JSON.parse(localStorage.getItem(PRESET_USER_KEY) ?? "[]") as unknown;
+		if (Array.isArray(raw)) {
+			for (const item of raw) {
+				const checked = validatePreset(item, surfDefaults);
+				if (checked.preset) out.push(checked.preset);
+			}
+		}
+	} catch {
+		/* noop */
+	}
+	return out;
+}
+const builtinPresets: ScenePreset[] = loadBuiltinPresets(surfDefaults);
+let userPresets: ScenePreset[] = loadUserPresets();
+/** 冻结的预设（内置 JSON 标了 frozen:true）：数据与加载逻辑保留，但第五页隐藏且不可选中/应用 */
+function allScenePresets(): ScenePreset[] {
+	return [...builtinPresets, ...userPresets].filter((p) => !p.frozen);
+}
+function findScenePreset(id: string | null): ScenePreset | null {
+	if (!id) return null;
+	return allScenePresets().find((p) => p.id === id) ?? null;
+}
+function loadPresetMap(key: string): Record<string, Record<string, unknown>> {
+	try {
+		const raw = JSON.parse(localStorage.getItem(key) ?? "{}") as unknown;
+		if (raw && typeof raw === "object" && !Array.isArray(raw))
+			return raw as Record<string, Record<string, unknown>>;
+	} catch {
+		/* noop */
+	}
+	return {};
+}
+let activePresetId: string | null = (() => {
+	try {
+		const id = localStorage.getItem(PRESET_ACTIVE_KEY);
+		return id && findScenePreset(id) ? id : null;
+	} catch {
+		return null;
+	}
+})();
+const presetValues: Record<string, Record<string, unknown>> = loadPresetMap(PRESET_VALUES_KEY);
+function savePresetState(): void {
+	try {
+		if (activePresetId) localStorage.setItem(PRESET_ACTIVE_KEY, activePresetId);
+		else localStorage.removeItem(PRESET_ACTIVE_KEY);
+		localStorage.setItem(PRESET_VALUES_KEY, JSON.stringify(presetValues));
+	} catch {
+		/* noop */
+	}
+}
+function sceneThemeAccent(): number {
+	return accentHexFor(getAccent(), isDarkTheme());
+}
+function presetControlValues(preset: ScenePreset): Record<string, unknown> {
+	const saved = presetValues[preset.id] ?? {};
+	const out: Record<string, unknown> = { ...defaultControlValues(preset) };
+	for (const c of preset.controls) {
+		const v = saved[c.id];
+		if (v === undefined) continue;
+		if (c.type === "slider") {
+			if (typeof v === "number" && Number.isFinite(v))
+				out[c.id] = Math.max(c.min, Math.min(c.max, v));
+		} else if (c.type === "toggle") {
+			if (typeof v === "boolean") out[c.id] = v;
+		} else if (v && typeof v === "object") {
+			out[c.id] = v;
+		}
+	}
+	return out;
+}
+function buildPresetSurf(preset: ScenePreset, values: Record<string, unknown>): SurfSettings {
+	return resolvePresetSurf(preset, {
+		template: surfDefaults,
+		runtime: runtimeSurfOf(surf),
+		controlValues: values,
+		themeAccent: sceneThemeAccent(),
+	});
+}
+function applyPresetSurfFull(next: SurfSettings): void {
+	// 两段应用：先 sceneTheme/theme 让主题派生跑完，再应用其余（预设里显式的 mat/lighting 颜色胜出）
+	const { sceneTheme, theme, mat, matTune, lighting, ...rest } = next;
+	applySurfDiff({ sceneTheme, theme } as Partial<SurfSettings>);
+	applySurfDiff({ ...rest, mat, matTune, lighting } as Partial<SurfSettings>);
+}
+function applyScenePreset(id: string | null): void {
+	const preset = findScenePreset(id);
+	if (!preset) {
+		activePresetId = null;
+		savePresetState();
+		settingsPanel.refresh();
+		return;
+	}
+	activePresetId = preset.id;
+	const values = presetControlValues(preset);
+	presetValues[preset.id] = values;
+	savePresetState();
+	applyPresetSurfFull(buildPresetSurf(preset, values));
+	settingsPanel.refresh();
+}
+function updateScenePresetControl(controlId: string, value: unknown): void {
+	const preset = findScenePreset(activePresetId);
+	if (!preset) return;
+	const values = presetControlValues(preset);
+	values[controlId] = value;
+	presetValues[preset.id] = values;
+	savePresetState();
+	const next = buildPresetSurf(preset, values);
+	applySurfDiff(diffSurfPatch(surf, next));
+}
+function importScenePresetText(text: string): { ok: boolean; errors: string[]; name?: string } {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text) as unknown;
+	} catch (err) {
+		return {
+			ok: false,
+			errors: [`JSON 解析失败：${err instanceof Error ? err.message : String(err)}`],
+		};
+	}
+	const checked = validatePreset(raw, surfDefaults);
+	if (!checked.preset) {
+		return {
+			ok: false,
+			errors: checked.errors.length ? checked.errors : [t("sp.presetBar.importFail")],
+		};
+	}
+	// 用户导入的预设永远是自定义：去掉数据里的 frozen 标记，避免误带入冻结状态
+	const { frozen: _ignoredFrozen, ...imported } = checked.preset;
+	let preset: ScenePreset = imported;
+	if (findScenePreset(preset.id)) {
+		let n = 2;
+		const base = preset.id;
+		while (findScenePreset(`${base}-${n}`)) n++;
+		preset = { ...preset, id: `${base}-${n}` };
+	}
+	userPresets = [...userPresets, preset];
+	let storageWarning = false;
+	try {
+		localStorage.setItem(PRESET_USER_KEY, JSON.stringify(userPresets));
+	} catch {
+		storageWarning = true;
+	}
+	applyScenePreset(preset.id);
+	return {
+		ok: true,
+		errors: storageWarning ? [t("sp.presetBar.saveFailed")] : [],
+		name: preset.name,
+	};
+}
+function exportScenePreset(): void {
+	const active = findScenePreset(activePresetId);
+	let meta: {
+		id: string;
+		name: string;
+		nameEn?: string;
+		note?: string;
+		noteEn?: string;
+		swatch?: string[];
+	};
+	let controls: PresetControl[] = [];
+	if (active) {
+		const values = presetControlValues(active);
+		meta = { id: active.id, name: active.name };
+		if (active.nameEn) meta.nameEn = active.nameEn;
+		if (active.note) meta.note = active.note;
+		if (active.noteEn) meta.noteEn = active.noteEn;
+		if (active.swatch) meta.swatch = active.swatch;
+		controls = active.controls.map((c) => {
+			const v = values[c.id];
+			if (c.type === "slider" && typeof v === "number") return { ...c, default: v };
+			if (c.type === "toggle" && typeof v === "boolean") return { ...c, default: v };
+			if (c.type === "color" && v && typeof v === "object")
+				return { ...c, default: v as PresetColorValue };
+			return c;
+		});
+	} else {
+		const now = new Date();
+		const pad = (n: number): string => String(n).padStart(2, "0");
+		meta = {
+			id: `custom-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`,
+			name: getLocale().startsWith("zh") ? "我的场景" : "My scene",
+		};
+	}
+	const preset = presetFromSurf(surf, meta, controls);
+	const blob = new Blob([serializePreset(preset)], { type: "application/json" });
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement("a");
+	a.href = url;
+	a.download = `${preset.id}.json`;
+	document.body.append(a);
+	a.click();
+	a.remove();
+	window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+const scenePresetPanelApi: ScenePresetPanelApi = {
+	list: () => allScenePresets(),
+	activeId: () => activePresetId,
+	values: () => {
+		const preset = findScenePreset(activePresetId);
+		return preset ? presetControlValues(preset) : {};
+	},
+	themeAccent: () => sceneThemeAccent(),
+	onSelect: (id) => applyScenePreset(id),
+	onControl: (controlId, value) => updateScenePresetControl(controlId, value),
+	onCommit: () => settingsPanel.refresh(),
+	onImport: (text) => importScenePresetText(text),
+	onExport: () => exportScenePreset(),
+};
+
 // 测试台模式：不建面板，用同形状桩占位（panelHandle?.syncDerived() 等调用点照常通过）
 const settingsPanel: SettingsPanelHandle = BENCH
 	? { el: document.createElement("div"), refresh: () => {}, syncDerived: () => {}, syncPerf: () => {}, setPerfVisible: () => {} }
@@ -9749,7 +10082,7 @@ const settingsPanel: SettingsPanelHandle = BENCH
 				}
 			}
 			applySurf(patch); // 落盘在 applySurf 里统一做（saveSurf）
-		}, () => shell.openCache("texture"), () => player?.playing === true, shell, resetAllSurf, resetSurfPage);
+		}, () => shell.openCache("texture"), () => player?.playing === true, shell, resetAllSurf, resetSurfPage, scenePresetPanelApi);
 panelHandle = settingsPanel;
 // 竖屏（底栏）与超宽（侧栏）两种收纳态：设置面板当贴边抽屉用，默认收起，
 // 由「场景设置」按钮就地展开。回到横屏/中窄那两档时把它放回来——
@@ -10790,7 +11123,8 @@ const exportApi: ExportApi = {
 		// 关闭时仅恢复动画循环，不自动续播（交由用户控制）
 	},
 	exportModel: (opts, on) => exportModelFile(opts, on),
-	exportVideo: (opts, on, cancelled) => exportVideoFile(opts, on, cancelled),
+	exportVideo: (opts, on, cancelled, onDegrade) =>
+		exportVideoFile(opts, on, cancelled, onDegrade),
 	exportImage: (opts, on) => exportImageFile(opts, on),
 	exportProject: async (opts, on) => {
 		on("preparing", 0.2, undefined);
@@ -11332,90 +11666,48 @@ async function exportModelFile(
 }
 
 // ── 视频导出 ──────────────────────────────────────────────────────
-const QUALITY_HEIGHT: Record<VideoExportOpts["quality"], number> = {
-	"720p": 720,
-	"1080p": 1080,
-	"1440p": 1440,
-	"2160p": 2160,
-};
-const HEIGHT_TIERS = [720, 1080, 1440, 2160];
-/** 码率档（面板 低/中/高）：中 = 原自动值 */
-const BITRATE_TIER_MUL: Record<VideoExportOpts["bitrateTier"], number> = {
-	low: 0.6,
-	mid: 1,
-	high: 1.6,
-};
-
-function isLowPerf(): boolean {
-	const policy = getDevicePolicy();
-	return policy.tier <= 2 || policy.mode === 'performance';
-}
-
-/** 探测某组 H.264 参数是否被当前浏览器/硬件编码支持 */
-async function probeH264(
-	w: number,
-	h: number,
-	fps: number,
-	bitrate: number,
-): Promise<boolean> {
-	if (typeof VideoEncoder === "undefined" || !VideoEncoder.isConfigSupported)
+const encodeProbeCache = new Map<string, boolean>();
+/** 按真实分辨率/帧率探测浏览器 H.264 编码能力：与 VideoExporter 共用同一套候选档位，
+ *  按 H.264 level 宏块上限筛选（旧实现固定探测 Baseline 3.1，会把 1080p+/60fps 误判为不支持）。 */
+async function probeEncodeSupport(cfg: {
+	width: number;
+	height: number;
+	fps: number;
+	bitrate: number;
+}): Promise<boolean> {
+	if (
+		typeof VideoEncoder === "undefined" ||
+		typeof VideoEncoder.isConfigSupported !== "function"
+	)
 		return false;
-	try {
-		const res = await VideoEncoder.isConfigSupported({
-			codec: "avc1.42001f",
-			width: w,
-			height: h,
-			bitrate,
-			framerate: fps,
-		});
-		return !!res?.supported;
-	} catch {
-		return false;
-	}
-}
-
-function bitrateFor(h: number, fps: number): number {
-	const base =
-		h <= 720
-			? 6_000_000
-			: h <= 1080
-				? 10_000_000
-				: h <= 1440
-					? 18_000_000
-					: 32_000_000;
-	return Math.round(base * (fps >= 60 ? 1.5 : 1));
-}
-
-/** 从用户期望档位出发，按硬件能力逐级降级，返回实际可用的尺寸/帧率/码率 */
-async function pickVideoConfig(
-	wantH: number,
-	wantFps: number,
-	aspect: number,
-	bitrateMul = 1,
-): Promise<{ w: number; h: number; fps: number; bitrate: number; downgraded: string[] }> {
-	const policy = getDevicePolicy();
-	const downgraded: string[] = [];
-	const maxH = Math.min(wantH, policy.exportMaxHeight);
-	const maxFps = Math.min(wantFps, policy.exportMaxFps);
-	if (wantH > maxH || wantFps > maxFps)
-		downgraded.push(`设备策略已封顶 ${maxH}p / ${maxFps}fps`);
-
-	for (let hi = HEIGHT_TIERS.indexOf(maxH); hi >= 0; hi--) {
-		const h = HEIGHT_TIERS[hi]!;
-		let w = Math.round(h * aspect);
-		w -= w % 2;
-		if (w > 4096) w = 4096 - (4096 % 2);
-		for (const fps of [maxFps, 30, 24]) {
-			if (fps > maxFps) continue;
-			const bitrate = Math.round(bitrateFor(h, fps) * bitrateMul);
-			if (await probeH264(w, h, fps, bitrate)) {
-				if (h < wantH) downgraded.push(`画质已降级到 ${h}p`);
-				if (fps < wantFps) downgraded.push(`帧率已降级到 ${fps}fps`);
-				return { w, h, fps, bitrate, downgraded };
+	const key = `${cfg.width}x${cfg.height}@${cfg.fps}:${cfg.bitrate}`;
+	const cached = encodeProbeCache.get(key);
+	if (cached !== undefined) return cached;
+	let supported = false;
+	const candidates = codecCandidatesFor(cfg.width, cfg.height, cfg.fps, "h264");
+	for (const accel of ["prefer-hardware", "no-preference"] as const) {
+		for (const c of candidates) {
+			try {
+				const res = await VideoEncoder.isConfigSupported({
+					codec: c.codecString,
+					width: cfg.width,
+					height: cfg.height,
+					bitrate: cfg.bitrate,
+					framerate: cfg.fps,
+					hardwareAcceleration: accel,
+				});
+				if (res?.supported) {
+					supported = true;
+					break;
+				}
+			} catch {
+				/* 该候选不被此浏览器识别，继续试下一档 */
 			}
 		}
+		if (supported) break;
 	}
-	throw new Error(t("ex.err.h264"));
+	encodeProbeCache.set(key, supported);
+	return supported;
 }
 
 /** 把 ParsedMidi 离线渲染到与视频相同的显示时间轴。
@@ -11535,6 +11827,7 @@ async function exportVideoFile(
 	opts: VideoExportOpts,
 	onProgress: ExportProgress,
 	isCancelled: () => boolean,
+	onDegrade?: (info: VideoDegradeInfo) => Promise<VideoDegradeChoice>,
 ): Promise<void> {
 	let total = dispTotal();
 	if (!allElems.length) throw new Error(t("ex.noScore"));
@@ -11572,14 +11865,74 @@ async function exportVideoFile(
 		const c = cropRectFor(view.w, view.h, ratio);
 		return { x: view.x + c.x, y: view.y + c.y, w: c.w, h: c.h };
 	})();
-	const cfg = await pickVideoConfig(
-		QUALITY_HEIGHT[opts.quality],
-		opts.fps,
-		rc.w / rc.h,
-		BITRATE_TIER_MUL[opts.bitrateTier],
-	);
-	if (cfg.downgraded.length)
-		console.info("[导出] 视频参数降级：", cfg.downgraded.join("；"));
+	// 设备上限取顶栏「设备与性能」的 DevicePolicy（含手动档位 / 性能模式 / 自定义上限）；
+	// 浏览器编码能力按真实分辨率与帧率探测。自动降级前必须经过 onDegrade 明确告知用户。
+	const policy = getDevicePolicy();
+	const planReq = {
+		wantHeight: QUALITY_HEIGHT[opts.quality],
+		wantFps: opts.fps,
+		aspect: rc.w / rc.h,
+		bitrateMul: BITRATE_TIER_MUL[opts.bitrateTier],
+		policy,
+		probe: probeEncodeSupport,
+	};
+	let chosen = await planVideoConfig(planReq);
+	if (!chosen) throw new Error(t("ex.err.h264"));
+	let forced = false;
+	if (chosen.degraded) {
+		const reasons: string[] = [];
+		if (chosen.policyCapped)
+			reasons.push(
+				t("ex.degrade.policy", {
+					tier: chosen.policyLimit.tier,
+					h: chosen.policyLimit.maxHeight,
+					fps: chosen.policyLimit.maxFps,
+				}),
+			);
+		if (chosen.browserCapped)
+			reasons.push(
+				t("ex.degrade.browser", {
+					wantH: chosen.requestedH,
+					wantFps: chosen.requestedFps,
+					h: chosen.h,
+					fps: chosen.fps,
+				}),
+			);
+		if (onDegrade) {
+			const choice = await onDegrade({
+				requested: {
+					width: chosen.requestedW,
+					height: chosen.requestedH,
+					fps: chosen.requestedFps,
+				},
+				actual: { width: chosen.w, height: chosen.h, fps: chosen.fps },
+				reasons,
+				policyCapped: chosen.policyCapped,
+				browserCapped: chosen.browserCapped,
+				policyLimit: chosen.policyLimit,
+			});
+			if (choice === "cancel") {
+				const e = new Error(t("ex.cancelled"));
+				e.name = "AbortError";
+				throw e;
+			}
+			if (choice === "force") {
+				const forcedPlan = await planVideoConfig({ ...planReq, forceOriginal: true });
+				if (!forcedPlan) throw new Error(t("ex.err.h264"));
+				chosen = forcedPlan;
+				forced = true;
+				console.info(
+					"[导出] 用户选择无视风险，按原清晰度导出：",
+					`${chosen.w}×${chosen.h} · ${chosen.fps}fps`,
+				);
+			} else {
+				console.info("[导出] 用户接受视频参数降级：", reasons.join("；"));
+			}
+		} else {
+			console.info("[导出] 视频参数降级：", reasons.join("；"));
+		}
+	}
+	const cfg = chosen;
 
 	flushLegacySpec();
 	const frozenSpec = editor!.frozenSnapshot();
@@ -11647,6 +12000,7 @@ async function exportVideoFile(
 			...(audio ? { audio } : {}),
 			filename: exportBaseName() + ".mp4",
 			codec: "h264",
+			forceCodec: forced,
 			onProgress: (stage: string, pct: number) => {
 				if (stage.includes("audio")) onProgress("audio", 0.95, t("ex.note.encAudio"));
 				else if (stage === "Encoding") onProgress("video", pct);

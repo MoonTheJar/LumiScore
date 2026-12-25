@@ -3,7 +3,7 @@
 // （piano-samples.ts，仅钢琴类）→ 内置 Tone 合成器，绝不让音符静默。
 // 所有音色暴露 output 节点：播放器把每轨 output → Gain（音量/静音）→ destination
 import { Chorus, Filter, FMSynth, Gain, MembraneSynth, MetalSynth, NoiseSynth, PolySynth, Reverb, Synth } from 'tone'
-import { createSoundfontRuntime, GM_PROGRAM_NAMES, resolveSoundfontName, type InstrumentRuntime } from './smplr-soundfont'
+import { createSoundfontRuntime, GM_PROGRAM_NAMES, resolveSoundfontName, type InstrumentRuntime, type SoundLoadDetail } from './smplr-soundfont'
 import { createPianoSampleRuntime } from './piano-samples'
 import { getAutoSoundfont } from '../shared/audio-prefs'
 
@@ -15,8 +15,10 @@ export type SoundSourceKind = 'online' | 'pianoSample' | 'synth'
 export interface CreateInstrumentOptions {
   /** 强制音源：跳过在线直接用本地采样/合成器；online = 用户显式选用的在线音色（不受全局自动开关限制） */
   force?: 'pianoSample' | 'synth' | 'online'
-  /** 在线逐音下载进度（loaded/total；整包成功统一报 1/1） */
+  /** 加载进度（loaded/total） */
   onProgress?: (loaded: number, total: number) => void
+  /** 分阶段加载明细（下载/解码/激活），供播控面板展示精确进度 */
+  onDetail?: (detail: SoundLoadDetail) => void
   /** 最终生效音源（加载完成时上报一次） */
   onSource?: (src: SoundSourceKind) => void
 }
@@ -389,38 +391,48 @@ export async function createInstrument(
   sfName?: string | null,
   opts?: CreateInstrumentOptions,
 ): Promise<InstrumentRuntime> {
-  const { force, onProgress, onSource } = opts ?? {}
-  if (id === 'drums') {
+  const { force, onProgress, onDetail, onSource } = opts ?? {}
+  // 用户显式选择音源时优先于轨乐器硬编码（旧代码把鼓/拨弦写死在 force 之前，
+  // 导致鼓轨/拨弦轨在播控里选任何音色都完全不生效）。
+  if (!force && id === 'drums') {
     onSource?.('synth')
     try { return createDrumKit() } catch { return safeBasicVoice() }
   }
-  if (id === 'pluck') {
+  if (!force && id === 'pluck') {
     onSource?.('synth')
     try { return createPluck() } catch { return safeBasicVoice() }
   }
   // 手动强制音源（音轨面板下拉选择）
   if (force === 'synth') {
     onSource?.('synth')
+    if (id === 'drums') { try { return createDrumKit() } catch { return safeBasicVoice() } }
     try { return synthFallback(id) } catch { return safeBasicVoice() }
   }
   if (force === 'pianoSample') {
     try {
+      opts?.onDetail?.({ phase: 'decode', ratio: 0.1, loaded: 1, total: 10, cached: false })
       const rt = await createPianoSampleRuntime()
+      opts?.onDetail?.({ phase: 'activate', ratio: 1, loaded: 10, total: 10, cached: true })
       onSource?.('pianoSample')
       return rt
     } catch (err) {
-      console.warn('[音色] 本地钢琴采样不可用，回退合成器：', err)
-      onSource?.('synth')
-      try { return synthFallback(id) } catch { return safeBasicVoice() }
+      // 用户显式选的本地钢琴采样失败也向上抛，让面板提示原因并保留原音色，不静默假装成功
+      throw err instanceof Error ? err : new Error(String(err))
     }
   }
   // 一级：在线 soundfont（多镜像竞速）
   // 全局开关关闭时跳过在线下载，直接走本地兜底（省流量）；
   // 但用户在下拉里显式选用的在线音色不受该开关限制（否则选了也不生效）
   const want = sfName ?? ID_TO_SF[id] ?? null
-  if (want && (force === 'online' || getAutoSoundfont())) {
+  if (force === 'online') {
+    if (!want) throw new Error('未指定在线音色')
+    const rt = await createSoundfontRuntime(want, onProgress, onDetail)
+    onSource?.('online')
+    return rt
+  }
+  if (want && getAutoSoundfont()) {
     try {
-      const rt = await createSoundfontRuntime(want, onProgress)
+      const rt = await createSoundfontRuntime(want, onProgress, onDetail)
       onSource?.('online')
       return rt
     } catch (err) {

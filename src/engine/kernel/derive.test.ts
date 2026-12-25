@@ -510,7 +510,7 @@ describe('impacts and seeded sparks', () => {
     const eventId = hash32('score', 'impact-track', 0, 0, 0)
     expect(state.impacts.rings).toEqual([{
       eventId,
-      slot: eventId % 8,
+      slot: 0,
       targetIdx: 0,
       position: [1, 2, 0.002],
       age: 0,
@@ -524,6 +524,22 @@ describe('impacts and seeded sparks', () => {
     expect(flashing.brightness).toBe(0.5)
     expect(deriveSceneState(spec, derived, 12, 77).impacts.flashes).toEqual([])
     expect(deriveSceneState(spec, derived, 30, 77).impacts.rings).toEqual([])
+  })
+
+  it('caps concurrent rings with a fixed budget, keeping the newest events', () => {
+    const N = 80
+    const spec = makeSpec({ surf: { fx: { ringEnabled: true, ringDur: 2 } } })
+    const targets = Array.from({ length: N }, (_, i) => target(`n${i}`, 0, i + 1, 2, 0, 0x112233))
+    const tracks = Array.from({ length: N }, (_, i) => track(
+      `t${String(i).padStart(3, '0')}`,
+      [seg(`s${i}`, 'edge', -0.1, 0, i + 1, 2, i + 1, 2, -1, i)],
+    ))
+    const derived = makeDerived({ duration: 1, visualEnd: 1, total: 1, targets, tracks })
+    const rings = deriveSceneState(spec, derived, 0, 0).impacts.rings
+    expect(rings.length).toBe(64)
+    expect(rings.map((r) => r.slot)).toEqual(Array.from({ length: 64 }, (_, i) => i))
+    expect(rings[0]!.targetIdx).toBe(N - 64)
+    expect(rings[rings.length - 1]!.targetIdx).toBe(N - 1)
   })
 
   it('invalidates cached impact colors when manual color mode or color changes', () => {
@@ -559,7 +575,32 @@ describe('impacts and seeded sparks', () => {
     expect(state.impacts.rings).toEqual([])
   })
 
-  it('keeps only the newest ring in each of the eight slots', () => {
+  it('keeps every simultaneous ring until its own duration ends, without id-modulo eviction', () => {
+    const tracks: KernelTrack[] = []
+    const targets: KernelTarget[] = []
+    const count = 24
+    for (let i = 0; i < count; i++) {
+      // 同一拍位、不同符头：对应一个和弦的多个并行球，而不是依次经过的单音。
+      targets.push(target(`n${i}`, 0, i))
+      tracks.push(track(`t${String(i).padStart(2, '0')}`, [seg(`s${i}`, 'edge', -0.1, 0, i, 0, i, 0, -1, i)]))
+    }
+    const spec = makeSpec({ surf: { fx: { ringEnabled: true, ringDur: 1 } } })
+    const derived = makeDerived({ duration: 1, visualEnd: 1, total: 1, tracks, targets })
+    const atHit = deriveSceneState(spec, derived, 0, 0).impacts.rings
+    expect(atHit).toHaveLength(count)
+    expect(new Set(atHit.map((ring) => ring.eventId)).size).toBe(count)
+    expect(atHit.map((ring) => ring.slot)).toEqual(Array.from({ length: count }, (_, i) => i))
+    expect(new Set(atHit.map((ring) => ring.position[0])).size).toBe(count)
+
+    const later = deriveSceneState(spec, derived, 30, 0).impacts.rings
+    expect(later).toHaveLength(count)
+    // 活跃期间事件身份和位置不变；只有紧凑渲染序号允许随到期事件重排。
+    expect(new Set(later.map((ring) => ring.eventId))).toEqual(new Set(atHit.map((ring) => ring.eventId)))
+    expect(later.every((ring) => ring.age === 0.5)).toBe(true)
+    expect(deriveSceneState(spec, derived, 60, 0).impacts.rings).toEqual([])
+  })
+
+  it('does not let a late event replace an older ring with the same legacy hash slot', () => {
     const tracks: KernelTrack[] = []
     const targets: KernelTarget[] = []
     for (let i = 0; i < 20; i++) {
@@ -567,14 +608,12 @@ describe('impacts and seeded sparks', () => {
       tracks.push(track(`t${String(i).padStart(2, '0')}`, [seg(`s${i}`, 'edge', -0.1, i * 0.01, i, 0, i, 0, -1, i)]))
     }
     const spec = makeSpec({ surf: { fx: { ringEnabled: true, ringDur: 1 } } })
-    const state = deriveSceneState(spec, makeDerived({ duration: 1, visualEnd: 1, total: 1, tracks, targets }), 12, 0)
-    const expected = new Map<number, number>()
-    for (let i = 0; i < 20; i++) {
-      const id = hash32('score', `t${String(i).padStart(2, '0')}`, 0, i, 0)
-      expected.set(id % 8, id)
-    }
-    expect(state.impacts.rings).toHaveLength(expected.size)
-    for (const ring of state.impacts.rings) expect(ring.eventId).toBe(expected.get(ring.slot))
+    const derived = makeDerived({ duration: 1, visualEnd: 1, total: 1, tracks, targets })
+    const state = deriveSceneState(spec, derived, 12, 0)
+    const expected = new Set<number>()
+    for (let i = 0; i < 20; i++) expected.add(hash32('score', `t${String(i).padStart(2, '0')}`, 0, i, 0))
+    expect(state.impacts.rings).toHaveLength(20)
+    expect(new Set(state.impacts.rings.map((ring) => ring.eventId))).toEqual(expected)
   })
 
   it('matches spawnSparks random draws and analytic ballistic motion', () => {

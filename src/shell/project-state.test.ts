@@ -18,6 +18,26 @@ describe('project state round-trip', () => {
     expect(state.session['lumiscore.midiOrig']).toBeUndefined()
   })
 
+  it('clears same-name local trackPrefs when the package carries none', () => {
+    localStorage.setItem('lumiscore.trackPrefs.QA', JSON.stringify({ t0: { sound: { kind: 'synth' } } }))
+    const state: ProjectState = {
+      version: 2,
+      app: 'QA',
+      exportedAt: '',
+      step: 3,
+      name: 'QA',
+      session: { 'lumiscore.name': 'QA' },
+      prefs: {},
+      surf: null,
+      cam: null,
+      time: null,
+      resources: [],
+      trackPrefs: null,
+    }
+    applyProjectState(state)
+    expect(localStorage.getItem('lumiscore.trackPrefs.QA')).toBeNull()
+  })
+
   it('collects performance and floating FPS preferences', () => {
     localStorage.setItem('lumiscore.customFpsLimit', '45')
     localStorage.setItem('lumiscore.customDprLimit', '1.25')

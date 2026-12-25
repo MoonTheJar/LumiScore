@@ -20,8 +20,10 @@ const TIME_EPS = 1e-6
 const TRAIL_SAMPLE_DT = 0.012
 const TRAIL_REF_SEC = 0.8
 const TRAIL_JOIN_MAX_DIST = 2
-const RING_SLOTS = 8
 const SPARK_SLOTS = 360
+/** 同帧并发圆晕的性能预算：极高密度/全和弦同刻时只保留最新（最亮）的一批，
+ *  旧环此时已接近寿命末端、alpha 很低，裁掉几乎不可见；同时限制 ringPool 规模。 */
+export const RING_MAX_ACTIVE = 64
 const FLASH_DUR = 0.18
 const SPARK_MAX_LIFE = 0.9
 const GRAVITY = 6
@@ -534,21 +536,32 @@ function forEachActiveImpact(
 function buildRings(events: ImpactEvent[], spec: ProjectSpec, visualTime: number): RingState[] {
   if (!spec.surf.fx.ringEnabled || spec.surf.fx.ring <= 0) return []
   const duration = Math.max(1e-4, spec.surf.fx.ringDur)
-  const slots = new Map<number, RingState>()
+  const rings: RingState[] = []
+  // slot 只是本帧的紧凑渲染序号，不是事件身份。旧实现用 eventId % 8 做
+  // Map 键，同刻和弦/密集经过句一旦碰撞，后一个事件会覆盖尚未播完的前
+  // 一个，表现为圆晕突然消失或和弦只亮一个。这里保留窗口内的全部事件；
+  // 某个旧事件到期后序号会前移，但每帧都按 state 全量重绑网格，不会把
+  // 上一轮的关闭定时器误用到新事件上。
   forEachActiveImpact(events, visualTime, duration, event => {
     const age = visualTime - event.eventT
     if (age >= duration) return
-    const slot = event.eventId % RING_SLOTS
-    slots.set(slot, {
+    rings.push({
       eventId: event.eventId,
-      slot,
+      slot: rings.length,
       targetIdx: event.node,
-      position: [...event.position],
+      // 撞击事件由 WeakMap 缓存且只读；直接复用坐标，避免每帧为每个环
+      // 分配新数组。渲染层只读取 x/y/z，不会修改该值。
+      position: event.position,
       age: Math.max(0, age),
       color: event.color,
     })
   })
-  return [...slots.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1])
+  if (rings.length > RING_MAX_ACTIVE) {
+    // 事件按时间升序，保留尾部（最新）的预算数量，并重排紧凑槽位
+    rings.splice(0, rings.length - RING_MAX_ACTIVE)
+    for (let i = 0; i < rings.length; i++) rings[i]!.slot = i
+  }
+  return rings
 }
 
 /** 连续弹道解析；每次触地后水平速度乘 0.6，竖直速度乘 -0.35 并应用主实现的静止阈值。 */

@@ -10,14 +10,60 @@ export interface AutoGraph { edges: AutoEdge[]; chain: AutoEdge[]; terminals: Se
 
 export const DEFAULT_AUTO_POLICY: AutoPolicy = { scope: 'voiceStable', succ: 'onset' }
 
+export interface GraceMigrationPath {
+  trackKey: string
+  auto: Array<[string, string]>
+  manual: Array<[string, string]>
+  graceEdgesMigrated?: boolean
+}
+
+/**
+ * 0.2.0 之前的存档不会包含新放行的倚音同拍位边。只给尚未迁移的路径补一次；
+ * 完成标记由调用方随 store 持久化。之后的 AI replace / 工程导入即使刻意没有
+ * 某条边，也不会在下次进入时被这里重新加回。
+ */
+export function migrateLegacyGraceEdges(
+  paths: GraceMigrationPath[],
+  candidatesByTrack: ReadonlyMap<string, ReadonlyArray<readonly [string, string]>>,
+  heads: readonly XmlHead[],
+  removed: ReadonlyArray<readonly [string, string]>,
+): boolean {
+  const headById = new Map(heads.map((h) => [h.noteId, h]))
+  const pairKey = (a: string, b: string): string => (a < b ? `${a}|${b}` : `${b}|${a}`)
+  const removedKeys = new Set(removed.map(([a, b]) => pairKey(a, b)))
+  let changed = false
+  for (const path of paths) {
+    if (path.graceEdgesMigrated === true) continue
+    const present = new Set([...path.auto, ...path.manual].map(([a, b]) => pairKey(a, b)))
+    for (const pair of candidatesByTrack.get(path.trackKey) ?? []) {
+      const a = headById.get(pair[0])
+      const b = headById.get(pair[1])
+      if (!a || !b || (!a.grace && !b.grace)) continue
+      const key = pairKey(pair[0], pair[1])
+      if (present.has(key) || removedKeys.has(key)) continue
+      path.auto.push([pair[0], pair[1]])
+      present.add(key)
+      changed = true
+    }
+    path.graceEdgesMigrated = true
+  }
+  return changed
+}
+
 export interface XmlHead {
   part: number; measure: number; staff: number; voice: string
   onset: number // 四分音符数（跨小节累计）
   dur: number // 四分音符数
-  chord: boolean; rest: boolean; grace: boolean
+  chord: boolean
+  /** 同一步骤和弦的基础音 ID；根音自身也指向自己，无法确定时为 null。 */
+  chordRootId: string | null
+  rest: boolean; grace: boolean
   graceRole: 'PRE' | 'POST' | 'BRIDGE' | 'UNKNOWN' | null
   graceMainId: string | null
+  /** 同一连续倚音段内的步骤序号；和弦式倚音的多个成员共享一个序号。 */
   graceOrder: number
+  /** 连续倚音段身份（part|staff|voice|段首文档下标），仅倚音有值。 */
+  graceGroup: string | null
   tieStart: boolean; tieStop: boolean; tieCont: boolean
   midi: number | null
   noteId: string
@@ -146,8 +192,8 @@ export function parseXmlHeads(xml: string): XmlHead[] {
         out.push({
           part: pi, measure: mi + 1, staff: s, voice: v,
           onset: pos, dur: qdur,
-          chord, rest, grace,
-          graceRole: null, graceMainId: null, graceOrder: 0,
+          chord, chordRootId: null, rest, grace,
+          graceRole: null, graceMainId: null, graceOrder: 0, graceGroup: null,
           tieStart, tieStop, tieCont: false,
           midi, noteId: k.getAttribute('id') ?? '',
         })
@@ -164,6 +210,16 @@ export function parseXmlHeads(xml: string): XmlHead[] {
       measureStart += advance
     })
   })
+  // 和弦根音只用于识别“倚音所依附的主音和弦”，不改变 onset 或声部归属。
+  const chordRootAt = new Map<string, XmlHead>()
+  for (const h of out) {
+    const lane = `${h.part}|${h.staff}|${h.voice}`
+    if (!h.chord) chordRootAt.set(lane, h)
+    const root = chordRootAt.get(lane)
+    if (root && root.measure === h.measure && Math.abs(root.onset - h.onset) < 1e-6) {
+      h.chordRootId = root.noteId || null
+    }
+  }
   // 倚音拓扑三层标注
   const lm = new Map<string, number[]>()
   out.forEach((h, i) => {
@@ -185,12 +241,26 @@ export function parseXmlHeads(xml: string): XmlHead[] {
       if (nextMain && prevMain) role = 'BRIDGE'
       else if (nextMain) role = 'PRE'
       else if (prevMain) role = 'POST'
-      const main = role === 'POST' ? prevMain : nextMain
+      let main = role === 'POST' ? prevMain : nextMain
+      if (main?.chord) {
+        // POST 的 prevMain 可能是和弦最后一个 <chord/> 副音。回溯到同簇基础音，
+        // 让 graceMainId 始终代表整个主音和弦，而不是某一个副音。
+        for (let k = i - 1; k >= 0; k--) {
+          const candidate = out[idxs[k]!]!
+          if (candidate.grace || candidate.onset !== main.onset) break
+          if (!candidate.chord) { main = candidate; break }
+        }
+      }
+      // graceOrder 表示“第几个装饰步骤”，不是 XML 数组下标：同一步骤里的
+      // <chord/> 副符头共享序号，复倚音的下一个非 chord 符头才递增。
+      let step = 0
       seg.forEach((si, k) => {
         const h = out[si]!
+        if (k > 0 && !h.chord) step++
         h.graceRole = role
         h.graceMainId = main ? main.noteId : null
-        h.graceOrder = k
+        h.graceOrder = step
+        h.graceGroup = `${h.part}|${h.staff}|${h.voice}|${seg[0]}`
       })
       i = j
     }
@@ -204,6 +274,221 @@ export function parseXmlHeads(xml: string): XmlHead[] {
     else if (h.tieStop) {
       if (openTie.has(key)) h.tieCont = true
       if (!h.tieStart) openTie.delete(key)
+    }
+  }
+  return out
+}
+
+/** 自动连线/AI 共用的最小结构信息；XmlHead 可直接传入。 */
+export interface HeadStructure {
+  noteId?: string
+  part?: number
+  measure: number
+  staff?: number
+  voice?: string
+  onset: number
+  chord?: boolean
+  chordRootId?: string | null
+  grace?: boolean
+  graceRole?: XmlHead['graceRole']
+  graceMainId?: string | null
+  graceOrder?: number
+  graceGroup?: string | null
+}
+
+function sameLane(a: HeadStructure, b: HeadStructure): boolean {
+  // AI 的旧数据可能不带 part/staff/voice；缺字段时不因此误拒，完整数据必须同轨。
+  if (a.part !== undefined && b.part !== undefined && a.part !== b.part) return false
+  if (a.staff !== undefined && b.staff !== undefined && a.staff !== b.staff) return false
+  if (a.voice !== undefined && b.voice !== undefined && a.voice !== b.voice) return false
+  return true
+}
+
+function sameGraceStep(a: HeadStructure, b: HeadStructure): boolean {
+  if (!a.grace || !b.grace || a.graceOrder !== b.graceOrder) return false
+  if (a.graceGroup && b.graceGroup) return a.graceGroup === b.graceGroup
+  return sameLane(a, b) && a.measure === b.measure && Math.abs(a.onset - b.onset) < 1e-6
+}
+
+/** 同拍位的两个音是否是“同一步骤的和弦成员”（不能互相串线）。 */
+export function isSameGraceChordStep(a: HeadStructure, b: HeadStructure): boolean {
+  return sameGraceStep(a, b)
+}
+
+/**
+ * 同 measure/onset 时，哪些边仍代表真实的先后顺序。
+ * 普通同刻音是和弦/多声部同时发声，仍然禁止互连；倚音则共用主音拍位，
+ * 必须按 graceGroup + graceOrder / graceMainId 恢复装饰步骤。
+ */
+export function isAllowedSameOnsetEdge(a: HeadStructure, b: HeadStructure): boolean {
+  if (a === b) return false
+  if (!a.grace && !b.grace) return false
+
+  if (a.grace && b.grace) {
+    // 旧 AI/外部数据若没有任何步骤信息，不能仅凭 grace 标志放开同刻边。
+    const hasStepEvidence = a.graceOrder !== undefined || b.graceOrder !== undefined
+      || !!a.graceGroup || !!b.graceGroup
+    if (!hasStepEvidence) return false
+    if (sameGraceStep(a, b)) return false
+    if (a.graceRole === 'POST' && b.graceRole === 'POST'
+      && a.graceMainId && b.graceMainId && a.graceMainId !== b.graceMainId) return false
+    const sameGroup = a.graceGroup && b.graceGroup
+      ? a.graceGroup === b.graceGroup
+      : sameLane(a, b)
+    return !!sameGroup && (b.graceOrder ?? 0) > (a.graceOrder ?? 0)
+  }
+
+  // 前/夹心倚音的最后一步 → 它所依附的主音（含主音和弦成员）。
+  if (a.grace && !b.grace) {
+    if (a.graceRole !== 'PRE' && a.graceRole !== 'BRIDGE') return false
+    if (a.graceMainId && b.noteId === a.graceMainId) return true
+    if (a.graceMainId && b.chordRootId !== undefined) return b.chordRootId === a.graceMainId
+    return sameLane(a, b) && !!b.chord
+  }
+
+  // 主音 → 它的后倚音；主音和弦的其他成员也可接到同一后倚音组。
+  if (!a.grace && b.grace) {
+    if (b.graceRole !== 'POST') return false
+    if (b.graceMainId && a.noteId === b.graceMainId) return true
+    if (b.graceMainId && a.chordRootId !== undefined) return a.chordRootId === b.graceMainId
+    return sameLane(a, b) && (!!a.chord || !b.graceMainId)
+  }
+  return false
+}
+
+/** 结构时间上的严格向前；允许倚音在同一 XML 拍位内按装饰顺序向前。 */
+export function isForwardStructuralEdge(a: HeadStructure, b: HeadStructure): boolean {
+  if (a === b) return false
+  if (a.measure !== b.measure) return a.measure < b.measure
+  if (b.onset > a.onset + 1e-6) return true
+  if (b.onset < a.onset - 1e-6) return false
+  return isAllowedSameOnsetEdge(a, b)
+}
+
+/** 自动图旧过滤的精确替代：只放行有结构依据的倚音同刻边。 */
+export function isBlockedSameOnsetEdge(a: HeadStructure, b: HeadStructure): boolean {
+  const sameOnset = a.measure === b.measure && Math.abs(a.onset - b.onset) < 1e-6
+  return sameOnset && !isAllowedSameOnsetEdge(a, b)
+}
+
+/** 第三页/AI 共同的端点资格：倚音是独立节点；tie 延续、休止和无音高节点仍排除。 */
+export function isLinkableHead(h: XmlHead): boolean {
+  return !!h.noteId && !h.rest && !h.tieCont && h.midi !== null
+}
+
+function medianNumber(xs: number[]): number {
+  if (!xs.length) return NaN
+  const a = [...xs].sort((x, y) => x - y)
+  return a[Math.floor(a.length / 2)]!
+}
+
+/**
+ * 整理倚音的秒级时间，不改变任何普通音符时间。
+ * - timemap 已给出严格递增且位于主音正确一侧的时间时，原样保留；
+ * - 否则按 graceOrder 在前后主音之间分配细微间隔，保证复倚音可分辨；
+ * - 同一 graceOrder 的和弦成员共享一个时间，绝不被排成琶音。
+ * 返回新 Map；缺少可依据的主音/相邻音符时间且自身也无有效时间时不造时间。
+ */
+export function normalizeGraceTimes(
+  hs: readonly XmlHead[],
+  times: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const out = new Map(times)
+  const byId = new Map<string, XmlHead>()
+  hs.forEach((h) => { if (h.noteId) byId.set(h.noteId, h) })
+  const lane = (h: XmlHead): string => `${h.part}|${h.staff}|${h.voice}`
+  const groups = new Map<string, { h: XmlHead; index: number }[]>()
+  hs.forEach((h, index) => {
+    if (!h.grace || !h.noteId) return
+    const key = h.graceGroup ?? `fallback|${lane(h)}|${h.measure}|${h.onset}|${h.graceRole}`
+    const a = groups.get(key) ?? []
+    a.push({ h, index }); groups.set(key, a)
+  })
+
+  for (const entries of groups.values()) {
+    entries.sort((a, b) => a.index - b.index)
+    const first = entries[0]!.h
+    const lastIndex = entries[entries.length - 1]!.index
+    let prev: XmlHead | null = null
+    for (let i = entries[0]!.index - 1; i >= 0; i--) {
+      const h = hs[i]!
+      if (!h.rest && !h.grace && lane(h) === lane(first)) { prev = h; break }
+    }
+    let next: XmlHead | null = null
+    for (let i = lastIndex + 1; i < hs.length; i++) {
+      const h = hs[i]!
+      if (!h.rest && !h.grace && lane(h) === lane(first)) { next = h; break }
+    }
+    const main = (first.graceMainId && byId.get(first.graceMainId))
+      || (first.graceRole === 'POST' ? prev : next)
+      || (first.graceRole === 'POST' ? next : prev)
+    const mainT = main?.noteId ? times.get(main.noteId) : undefined
+    const prevT = prev?.noteId ? times.get(prev.noteId) : undefined
+    const nextT = next?.noteId ? times.get(next.noteId) : undefined
+
+    const steps = new Map<number, XmlHead[]>()
+    for (const { h } of entries) {
+      const a = steps.get(h.graceOrder) ?? []
+      a.push(h); steps.set(h.graceOrder, a)
+    }
+    const ordered = [...steps.entries()].sort((a, b) => a[0] - b[0])
+    const actual: number[] = []
+    let actualComplete = true
+    for (const [, members] of ordered) {
+      const ts = members.map((h) => (h.noteId ? times.get(h.noteId) : undefined))
+        .filter((t): t is number => t !== undefined && Number.isFinite(t))
+      if (!ts.length) { actualComplete = false; break }
+      actual.push(medianNumber(ts))
+    }
+    const role = first.graceRole
+    let actualValid = actualComplete && actual.length === ordered.length
+    if (actualValid) {
+      for (let k = 1; k < actual.length; k++) {
+        if (actual[k]! <= actual[k - 1]! + 1e-5) { actualValid = false; break }
+      }
+      if (actualValid && mainT !== undefined) {
+        // 与主音完全同刻也要重建；否则单倚音没有可感知的进入窗口。
+        if (role === 'POST' && actual[0]! <= mainT + 1e-5) actualValid = false
+        if (role === 'POST' && actual[0]! < mainT - 0.02) actualValid = false
+        if ((role === 'PRE' || role === 'BRIDGE') && actual[actual.length - 1]! >= mainT - 1e-5) actualValid = false
+        if ((role === 'PRE' || role === 'BRIDGE') && actual[actual.length - 1]! > mainT + 0.02) actualValid = false
+      }
+    }
+
+    const assign = (stepIndex: number, t: number): void => {
+      for (const h of ordered[stepIndex]![1]) if (h.noteId) out.set(h.noteId, t)
+    }
+    if (actualValid) {
+      actual.forEach((t, k) => {
+        assign(k, t)
+      })
+      continue
+    }
+
+    const count = ordered.length
+    const beforeMain = role !== 'POST'
+    if (beforeMain && mainT !== undefined) {
+      const start = prevT !== undefined && prevT < mainT
+        ? prevT
+        : mainT - (count + 1) * 0.035
+      const avail = Math.max(0, mainT - start)
+      const delta = avail > 1e-6 ? Math.min(0.035, avail / (count + 1)) : 0.002
+      for (let k = 0; k < count; k++) assign(k, mainT - (count - k) * delta)
+    } else if (!beforeMain && mainT !== undefined) {
+      const end = nextT !== undefined && nextT > mainT
+        ? nextT
+        : mainT + (count + 1) * 0.035
+      const avail = Math.max(0, end - mainT)
+      const delta = avail > 1e-6 ? Math.min(0.035, avail / (count + 1)) : 0.002
+      for (let k = 0; k < count; k++) assign(k, mainT + (k + 1) * delta)
+    } else if (beforeMain && prevT !== undefined) {
+      for (let k = 0; k < count; k++) assign(k, prevT + (k + 1) * 0.02)
+    } else if (!beforeMain && nextT !== undefined) {
+      for (let k = 0; k < count; k++) assign(k, nextT - (count - k) * 0.02)
+    } else if (actualComplete && actual.length) {
+      // 整份谱只有装饰音、没有可参考主音时，也至少保证步骤互不重叠。
+      const base = Math.min(...actual)
+      for (let k = 0; k < count; k++) assign(k, base + k * 0.02)
     }
   }
   return out
@@ -345,42 +630,74 @@ export function computeAutoGraph(hs: (XmlHead | null)[], policy: AutoPolicy): Au
     const ownerOf = new Map<number, number>()
     for (const G of groups) {
       const sound = G.filter((i) => !hs[i]!.grace).sort(portSort)
-      const pre = G.filter((i) => !hs[i]!.chord && (hs[i]!.graceRole === 'PRE' || hs[i]!.graceRole === 'BRIDGE'))
-        .sort((a, b) => hs[a]!.graceOrder - hs[b]!.graceOrder)
-      const posts = G.filter((i) => !hs[i]!.chord && hs[i]!.graceRole === 'POST')
-        .sort((a, b) => hs[a]!.graceOrder - hs[b]!.graceOrder)
-      const chordPre = G.filter((i) => hs[i]!.chord && (hs[i]!.graceRole === 'PRE' || hs[i]!.graceRole === 'BRIDGE'))
-      const chordPost = G.filter((i) => hs[i]!.chord && hs[i]!.graceRole === 'POST')
+      const pre = G.filter((i) => hs[i]!.graceRole === 'PRE' || hs[i]!.graceRole === 'BRIDGE')
+        .sort((a, b) => hs[a]!.graceOrder - hs[b]!.graceOrder || portSort(a, b))
+      const posts = G.filter((i) => hs[i]!.graceRole === 'POST')
+        .sort((a, b) => hs[a]!.graceOrder - hs[b]!.graceOrder || portSort(a, b))
       const rep = sound[0]
-      if (pre.length) {
-        const label = hs[pre[0]!]!.graceRole === 'BRIDGE' ? '夹心倚音' : '前倚音'
-        for (let k = 1; k < pre.length; k++) push(pre[k - 1]!, pre[k]!, `${label}串行（grace_order）`)
-        const tail = pre[pre.length - 1]!
-        for (const p of sound) push(tail, p, sound.length > 1 ? `${label}→和弦各音（并行拆分）` : `${label}→主音`)
+      const byGraceStep = (items: number[]): number[][] => {
+        const map = new Map<number, number[]>()
+        for (const i of items) {
+          const order = hs[i]!.graceOrder
+          const a = map.get(order) ?? []
+          a.push(i); map.set(order, a)
+        }
+        return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
       }
+      const graceGuard = (s: number, t: number): boolean => isAllowedSameOnsetEdge(hs[s]!, hs[t]!)
+      const preSteps = byGraceStep(pre)
+      const preLabel = pre.some((i) => hs[i]!.graceRole === 'BRIDGE') ? '夹心倚音' : '前倚音'
+      for (let k = 1; k < preSteps.length; k++) {
+        connectPorts(preSteps[k - 1]!, preSteps[k]!, `${preLabel}步骤串行`, false, graceGuard)
+      }
+      if (preSteps.length && sound.length) {
+        connectPorts(
+          preSteps[preSteps.length - 1]!, sound,
+          sound.length > 1 ? `${preLabel}→主音和弦` : `${preLabel}→主音`,
+          false, graceGuard,
+        )
+      }
+
+      // 后倚音必须按 graceMainId 挂回各自的主音；和弦式后倚音同一步共享端口，
+      // 不同步骤之间才串行，避免把同时发声的和弦成员互相连接。
+      const tailsOf = new Map<number, number[]>()
+      const postOwners = new Map<number, number>()
       if (rep !== undefined) {
-        for (const gp of chordPre) push(gp, rep, '前倚音（和弦式）')
-        for (const gp of chordPost) push(rep, gp, '后倚音（和弦式）')
+        const byOwner = new Map<number, number[]>()
+        for (const p of posts) {
+          const gid = hs[p]!.graceMainId
+          let owner = gid ? sound.find((mm) => hs[mm]!.noteId === gid) : undefined
+          if (owner === undefined) owner = rep
+          postOwners.set(p, owner)
+          const list = byOwner.get(owner) ?? []
+          list.push(p); byOwner.set(owner, list)
+        }
+        for (const [owner, items] of byOwner) {
+          const steps = byGraceStep(items)
+          let prev: number[] = [owner]
+          for (let k = 0; k < steps.length; k++) {
+            connectPorts(prev, steps[k]!, k === 0 ? '主音→后倚音' : '后倚音步骤串行', false, graceGuard)
+            prev = steps[k]!
+          }
+          tailsOf.set(owner, prev)
+        }
       }
-      const tailOf = new Map<number, number>()
-      for (const p of posts) {
-        const gid = hs[p]!.graceMainId
-        let owner = gid ? sound.find((mm) => hs[mm]!.noteId === gid) : undefined
-        if (owner === undefined) owner = rep
-        if (owner === undefined) continue
-        const prev = tailOf.get(owner)
-        push(prev ?? owner, p, prev === undefined ? '主音→后倚音' : '后倚音串行')
-        tailOf.set(owner, p)
+      const postSteps = byGraceStep(posts)
+      if (rep === undefined) {
+        // 缺少主音的末尾倚音簇：仍按装饰步骤连接，不按和弦成员逐个串。
+        for (let k = 1; k < postSteps.length; k++) {
+          connectPorts(postSteps[k - 1]!, postSteps[k]!, '无主音簇步骤串行', false, graceGuard)
+        }
       }
-      const ins: number[] = pre.length ? [pre[0]!]
+      const firstPre = preSteps[0] ?? []
+      const firstPost = postSteps[0] ?? []
+      const lastPost = postSteps[postSteps.length - 1] ?? []
+      const ins: number[] = firstPre.length ? [...firstPre]
         : sound.length ? [...sound]
-        : posts.length ? [posts[0]!] : [...G]
+        : firstPost.length ? [...firstPost] : [...G]
       const outs: { node: number; owner: number }[] = sound.length
-        ? sound.map((s) => ({ node: tailOf.get(s) ?? s, owner: s }))
-        : posts.length ? [{ node: posts[posts.length - 1]!, owner: posts[posts.length - 1]! }] : []
-      if (!sound.length && posts.length > 1) {
-        for (let k = 1; k < posts.length; k++) push(posts[k - 1]!, posts[k]!, '无主音簇串行（末尾倚音）')
-      }
+        ? sound.flatMap((s) => (tailsOf.get(s) ?? [s]).map((node) => ({ node, owner: s })))
+        : lastPost.map((node) => ({ node, owner: postOwners.get(node) ?? node }))
       for (const o of outs) ownerOf.set(o.node, o.owner)
       infos.push({ onset: hs[G[0]!]!.onset, sound, ins, outs })
     }

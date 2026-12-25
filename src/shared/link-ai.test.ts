@@ -10,9 +10,9 @@ import {
 } from './link-ai'
 
 const positions = new Map([
-  ['n1', { measure: 1, onset: 0, endpoint: true }],
-  ['n2', { measure: 1, onset: 1, endpoint: true }],
-  ['n3', { measure: 2, onset: 0, endpoint: true }],
+  ['n1', { noteId: 'n1', measure: 1, onset: 0, endpoint: true }],
+  ['n2', { noteId: 'n2', measure: 1, onset: 1, endpoint: true }],
+  ['n3', { noteId: 'n3', measure: 2, onset: 0, endpoint: true }],
 ])
 const noteIds = new Set(positions.keys())
 const fp = scoreFingerprint('<score>x</score>')
@@ -107,6 +107,36 @@ describe('link-ai 覆盖前校验', () => {
     const dup = validPatch()
     dup.paths.push({ ...dup.paths[0]! })
     expect(validate(dup).errors.join('\n')).toContain('重复')
+  })
+
+  it('接受合法复倚音同拍位步骤，仍拒绝普通同刻和弦与同步骤倚音互连', () => {
+    const gracePositions = new Map([
+      ['g1', { noteId: 'g1', measure: 1, onset: 1, endpoint: true, grace: true, graceRole: 'BRIDGE' as const, graceMainId: 'm1', graceOrder: 0, graceGroup: 'g' }],
+      ['g1c', { noteId: 'g1c', measure: 1, onset: 1, endpoint: true, grace: true, chord: true, graceRole: 'BRIDGE' as const, graceMainId: 'm1', graceOrder: 0, graceGroup: 'g' }],
+      ['g2', { noteId: 'g2', measure: 1, onset: 1, endpoint: true, grace: true, graceRole: 'BRIDGE' as const, graceMainId: 'm1', graceOrder: 1, graceGroup: 'g' }],
+      ['m1', { noteId: 'm1', measure: 1, onset: 1, endpoint: true, grace: false, chord: false }],
+      ['m1c', { noteId: 'm1c', measure: 1, onset: 1, endpoint: true, grace: false, chord: true }],
+    ])
+    const ids = new Set(gracePositions.keys())
+    const raw = validPatch()
+    raw.paths[0]!.auto = [['g1', 'g2'], ['g2', 'm1']]
+    raw.paths[0]!.manual = []
+    const ok = validateLinkAiPatch(raw as any, {
+      noteIds: ids, positions: gracePositions, fingerprint: fp, currentPathIds: new Set(['p1']),
+    })
+    expect(ok.errors).toEqual([])
+
+    raw.paths[0]!.auto = [['g1', 'g1c']]
+    const sameStep = validateLinkAiPatch(raw as any, {
+      noteIds: ids, positions: gracePositions, fingerprint: fp, currentPathIds: new Set(['p1']),
+    })
+    expect(sameStep.errors.join('\n')).toContain('同刻边')
+
+    raw.paths[0]!.auto = [['m1', 'm1c']]
+    const chord = validateLinkAiPatch(raw as any, {
+      noteIds: ids, positions: gracePositions, fingerprint: fp, currentPathIds: new Set(['p1']),
+    })
+    expect(chord.errors.join('\n')).toContain('同刻边')
   })
 
   it('非法颜色/锚点与 policy 被拒绝；merge 新路径只给警告', () => {

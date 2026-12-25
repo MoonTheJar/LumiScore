@@ -3,6 +3,7 @@
 // 音频/播放/悬浮窗位置等）。3D 场景整份 surf 由 3dpreview 持久化到 SURF_KEY，这里只搬运。
 import { wholeUrl } from "../shared/soundfont-urls";
 import {
+	clearTrackPrefs,
 	readTrackPrefs,
 	writeTrackPrefs,
 	type TrackPrefs,
@@ -63,6 +64,9 @@ export const PREF_KEYS = [
 	"lumiscore.landscapeChrome",
 	"lumiscore.recentColors",
 	"lumiscore.svgTextToPath",
+	"lumiscore.preset.active.v1",
+	"lumiscore.preset.values.v1",
+	"lumiscore.presets.user.v1",
 ] as const;
 
 export interface ResourceEntry {
@@ -302,12 +306,13 @@ export function applyProjectState(state: ProjectState, opts: ApplyProjectOpts = 
 		if (Array.isArray(state.resources) && state.resources.length)
 			localStorage.setItem("lumiscore.resourceRestore", JSON.stringify(state.resources));
 		else localStorage.removeItem("lumiscore.resourceRestore");
-		// 音轨偏好属于谱面数据（不是本机偏好）：包里有就还原，不受 preferences 开关影响
-		if (state.trackPrefs && typeof state.trackPrefs === "object") {
-			writeTrackPrefs(
-				state.session?.["lumiscore.name"] ?? state.name ?? "score",
-				state.trackPrefs,
-			);
+		// 音轨偏好属于谱面数据（不是本机偏好）：包里有就还原，不受 preferences 开关影响；
+		// 包内未包含时必须清掉本机同名曲目的旧偏好，否则导入新工程会串上本机旧音色/音量。
+		const scoreKey = state.session?.["lumiscore.name"] ?? state.name ?? "score";
+		if (state.trackPrefs && typeof state.trackPrefs === "object" && Object.keys(state.trackPrefs).length) {
+			writeTrackPrefs(scoreKey, state.trackPrefs);
+		} else {
+			clearTrackPrefs(scoreKey);
 		}
 	} catch {
 		/* noop */

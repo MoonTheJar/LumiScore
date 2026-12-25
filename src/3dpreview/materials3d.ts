@@ -241,8 +241,16 @@ function standard(
 	return m;
 }
 
+export function isAnyPreset(value: unknown): value is AnyPreset {
+	return value === "glass" || (typeof value === "string" && Object.prototype.hasOwnProperty.call(PRESET_DEFS, value));
+}
+
 function defOf(preset: AnyPreset): PresetDef {
-	return preset === "glass" ? GLASS_DEF : PRESET_DEFS[preset];
+	// 防御性兜底：存档 / 工程包 / 外部预设把 preset 写成 null 或未知字符串时，
+	// 也不能在材质函数里读 undefined.base 把第五页拖崩。
+	if (preset === "glass") return GLASS_DEF;
+	if (isAnyPreset(preset)) return PRESET_DEFS[preset as SurfacePreset];
+	return PRESET_DEFS.paper;
 }
 
 export function baseColorOf(preset: AnyPreset): number {

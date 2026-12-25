@@ -11,6 +11,7 @@ import {
   Mp4OutputFormat,
   Output,
 } from 'mediabunny'
+import { codecCandidatesFor, forcedCodecFor } from './video-export-plan'
 
 export type ExportStage =
   | 'Preparing video'
@@ -32,6 +33,8 @@ export interface ExportOptions {
   mode?: ExportMode
   filename?: string
   codec?: 'h264' | 'h265'
+  /** 用户选择「无视风险，继续原清晰度导出不降级」：跳过 isConfigSupported 探测，按尺寸直接选最高档 */
+  forceCodec?: boolean
   onProgress?: ExportProgressCallback
   onRenderFrame: (time: number, dt: number) => void | Promise<void>
   onSeek: (time: number) => void
@@ -45,6 +48,7 @@ interface CodecPlan {
   codecString: string // e.g. 'avc1.640028'
   muxerCodec: 'avc' | 'hevc' | 'vp9' | 'av1'
   label: string
+  hardwareAcceleration: HardwareAcceleration
 }
 
 const DEFAULT_FPS = 30
@@ -109,7 +113,7 @@ export class VideoExporter {
     const queueHigh = Math.max(2, Math.min(MAX_ENCODE_QUEUE, Math.floor((64 * 1024 * 1024) / frameBytes)))
     const queueLow = Math.max(1, Math.floor(queueHigh / 2))
 
-    const plan = await pickCodec(width, height, fps, bitrate, opts.codec)
+    const plan = await pickCodec(width, height, fps, bitrate, opts.codec, opts.forceCodec === true)
 
     const includeAudio = mode === 'av' && !!opts.audio
     const audio = includeAudio ? opts.audio! : null
@@ -161,7 +165,7 @@ export class VideoExporter {
       height,
       bitrate,
       framerate: fps,
-      hardwareAcceleration: 'prefer-hardware', // prefer HW encode; falls back to SW if unavailable
+      hardwareAcceleration: plan.hardwareAcceleration, // prefer HW encode; falls back to SW if unavailable
       // 'realtime' skips the slower rate-distortion optimization passes the
       // encoder otherwise runs in 'quality' mode — ~1.5-2× faster encode for
       // the same bitrate, at a slight quality drop that is imperceptible at
@@ -352,52 +356,54 @@ export class VideoExporter {
   }
 }
 
-// Probes a short list of H.264 profiles in descending quality order. Returns
-// the first one the browser will actually hardware-encode at the given size.
+// Probes codec candidates that satisfy the H.264 level limits for this exact
+// frame size + frame rate (lowest sufficient level first), preferring hardware
+// acceleration and then falling back to software (`no-preference`). Returns
+// the first one the browser will actually encode.
 async function pickCodec(
   width: number,
   height: number,
   fps: number,
   bitrate: number,
   codecPreference: 'h264' | 'h265' = 'h264',
+  force = false,
 ): Promise<CodecPlan> {
-  // HEVC/H.265 candidates (better compression, requires GPU support)
-  const hevcCandidates: CodecPlan[] = [
-    { codecString: 'hev1.1.6.L93.B0', muxerCodec: 'hevc', label: 'H.265 Main 10 (4K)' },
-    { codecString: 'hev1.1.6.L63.B0', muxerCodec: 'hevc', label: 'H.265 Main 10 (1080p)' },
-    { codecString: 'hvc1.1.6.L93.B0', muxerCodec: 'hevc', label: 'H.265 Main 10 (4K) alt' },
-  ]
+  // 「无视风险，继续原清晰度导出不降级」：跳过浏览器探测，按目标尺寸选最高档并允许软/硬编码兜底，
+  // 真正编码失败时由 encoder.configure / error 回调把错误交给导出流程。
+  if (force) {
+    const forced = forcedCodecFor(width, height, fps, codecPreference)
+    return {
+      codecString: forced.codecString,
+      muxerCodec: forced.muxerCodec,
+      label: forced.label,
+      hardwareAcceleration: 'no-preference',
+    }
+  }
 
-  // H.264/AVC candidates (broad compatibility)
-  const h264Candidates: CodecPlan[] = [
-    // Highest level first so the browser's first accept gives us the broadest
-    // frame-size + MB/s budget. 5.2 is required for 4K@60 (4K@30 fits in 5.1);
-    // 5.1 covers 4K@30 and 2K@60; 5.0 covers 2K@30 and 1080p@60.
-    { codecString: 'avc1.640034', muxerCodec: 'avc', label: 'H.264 High 5.2 (4K@60)' },
-    { codecString: 'avc1.640033', muxerCodec: 'avc', label: 'H.264 High 5.1 (4K@30)' },
-    { codecString: 'avc1.640032', muxerCodec: 'avc', label: 'H.264 High 5.0 (2K)' },
-    { codecString: 'avc1.640028', muxerCodec: 'avc', label: 'H.264 High 4.0' },
-    { codecString: 'avc1.4D001F', muxerCodec: 'avc', label: 'H.264 Main 3.1' },
-    { codecString: 'avc1.42E01F', muxerCodec: 'avc', label: 'H.264 Baseline 3.1' },
-  ]
-
-  // Select candidates based on preference
-  const candidates = codecPreference === 'h265' 
-    ? [...hevcCandidates, ...h264Candidates]  // Try HEVC first, fallback to H.264
-    : h264Candidates
-
-  // Try hardware-accelerated encoding first for speed, then fall back to software.
-  for (const accel of ['prefer-hardware'] as const) {
+  const candidates = codecCandidatesFor(width, height, fps, codecPreference)
+  // Try hardware-accelerated encoding first for speed, then allow software.
+  for (const accel of ['prefer-hardware', 'no-preference'] as const) {
     for (const c of candidates) {
-      const res = await VideoEncoder.isConfigSupported({
-        codec: c.codecString,
-        width,
-        height,
-        bitrate,
-        framerate: fps,
-        hardwareAcceleration: accel,
-      })
-      if (res.supported) return c
+      try {
+        const res = await VideoEncoder.isConfigSupported({
+          codec: c.codecString,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          hardwareAcceleration: accel,
+        })
+        if (res.supported) {
+          return {
+            codecString: c.codecString,
+            muxerCodec: c.muxerCodec,
+            label: c.label,
+            hardwareAcceleration: accel,
+          }
+        }
+      } catch {
+        // Unsupported codec string on this browser — try the next candidate.
+      }
     }
   }
 

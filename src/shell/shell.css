@@ -1201,6 +1201,54 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
   min-width: 48px;
 }
 
+/* 播控顶部三分类按钮：与第五页工具面板 .sp-objtabs/.sp-objtab 同一视觉语言 */
+.sh-playback-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 10px 4px;
+}
+.sh-playback-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--sh-border);
+  border-radius: 6px;
+  background: var(--sh-surface);
+  color: var(--sh-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sh-playback-tab:hover {
+  background: var(--sh-surface-2);
+}
+.sh-playback-tab--on,
+.sh-playback-tab--on:hover {
+  border-color: var(--sh-accent);
+  background: var(--sh-accent-soft);
+  color: var(--sh-accent-on-soft);
+  font-weight: 650;
+}
+.sh-playback-panels {
+  padding-top: 2px;
+}
+.sh-playback-panel[hidden] {
+  display: none !important;
+}
+.sh-playback-panel--mixer {
+  min-height: 168px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.sh-playback-empty {
+  color: var(--sh-muted);
+  font-size: 13px;
+  letter-spacing: 0.12em;
+}
+
 /* 下拉顶部的显式拖出入口：与现有六点拖走共用 dock 形态。 */
 .sh-dd-float {
   display: flex;
@@ -2780,6 +2828,113 @@ html[data-effective-layout='rail'] .sh-next__drop {
 .sh-tracks__dd-item.is-cur {
   color: var(--sh-accent);
   font-weight: 650;
+}
+.sh-tracks__dd-item.is-remote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--sh-muted);
+}
+.sh-tracks__dd-item.is-remote.is-cur {
+  color: var(--sh-accent);
+}
+.sh-tracks__dd-tag {
+  flex: none;
+  font-size: 11px;
+  color: var(--sh-accent);
+}
+
+/* 音色加载进度与失败重试：在音色按钮正下方就地展示，不打乱行内其他控件 */
+.sh-tracks__soundwrap {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  flex: 0 1 128px;
+  min-width: 76px;
+  max-width: 128px;
+}
+.sh-tracks__soundwrap > .sh-tracks__sound {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: none;
+  min-height: 26px;
+}
+.sh-tracks__soundwrap > .sh-tracks__sound-status {
+  flex: none;
+}
+.sh-tracks__sub .sh-tracks__soundwrap {
+  max-width: 108px;
+}
+.sh-tracks__sound.is-loading {
+  border-color: var(--sh-accent);
+}
+.sh-tracks__sound.is-failed {
+  border-color: var(--sh-danger, #d9534f);
+}
+.sh-tracks__sound-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sh-accent);
+  animation: lumi-sound-pulse 1.1s ease-in-out infinite;
+}
+.sh-tracks__sound-dot[hidden] {
+  display: none;
+}
+@keyframes lumi-sound-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+.sh-tracks__sound-status {
+  display: block;
+  width: 100%;
+  padding: 2px 3px 1px;
+  border: 0;
+  background: transparent;
+  color: var(--sh-muted);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1.25;
+  text-align: left;
+  cursor: default;
+}
+.sh-tracks__sound-status[hidden] {
+  display: none !important;
+}
+.sh-tracks__sound-status.is-error {
+  color: var(--sh-danger, #d9534f);
+}
+.sh-tracks__sound-status.is-clickable {
+  cursor: pointer;
+}
+.sh-tracks__sound-status.is-clickable:hover {
+  text-decoration: underline;
+}
+.sh-tracks__sound-status-text {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sh-tracks__sound-bar {
+  display: block;
+  height: 3px;
+  margin-top: 2px;
+  border-radius: 2px;
+  background: var(--sh-border);
+  overflow: hidden;
+}
+.sh-tracks__sound-bar[hidden] {
+  display: none;
+}
+.sh-tracks__sound-bar > i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  background: var(--sh-accent);
+  transition: width 0.16s ease;
 }
 /* 下载完成/失败全局浮层 */
 .sh-toasts {

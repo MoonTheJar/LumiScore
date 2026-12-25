@@ -60,6 +60,18 @@ export const EXPORT_CSS = `
 .ex-cycle--off{opacity:.45;cursor:not-allowed}
 .ex-note{margin-top:8px;padding:9px 11px;border-radius:9px;font-size:11.5px;line-height:1.65;
   color:var(--sh-faint);background:var(--sh-surface-2);border:1px solid var(--sh-border)}
+.ex-note--warn{color:var(--sh-text);border-color:color-mix(in srgb,var(--sh-accent) 45%,var(--sh-border));
+  background:color-mix(in srgb,var(--sh-accent) 9%,var(--sh-surface-2))}
+.ex-degrade{position:absolute;inset:0;z-index:6;display:flex;align-items:center;justify-content:center;padding:16px;
+  background:rgba(0,0,0,.42);backdrop-filter:blur(2px)}
+.ex-degrade__card{width:min(480px,100%);max-height:100%;overflow-y:auto;padding:16px 18px;border-radius:12px;
+  background:var(--sh-surface);border:1px solid var(--sh-border);box-shadow:var(--sh-shadow-2,0 18px 60px rgba(0,0,0,.35));
+  display:flex;flex-direction:column;gap:10px}
+.ex-degrade__title{font-size:14px;font-weight:650;color:var(--sh-text)}
+.ex-degrade__msg{font-size:12.5px;line-height:1.65;color:var(--sh-text)}
+.ex-degrade__reasons{margin:0;padding-left:18px;font-size:12px;line-height:1.65;color:var(--sh-muted)}
+.ex-degrade__warn{font-size:11.5px;line-height:1.6;color:var(--sh-faint)}
+.ex-degrade__btns{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
 .ex-wip{margin-bottom:2px;padding:8px 12px;border-radius:9px;font-size:11.5px;line-height:1.6;
   color:var(--sh-accent);background:color-mix(in srgb,var(--sh-accent) 10%,transparent);
   border:1px solid color-mix(in srgb,var(--sh-accent) 35%,transparent)}

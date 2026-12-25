@@ -1,0 +1,408 @@
+{
+  "schema": "lumiscore.scene-presets",
+  "version": 1,
+  "frozen": true,
+  "id": "moonlit-echo",
+  "name": "月色回响",
+  "nameEn": "Moonlit Echo",
+  "note": "深蓝空间里的细碎微光，适合沉浸播放",
+  "noteEn": "MIDNIGHT",
+  "swatch": [
+    "#08111b",
+    "#294b60",
+    "#9fdbe0"
+  ],
+  "base": {
+    "sceneTheme": "auto",
+    "theme": "auto",
+    "projection": "perspective",
+    "viewRadius": 5,
+    "viewFeather": 1.15,
+    "groundFade": 0.9,
+    "groundWidthAuto": true,
+    "brightGround": 0.12,
+    "glowGround": 0.1,
+    "brightSky": 0,
+    "glowSky": 0,
+    "brightBall": 0.48000000000000004,
+    "glowBall": 0.34240000000000004,
+    "brightLit": 0.3936,
+    "glowLit": 0.232,
+    "bloomStrength": 0.36160000000000003,
+    "bloomRadius": 0.3896,
+    "bloomThreshold": 0.22,
+    "bloomAutoThreshold": true,
+    "selectiveBloom": true,
+    "ballLightIntensity": 0.06,
+    "scoreGlow": 0.035,
+    "rise": 0.014,
+    "ballSize": 0.4,
+    "trailPct": 72,
+    "jumpHeight": 0.34,
+    "trajShape": "parabola",
+    "waterOn": false,
+    "waterAmp": 0.018,
+    "waterSpeed": 0.38,
+    "waterWaveLen": 1.8,
+    "waterColor": 1058101,
+    "trackLine": {
+      "style": "solid",
+      "opacity": 0.2124,
+      "color": 16777215,
+      "followTrack": true
+    },
+    "startLine": {
+      "style": "none",
+      "opacity": 0.24,
+      "color": 13229285
+    },
+    "endLine": {
+      "style": "none",
+      "opacity": 0.24,
+      "color": 13229285
+    },
+    "mat": {
+      "score": {
+        "source": "preset",
+        "preset": "metal",
+        "tex": "",
+        "color": null,
+        "inkColor": 13229285,
+        "texScale": 4
+      },
+      "ground": {
+        "source": "preset",
+        "preset": "paper",
+        "tex": "",
+        "inkColor": 13229285,
+        "texScale": 4
+      },
+      "ball": {
+        "source": "preset",
+        "preset": "metal",
+        "tex": "",
+        "color": null,
+        "inkColor": null,
+        "texScale": 4
+      }
+    },
+    "matTune": {
+      "score": {
+        "rough": 0.22,
+        "metal": 0.82,
+        "trans": 1
+      },
+      "ground": {
+        "rough": 0.86,
+        "metal": 0,
+        "trans": 1
+      },
+      "ball": {
+        "rough": 0.22,
+        "metal": 0.94,
+        "trans": 1
+      }
+    },
+    "lighting": {
+      "ambient": 0.3,
+      "keyColor": 14478591,
+      "keyIntensity": 1.12,
+      "keyAzimuth": 34,
+      "keyElevation": 58,
+      "env": 0.78
+    },
+    "fx": {
+      "flashEnabled": false,
+      "flash": 0.35,
+      "ringEnabled": false,
+      "ring": 0.25,
+      "ringSpread": 2.4,
+      "ringDur": 0.5,
+      "ringWidth": 0.3,
+      "ringSoft": 2,
+      "ringWave": 0,
+      "sparkCount": 8,
+      "sparkEnabled": false,
+      "sparkSpeed": 1,
+      "sparkSize": 0.06
+    },
+    "litEnabled": true,
+    "litFollowBall": true,
+    "litTie": "off",
+    "litSlur": "off",
+    "litFingering": "off",
+    "litChordMark": "off",
+    "litLyric": "off"
+  },
+  "controls": [
+    {
+      "type": "slider",
+      "id": "brightness",
+      "name": "光点亮度",
+      "nameEn": "Brightness",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 56,
+      "bindings": [
+        {
+          "path": "brightBall",
+          "to": [
+            0.2,
+            0.7
+          ]
+        },
+        {
+          "path": "brightLit",
+          "to": [
+            0.164,
+            0.574
+          ],
+          "clamp": [
+            0,
+            0.78
+          ]
+        }
+      ]
+    },
+    {
+      "type": "slider",
+      "id": "glow",
+      "name": "柔和辉光",
+      "nameEn": "Soft glow",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 28,
+      "bindings": [
+        {
+          "path": "glowBall",
+          "to": [
+            0.18,
+            0.76
+          ]
+        },
+        {
+          "path": "glowLit",
+          "to": [
+            0.12,
+            0.52
+          ]
+        },
+        {
+          "path": "bloomStrength",
+          "to": [
+            0.16,
+            0.88
+          ]
+        },
+        {
+          "path": "bloomRadius",
+          "to": [
+            0.3,
+            0.62
+          ]
+        },
+        {
+          "path": "trackLine.opacity",
+          "to": [
+            0.19,
+            0.27
+          ],
+          "clamp": [
+            0,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "type": "slider",
+      "id": "trail",
+      "name": "拖尾长度",
+      "nameEn": "Trail length",
+      "min": 0,
+      "max": 200,
+      "step": 1,
+      "default": 72,
+      "unit": "%",
+      "bindings": [
+        {
+          "path": "trailPct",
+          "to": [
+            0,
+            200
+          ],
+          "clamp": [
+            0,
+            500
+          ]
+        }
+      ]
+    },
+    {
+      "type": "slider",
+      "id": "ballSize",
+      "name": "小球大小",
+      "nameEn": "Ball size",
+      "min": 0.1,
+      "max": 0.8,
+      "step": 0.01,
+      "default": 0.4,
+      "bindings": [
+        {
+          "path": "ballSize",
+          "to": [
+            0.1,
+            0.8
+          ]
+        }
+      ]
+    },
+    {
+      "type": "slider",
+      "id": "roughness",
+      "name": "乐谱粗糙度",
+      "nameEn": "Score roughness",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 50,
+      "bindings": [
+        {
+          "path": "matTune.score.rough",
+          "mode": "ratio",
+          "to": [
+            0.6,
+            1.4
+          ],
+          "clamp": [
+            0,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "type": "slider",
+      "id": "arcHeight",
+      "name": "轨迹弧高",
+      "nameEn": "Arc height",
+      "min": 0.1,
+      "max": 1,
+      "step": 0.01,
+      "default": 0.34,
+      "bindings": [
+        {
+          "path": "jumpHeight",
+          "to": [
+            0.1,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "type": "color",
+      "id": "accent",
+      "name": "场景主色",
+      "nameEn": "Scene accent",
+      "default": {
+        "mode": "theme"
+      },
+      "palette": [
+        {
+          "id": "scene",
+          "name": "午夜蓝调本色",
+          "nameEn": "MIDNIGHT tone",
+          "value": "#102535"
+        },
+        {
+          "id": "canglang",
+          "name": "青瓷",
+          "nameEn": "Celadon",
+          "value": "#4d9b91"
+        },
+        {
+          "id": "zhuqing",
+          "name": "竹青",
+          "nameEn": "Bamboo",
+          "value": "#6daa7b"
+        },
+        {
+          "id": "hupo",
+          "name": "琥珀",
+          "nameEn": "Amber",
+          "value": "#d69a62"
+        },
+        {
+          "id": "zhusha",
+          "name": "朱砂",
+          "nameEn": "Cinnabar",
+          "value": "#c66a68"
+        },
+        {
+          "id": "jinzi",
+          "name": "烟紫",
+          "nameEn": "Violet",
+          "value": "#ad91d1"
+        }
+      ],
+      "allowCustom": true,
+      "allowTheme": true,
+      "bindings": [
+        {
+          "path": "mat.ground.color"
+        },
+        {
+          "path": "lighting.ambientColor"
+        },
+        {
+          "path": "waterColor"
+        }
+      ]
+    },
+    {
+      "type": "toggle",
+      "id": "fx",
+      "name": "撞击特效",
+      "nameEn": "Impact FX",
+      "default": false,
+      "bindings": [
+        {
+          "path": "fx.flashEnabled"
+        },
+        {
+          "path": "fx.ringEnabled"
+        },
+        {
+          "path": "fx.sparkEnabled"
+        }
+      ]
+    },
+    {
+      "type": "toggle",
+      "id": "water",
+      "name": "水面",
+      "nameEn": "Water",
+      "default": false,
+      "bindings": [
+        {
+          "path": "waterOn"
+        }
+      ]
+    },
+    {
+      "type": "toggle",
+      "id": "lit",
+      "name": "音符点亮",
+      "nameEn": "Note lights",
+      "default": true,
+      "bindings": [
+        {
+          "path": "litEnabled"
+        }
+      ]
+    }
+  ]
+}

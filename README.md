@@ -8,7 +8,7 @@ A browser-based workflow for turning scores into interactive 3D scenes: inspect 
 
 ![星跃谱导入页 / LumiScore import page](docs/images/home-dark.png)
 
-[浅色首页截图 / Light homepage screenshot](docs/images/home-light.png) · [第三方许可与署名 / Third-party notices](THIRD_PARTY_NOTICES.md) · [当前版本改动汇总 / Current changes](docs/CHANGES-0.1.9.md) · [0.1.8 改动汇总 / 0.1.8 changes](docs/CHANGES-0.1.8.md)
+[浅色首页截图 / Light homepage screenshot](docs/images/home-light.png) · [第三方许可与署名 / Third-party notices](THIRD_PARTY_NOTICES.md) · [当前版本改动汇总 / Current changes](docs/CHANGES-0.2.0.md) · [0.1.9 改动汇总 / 0.1.9 changes](docs/CHANGES-0.1.9.md) · [0.1.8 改动汇总 / 0.1.8 changes](docs/CHANGES-0.1.8.md)
 
 ## 功能
 
@@ -81,16 +81,19 @@ npm run test:e2e
 - `score.text.json` 是供外部工具或手工恢复使用的文字 sidecar，不是正常导入的主恢复链路。完整视觉编辑状态由 `project.json` 中的 `lumiscore.symbolEdits` 恢复。
 - `measure-core` 与 `score-gate` 校验内核当前随项目提供，计划整理后单独开源；目前没有独立仓库或单独许可证声明。其他自研模块在本项目内随项目源码和构建产物提供。
 
-## 更新日志（0.1.9 当前版）
+## 更新日志（0.2.0 当前版）
 
-- 重做引擎加载链路：统一 WebMscore 三件套文件名与来源顺序（包内 → jsDelivr → Fastly → unpkg），逐文件 HEAD 探测、逐来源降级重试，失败时给出精确到来源与文件的原因；导入管线新增引擎预检，故障即阻断并可一键打开资源管理器换源。
-- 原始演奏 MIDI 逐小节矫正贯通第二、三、五页，播放头、连线端点点亮与 seek 落在同一乐谱位置；自动连线改为逐符头对齐，不再整曲退回第二时间源。
-- 第二页 SVG 导出接入统一工程导出弹窗，新增「文字转轮廓 / 保留文字」两档并清理导出中的编辑类内部标记。
-- 3D 侧重做相机跟随（死区、平滑度、首尾缓动、暂停不跳变），球轨改为直接消费第三页最终边集合；修复中心新增分裂球检测与重建。
-- 第五页优先消费纯 `path` 谱面，字体延后预热，大谱面初始化改为分片让出主线程。
-- 移除主流程不再使用的旧框架与依赖，清理旧官网构建脚本，新增扩展 E2E 与引擎相关回归测试。
+- 完善倚音/装饰音全链路：区分连续装饰步骤、同步骤和弦成员、前/后/夹心倚音及其主音和弦；自动连线、手动连线、AI 数据导入导出和第五页球轨统一规则，修复单倚音断链、复倚音缺边缺端点，并为缺少时间的倚音补充 timemap/结构顺序时间；旧工程首次进入第三页时补齐合法倚音自动边。
+- 重做音色加载与播控：音色切换按最新选择生效（latest-wins），修复鼓轨/拨弦轨选择无效；新增下载百分比、解码进度与失败重试，GM 128 音色分组下拉，L1/L2 缓存与跨页 PCM 共享；播控面板拆分为音色、混音器与播放设置三类。
+- 第五页预设与导出：四个内置场景预设冻结保留（默认仅自定义），预设导入增加原型污染与非法材质校验；视频导出按「设备与性能」档位和真实浏览器编码能力判定，发生降级时弹窗说明原因，并可选择无视风险按原清晰度导出。
+- 稳定性与性能：圆晕按实际并发扩容复用并逐帧收缩平面，修复同刻和弦圆晕碰撞；修复拍号切换与分谱表拍号校验；hash 外壳加载看门狗、跨源 iframe 就绪判断与加载遮罩修复。
+- 版本号统一为 `0.2.0`，补齐回归测试与独立改动清单。
 
-详细改动及原因见 [0.1.9 改动汇总](docs/CHANGES-0.1.9.md)。
+详细改动及原因见 [0.2.0 改动汇总](docs/CHANGES-0.2.0.md)。
+
+## 更新日志（0.1.9 历史版）
+
+0.1.9 包含引擎加载与多源降级、原始 MIDI 逐小节矫正、统一 SVG 导出、3D 相机跟随与球轨、第五页初始化性能等改动。详见 [0.1.9 改动汇总](docs/CHANGES-0.1.9.md)。
 
 ## 更新日志（0.1.8 历史版）
 
@@ -199,16 +202,19 @@ Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an existing Chromium installation. T
 - `score.text.json` is a sidecar for external tools or manual recovery, not the primary import path. Normal visual edits are restored from `lumiscore.symbolEdits` inside `project.json`.
 - The `measure-core` and `score-gate` validation modules are currently bundled with the project and planned for a separate open-source release. No standalone repository or separate license is claimed yet. Other project-developed modules are provided within this repository and its builds.
 
-## 0.1.9 changelog (current)
+## 0.2.0 changelog (current)
 
-- Reworked the engine loading pipeline: unified WebMscore asset names and source order (bundled → jsDelivr → Fastly → unpkg), per-file HEAD probing with per-source fallback, and precise failure reasons naming the source and file; the import pipeline now pre-checks the engine, blocks on failure and can open the resource manager to switch sources.
-- Per-measure correction of raw performance MIDI now spans pages 2, 3 and 5, so the playhead, link endpoint lighting and seeking land on the same score position; automatic linking aligns note heads one by one instead of falling back to a second time source for the whole piece.
-- SVG export from page 2 now uses the unified project export dialog, with a new “convert text to outlines / keep text” choice and cleanup of editing-only internal markers.
-- Reworked 3D camera following (dead zone, smoothness, lead-in/out easing, no jump on pause); ball trajectories consume the final edge set from page 3 directly, and the repair centre gained split-ball detection and rebuild.
-- Page 5 prefers pure-`path` scores, defers font warm-up and builds large scores in slices that yield the main thread.
-- Removed legacy frameworks and dependencies no longer used by the main flow, dropped the old website build scripts, and added extended E2E plus engine regression tests.
+- Completed the grace-note pipeline: sequential ornament steps are distinguished from simultaneous chord members, with explicit ownership of pre-, post- and bridge-grace groups and their main-note chords. Auto-linking, manual linking, AI import/export and page-5 trajectories share the same rules; broken single-grace links and missing compound-grace edges/endpoints are fixed, and grace notes receive timemap or structurally ordered times. Existing projects receive missing valid grace auto-edges on their first visit to page 3.
+- Reworked soundfont loading and playback controls: track sound changes are latest-wins, drum and plucked-string selections are fixed, and download percentage, decode progress and retry are shown. The GM 128 preset list is grouped, L1/L2 and cross-page PCM caches are shared, and playback controls are split into Sound, Mixer and Playback settings.
+- Page-5 presets and export: the four built-in scene presets are frozen but retained (custom only by default), and preset import now validates against prototype pollution and invalid material data. Video export follows the Device & Performance tier and real browser codec capability; when quality is reduced, a dialog explains why and allows exporting at the original quality at the user's own risk.
+- Stability and performance: ring effects scale and reuse slots by real concurrency with per-frame plane shrinking, fixing simultaneous-chord collisions; time-signature changes and per-staff signatures are validated correctly; the hash-shell loading watchdog, cross-origin iframe readiness check and loading overlay are fixed.
+- Unified the version at `0.2.0`, expanded regression coverage and added a standalone change log.
 
-See the [detailed 0.1.9 changes](docs/CHANGES-0.1.9.md) for what changed and why.
+See the [detailed 0.2.0 changes](docs/CHANGES-0.2.0.md) for what changed and why.
+
+## 0.1.9 changelog (historical)
+
+0.1.9 covered the reworked engine loading and mirror fallback, per-measure raw-MIDI correction, unified SVG export, page-5 camera and trajectory changes, and initialisation performance. See the [detailed 0.1.9 changes](docs/CHANGES-0.1.9.md).
 
 ## 0.1.8 changelog (historical)
 

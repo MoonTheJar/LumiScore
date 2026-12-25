@@ -151,4 +151,5 @@ public/icons/moonscore-logo.svg
 /docs/*
 !/docs/CHANGES-0.1.8.md
 !/docs/CHANGES-0.1.9.md
+!/docs/CHANGES-0.2.0.md
 !/docs/images/

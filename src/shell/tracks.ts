@@ -6,18 +6,19 @@
 //   · 二级 = 总轨内的分谱：右手 / 左手 / 和弦 等，折叠挂在总轨下
 //     （单轨总轨不可展开）；
 //   · 每条子项挂「音色」下拉（自动三级兜底 / 本地钢琴采样 / 合成器 /
-//     已下载的 GM 128 在线音色）。下载一律走资源管理，面板不再显示
-//     下载状态点 / 进度 / 重下按钮。二级行不加音色（跟随总轨）。
+//     全部 GM 128 在线音色；未下载的可直接选并自动下载）。
+//     选择后立即持久化并显示加载状态与下载/解码进度；加载失败保留原音色
+//     发声并提供一键重试，不再静默回退后仍假装已生效。二级行不加音色（跟随总轨）。
 // 组行的静音/音量统管组内所有轨；展开后每子轨可单独静音/音量/（3D）点亮颜色。
 // 单轨大类行与子项名支持双击重命名（存音轨偏好，跨页/随工程包）。
 
 import { t, onLocaleChange, getLocale } from './i18n'
 import { bindTip, bindRangeTip } from './tooltip'
-import type { ScorePlayer, MidiTrack, SoundTarget } from '../3dpreview/player'
+import type { ScorePlayer, MidiTrack, SoundTarget, TrackSoundState } from '../3dpreview/player'
 import { INSTRUMENT_NAMES, GM_CHINESE_NAMES, GM_FAMILY_NAMES, type InstrumentId } from '../3dpreview/instruments'
 import { GM_PROGRAM_NAMES } from '../3dpreview/smplr-soundfont'
-import { listDownloaded, subscribe as subscribeRes } from '../shared/resource-manager'
-import { patchTrackPref, readTrackPrefs, type TrackPrefs } from '../shared/track-prefs'
+import { listDownloaded, getState as getResState, subscribe as subscribeRes } from '../shared/resource-manager'
+import { migrateTrackPrefsName, patchTrackPref, readTrackPrefs, type TrackPrefs } from '../shared/track-prefs'
 import { bringToFront } from './layer'
 
 export interface TrackPanelOptions {
@@ -138,14 +139,34 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
   const expandedGroups = readExpanded()
   // 首次构建是否已应用过「含 和弦/指法谱/主谱 的大类自动展开」（只应用一次，之后尊重用户折叠）
   let defaultExpandApplied = false
+  let lastPrefsName = (() => {
+    try { return sessionStorage.getItem('lumiscore.name') || 'score' } catch { return 'score' }
+  })()
   // 音轨偏好快照（自定义名）：每次 refresh 重读，rename 后就地更新
   let prefCache: TrackPrefs = readTrackPrefs(scoreName())
+  // 每条轨的音色按钮局部刷新器：状态变化只更新对应按钮/进度，不重建整面板（避免关掉打开的弹层）
+  const soundUpdaters = new Map<string, () => void>()
+  let boundPlayer: ScorePlayer | null = null
+  let unbindSound: (() => void) | null = null
+
+  function ensurePlayerSubscription(): void {
+    const p = opts.getPlayer()
+    if (p === boundPlayer) return
+    unbindSound?.()
+    unbindSound = null
+    boundPlayer = p
+    if (p) unbindSound = p.onTrackSound((ids) => {
+      for (const id of ids) soundUpdaters.get(id)?.()
+    })
+  }
 
   function scoreName(): string {
     try {
-      return sessionStorage.getItem('lumiscore.name') ?? 'score'
+      const cur = (sessionStorage.getItem('lumiscore.name') ?? '').trim() || 'score'
+      if (cur !== lastPrefsName) lastPrefsName = migrateTrackPrefsName(lastPrefsName, cur)
+      return lastPrefsName
     } catch {
-      return 'score'
+      return lastPrefsName
     }
   }
   function prefName(tr: MidiTrack): string | undefined {
@@ -294,15 +315,42 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
   }
 
   // ── 音色下拉（每条子项独立；单选大类挂大类行） ──
-  /** 当前下拉应显值：由该轨 target 推导 */
+  function soundStateOf(tr: MidiTrack): TrackSoundState | null {
+    return opts.getPlayer()?.getTrackSoundState(tr.id) ?? null
+  }
+
+  /** 当前下拉应显值：显示用户选择的目标（loading 时另有进度提示，未生效时另有失败提示） */
   function selectValueOf(tr: MidiTrack): string {
-    const st = opts.getPlayer()?.getTrackSoundState(tr.id)
-    const tg = st?.target
+    const tg = soundStateOf(tr)?.target
     if (!tg) return ''
     if (tg.kind === 'pianoSample') return '__piano'
     if (tg.kind === 'synth') return '__synth'
     if (tg.kind === 'online') return tg.sfName
     return ''
+  }
+
+  function sourceLabel(src: string): string {
+    if (src === 'online') return t('tracks.source.online')
+    if (src === 'pianoSample') return t('tracks.sound.piano')
+    if (src === 'synth') return t('tracks.sound.synth')
+    return t('tracks.sound.loading')
+  }
+
+  function loadStatusText(st: TrackSoundState): string {
+    const phase = st.phase
+    const ratio = Math.max(0, Math.min(1, st.phaseRatio ?? st.progress ?? 0))
+    if (phase === 'download') {
+      const res = st.target.kind === 'online' ? getResState(st.target.sfName) : undefined
+      if (res?.status === 'queued') return t('tracks.sound.queued')
+      return t('tracks.sound.downloading', { p: Math.round(ratio * 100) })
+    }
+    if (phase === 'decode') {
+      if (st.phaseLoaded && st.phaseTotal && st.phaseTotal > 1) {
+        return t('tracks.sound.decoding', { l: st.phaseLoaded, t: st.phaseTotal })
+      }
+      return t('tracks.sound.loading')
+    }
+    return t('tracks.sound.applying')
   }
 
   function targetOfValue(value: string): SoundTarget {
@@ -332,13 +380,33 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
   })
 
   function buildSoundPick(tr: MidiTrack): { wrap: HTMLElement } {
+    ensurePlayerSubscription()
     const wrap = document.createElement('span')
     wrap.className = 'sh-tracks__soundwrap'
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'sh-tracks__sound'
     btn.dataset.trackId = tr.id
-    bindTip(btn, () => t('tracks.sound'))
+
+    const statusEl = document.createElement('button')
+    statusEl.type = 'button'
+    statusEl.className = 'sh-tracks__sound-status'
+    statusEl.hidden = true
+    const statusText = document.createElement('span')
+    statusText.className = 'sh-tracks__sound-status-text'
+    const statusBar = document.createElement('span')
+    statusBar.className = 'sh-tracks__sound-bar'
+    const statusFill = document.createElement('i')
+    statusBar.append(statusFill)
+    statusEl.append(statusText, statusBar)
+    statusEl.addEventListener('click', (e) => {
+      e.stopPropagation()
+      const st = soundStateOf(tr)
+      if (st?.error && !st.loading) {
+        opts.getPlayer()?.retryTrackSound(tr.id)
+        paint()
+      }
+    })
 
     const curValue = (): string => selectValueOf(tr)
     const labelOf = (v: string): string => {
@@ -351,15 +419,52 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
       if (idx >= 0 && GM_CHINESE_NAMES[idx]) return `${GM_CHINESE_NAMES[idx]} · ${idx + 1}`
       return v
     }
+    bindTip(btn, () => {
+      const st = soundStateOf(tr)
+      if (st?.loading) return `${labelOf(curValue())} · ${loadStatusText(st)}`
+      return t('tracks.sound')
+    })
+    bindTip(statusEl, () => {
+      const st = soundStateOf(tr)
+      if (!st) return ''
+      if (st.error) return `${t('tracks.sound.failedTip')}（${t('tracks.sound.currentIs', { s: sourceLabel(st.source) })}）：${st.error}`
+      return loadStatusText(st)
+    })
     const paint = (): void => {
+      if (soundUpdaters.get(tr.id) !== paint) return
+      const st = soundStateOf(tr)
       btn.textContent = ''
       const sp = document.createElement('span')
       sp.className = 'sh-tracks__sound-label'
       sp.textContent = labelOf(curValue())
+      const dot = document.createElement('span')
+      dot.className = 'sh-tracks__sound-dot'
+      dot.hidden = !st?.loading
       const caret = document.createElement('span')
       caret.className = 'sh-tracks__sound-caret'
       caret.textContent = '▾'
-      btn.append(sp, caret)
+      btn.append(sp, dot, caret)
+      btn.classList.toggle('is-loading', !!st?.loading)
+      btn.classList.toggle('is-failed', !!st?.error && !st?.loading)
+
+      if (st?.loading) {
+        statusEl.hidden = false
+        statusEl.classList.remove('is-error', 'is-clickable')
+        statusEl.tabIndex = -1
+        const ratio = Math.max(0, Math.min(1, st.phaseRatio ?? st.progress ?? 0))
+        statusText.textContent = loadStatusText(st)
+        statusBar.hidden = st.phase === 'download' && ratio <= 0
+        statusFill.style.width = `${Math.round(ratio * 100)}%`
+      } else if (st?.error) {
+        statusEl.hidden = false
+        statusEl.classList.add('is-error', 'is-clickable')
+        statusEl.tabIndex = 0
+        statusText.textContent = t('tracks.sound.notAppliedRetry')
+        statusBar.hidden = true
+      } else {
+        statusEl.hidden = true
+        statusEl.classList.remove('is-error', 'is-clickable')
+      }
     }
 
     const close = (): void => {
@@ -379,7 +484,19 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
         const b = document.createElement('button')
         b.type = 'button'
         b.className = 'sh-tracks__dd-item' + (v === cur ? ' is-cur' : '')
-        b.textContent = label
+        const needsDownload = !!v && v !== '__piano' && v !== '__synth' && v !== '__more' && !downloaded.has(v)
+        if (needsDownload) {
+          b.classList.add('is-remote')
+          b.title = t('tracks.sound.autoDownloadHint')
+          const nm = document.createElement('span')
+          nm.textContent = label
+          const tag = document.createElement('span')
+          tag.className = 'sh-tracks__dd-tag'
+          tag.textContent = '↓'
+          b.append(nm, tag)
+        } else {
+          b.textContent = label
+        }
         b.addEventListener('click', (e) => {
           e.stopPropagation()
           if (v === '__more') {
@@ -408,10 +525,8 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
         for (let k = 0; k < 8; k++) {
           const idx = fam * 8 + k
           const id = GM_PROGRAM_NAMES[idx] ?? `__${idx}`
-          if (!downloaded.has(id) && id !== cur) continue
           items.push(mkItem(id, `${GM_CHINESE_NAMES[idx] ?? id} · ${idx + 1}`))
         }
-        if (!items.length) continue
         dd.append(mkGrp(gmFamilyLabel(fam)), ...items)
       }
       // 固定的「下载更多音色」入口（不再是浏览器原生 select 弹层，跨浏览器样式一致）
@@ -457,8 +572,9 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
       if (openDd?.btn === btn) close()
       else open()
     })
+    soundUpdaters.set(tr.id, paint)
     paint()
-    wrap.append(btn)
+    wrap.append(btn, statusEl)
     return { wrap }
   }
 
@@ -558,7 +674,9 @@ export function createTrackPanel(opts: TrackPanelOptions): TrackPanelHandle {
   }
 
   function refresh(): void {
+    ensurePlayerSubscription()
     const tracks = trackList()
+    soundUpdaters.clear()
     prefCache = readTrackPrefs(scoreName())
     // 重建面板时收起开着的自绘下拉（按钮已被重建）
     if (openDd) {

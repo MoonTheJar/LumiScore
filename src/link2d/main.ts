@@ -51,6 +51,11 @@ import {
   saveAutoPolicy,
   pairEq,
   DEFAULT_AUTO_POLICY,
+  isAllowedSameOnsetEdge,
+  isBlockedSameOnsetEdge,
+  isLinkableHead,
+  migrateLegacyGraceEdges,
+  normalizeGraceTimes,
   type AutoPolicy,
   type AutoScope,
   type AutoSucc,
@@ -178,6 +183,8 @@ interface PathData {
   /** noteId → 锚点 id：显式记录哪个头/尾接哪个锚点。缺失表示该头/尾漏接。 */
   startLinks?: Record<string, string>
   endLinks?: Record<string, string>
+  /** 0.2.0 之前被同拍位规则漏掉的倚音边是否已做过一次性迁移。 */
+  graceEdgesMigrated?: boolean
   /** 用户明确暂不处理的半连接音（noteId）；仅作可选抑制，不影响 unlit 的确认语义。 */
   missingDismissed?: string[]
   /** 旧存档的 nearestAnchor 显式连接是否已在完整谱面铺开后迁移完成。 */
@@ -817,15 +824,16 @@ function buildTimeAndTracks(xml: string): void {
   // 单事件源：与第五页共用 midiAlign 的逐头对齐结果。装饰音、tie、多余 MIDI
   // 事件或转换差异只会留下个别未命中符头，不能因此整曲退回第二时间源。
   const midiEvs = parseMidiEvents(sessionStorage.getItem('lumiscore.midi'))
-  const sounding = heads.filter(
-    (h) => !h.rest && !h.tieCont && !h.grace && h.midi !== null && !!h.noteId,
-  )
+  const sounding = heads.filter((h) => isLinkableHead(h) && !h.grace)
   if (midiEvs.length) {
     for (const [id, time] of alignHeadsToEvents(sounding, midiEvs)) headTime.set(id, time)
   }
   const missingHeads = sounding.filter((h) => !headTime.has(h.noteId))
-  // 仅给 MIDI 未命中的单个符头兜底；全部命中时不必生成第二时间源。
-  if (missingHeads.length || !midiEvs.length) {
+  const needsGraceTime = heads.some((h) => h.grace && isLinkableHead(h) && !headTime.has(h.noteId))
+  // 普通主音仍以 MIDI 为唯一权威；timemap 只补未命中的单个符头和倚音。
+  // 不能因为主音全部命中就整表跳过：标准 MIDI 常省略/合并装饰音，倚音会因此
+  // 没有时间证据，端点扫描阶段整簇消失。已有 MIDI 时间的 id 不会被覆盖。
+  if (missingHeads.length || needsGraceTime || !midiEvs.length) {
     for (const row of tk!.renderToTimemap()) {
       if (row.on && row.tstamp !== undefined) {
         for (const id of row.on) if (!headTime.has(id)) headTime.set(id, row.tstamp / 1000)
@@ -834,6 +842,9 @@ function buildTimeAndTracks(xml: string): void {
   }
   if (midiEvs.length && missingHeads.length)
     console.warn(`[连线页] ${missingHeads.length} 个符头未命中 MIDI，仅这些符头使用时间映射兜底`)
+  const normalizedTimes = normalizeGraceTimes(heads, headTime)
+  headTime.clear()
+  for (const [id, time] of normalizedTimes) headTime.set(id, time)
   const times = heads.filter((h) => !h.rest && !h.tieCont && headTime.has(h.noteId)).map((h) => headTime.get(h.noteId)!)
   musicDur = times.length ? Math.max(...times) : 0
 
@@ -929,7 +940,7 @@ function scanMountedEndpoints(): void {
   // 首屏计算时间基本都耗在这儿。
   const ep: Endpoint[] = endpoints.slice()
   heads.forEach((h, i) => {
-    if (h.rest || h.tieCont || !h.noteId) return
+    if (!isLinkableHead(h)) return
     if (epById.has(h.noteId)) return // 已经量过，坐标不会变
     const g = svg!.querySelector<SVGGElement>(`g.note#${CSS.escape(h.noteId)}`)
     if (!g) return // 小节尚未挂载
@@ -1020,8 +1031,9 @@ function runAuto(policy: AutoPolicy): void {
   for (const e of graph.edges) {
     const a = heads[e.from], b = heads[e.to]
     if (!a || !b) continue
-    // ① 首尾同刻边刷掉（同刻端点之间不连线；同刻簇在播放层按时间聚簇，不需要边）
-    if (Math.abs(a.onset - b.onset) < 1e-6 && a.measure === b.measure) continue
+    // ① 普通同刻边仍是和弦/多声部同时发声，必须刷掉；只有具备明确
+    //    graceGroup/graceOrder/graceMainId 依据的倚音步骤才允许共用拍位。
+    if (isBlockedSameOnsetEdge(a, b)) continue
     // ② 自动连线不允许跨轨道：两端归属不同键直接丢弃（测试项目 voice 边界即此约束）
     const ka = trackKeyOf(a), kb = trackKeyOf(b)
     if (ka !== kb) continue
@@ -1029,6 +1041,19 @@ function runAuto(policy: AutoPolicy): void {
     const arr = graphBuckets.get(ka) ?? []
     arr.push(pair)
     graphBuckets.set(ka, arr)
+  }
+  const pendingGraceMigration = store.paths.some((p) => p.graceEdgesMigrated !== true)
+  if (pendingGraceMigration) {
+    // 旧工程的 auto 已持久化，直接改算法不会自动写回。每个路径只在首次载入
+    // 补一次新图中的倚音边，其他自动边、手动边和锚点保持原样；removed 仍
+    // 生效。完成标记随工程保存：AI/项目导入给出的显式结果不会在下次进入时
+    // 被当成“旧缺边”再次补回。新建路径也带标记，不做额外二次迁移。
+    invalidateEdgeCache()
+    const changed = migrateLegacyGraceEdges(store.paths, graphBuckets, heads, store.removed)
+    // 此处发生在首次挂载前，persist() 的 dirtyWatch 尚未开启；若不立即
+    // 落盘，刷新/AI replace 后仍会重复迁移。无实际补边也要保存完成标记。
+    try { sessionStorage.setItem(LINKS_KEY, JSON.stringify(store)) } catch { /* noop */ }
+    if (changed) invalidateEdgeCache()
   }
 }
 
@@ -1045,6 +1070,7 @@ function makePath(key: string, colorIdx: number): PathData {
     anchorModeStart: 'focus', anchorModeEnd: 'focus',
     anchorsManual: false, anchorsManualStart: false, anchorsManualEnd: false,
     linksMigrated: true,
+    graceEdgesMigrated: true,
   }
 }
 
@@ -1244,7 +1270,10 @@ function validate(): Validation {
       const ea = epById.get(a), eb = epById.get(b)
       if (!ea || !eb) continue
       used.add(a); used.add(b)
-      if (eb.time <= ea.time + 1e-6) {
+      const graceSameOnset = ea.head.measure === eb.head.measure
+        && Math.abs(ea.head.onset - eb.head.onset) < 1e-6
+        && isAllowedSameOnsetEdge(ea.head, eb.head)
+      if (eb.time <= ea.time + 1e-6 && !graceSameOnset) {
         v.backward.add(`${pth.id}|${a}|${b}`)
         v.badNodes.add(a); v.badNodes.add(b)
       }
@@ -1312,7 +1341,12 @@ function finalCheck(): string[] {
     if (!es.length) { problems.push(t('l3.problem.empty', { tag })); continue }
     for (const { pair } of es) {
       const ea = epById.get(pair[0]), eb = epById.get(pair[1])
-      if (!ea || !eb || eb.time <= ea.time + 1e-6) { problems.push(t('l3.problem.backward', { tag })); break }
+      const graceSameOnset = ea && eb && ea.head.measure === eb.head.measure
+        && Math.abs(ea.head.onset - eb.head.onset) < 1e-6
+        && isAllowedSameOnsetEdge(ea.head, eb.head)
+      if (!ea || !eb || (eb.time <= ea.time + 1e-6 && !graceSameOnset)) {
+        problems.push(t('l3.problem.backward', { tag })); break
+      }
     }
   }
   return [...new Set(problems)]
@@ -2017,7 +2051,14 @@ function exportLinkAiMarkdown(): void {
         time: e?.time ?? headTime.get(h.noteId) ?? null,
         x: e?.x ?? null,
         y: e?.y ?? null,
-        endpoint: !!h.noteId && !h.rest && !h.tieCont && !h.grace && h.midi !== null,
+        endpoint: isLinkableHead(h),
+        chord: h.chord,
+        chordRootId: h.chordRootId,
+        grace: h.grace,
+        graceRole: h.graceRole,
+        graceMainId: h.graceMainId,
+        graceOrder: h.graceOrder,
+        graceGroup: h.graceGroup,
       }
     }),
     paths: store.paths.map((p) => ({
@@ -2065,6 +2106,8 @@ function aiPathToStore(p: LinkAiPath, previous: PathData | undefined, index: num
     anchorsManualStart: previous?.anchorsManualStart ?? false,
     anchorsManualEnd: previous?.anchorsManualEnd ?? false,
     linksMigrated: true,
+    // AI 返回的 auto/manual 是用户已确认的完整结果，不能再执行旧档补边。
+    graceEdgesMigrated: true,
   }
   if (p.name !== undefined) next.name = p.name
   if (p.anchors?.start) {
@@ -2099,11 +2142,22 @@ async function receiveLinkAiText(text: string): Promise<void> {
     return
   }
   const xml = sessionStorage.getItem('lumiscore.xml') ?? ''
-  const connectableHeads = heads.filter((h) => !!h.noteId && !h.rest && !h.tieCont && !h.grace && h.midi !== null)
+  const connectableHeads = heads.filter(isLinkableHead)
   const noteIds = new Set(connectableHeads.map((h) => h.noteId))
   const positions = new Map(connectableHeads.map((h) => [h.noteId, {
+    noteId: h.noteId,
+    part: h.part,
     measure: h.measure,
+    staff: h.staff,
+    voice: h.voice,
     onset: h.onset,
+    chord: h.chord,
+    chordRootId: h.chordRootId,
+    grace: h.grace,
+    graceRole: h.graceRole,
+    graceMainId: h.graceMainId,
+    graceOrder: h.graceOrder,
+    graceGroup: h.graceGroup,
     endpoint: true,
   }]))
   const result = validateLinkAiPatch(parsed.data, {
@@ -2481,7 +2535,7 @@ function addPath(): void {
     missingDismissed: [], anchorMode: 'focus',
     anchorModeStart: 'focus', anchorModeEnd: 'focus',
     anchorsManual: true, anchorsManualStart: true, anchorsManualEnd: true,
-    linksMigrated: true,
+    linksMigrated: true, graceEdgesMigrated: true,
   }
   store.paths.push(p)
   store.selected = p.id
@@ -3171,12 +3225,18 @@ function addManualEdge(p: PathData, idA: string, idB: string): void {
   if (idA === idB) return
   const a = epById.get(idA), b = epById.get(idB)
   if (!a || !b) return
-  if (Math.abs(a.time - b.time) < 1e-6) {
+  const graceForward = a.head.measure === b.head.measure
+    && Math.abs(a.head.onset - b.head.onset) < 1e-6
+    && isAllowedSameOnsetEdge(a.head, b.head)
+  if (Math.abs(a.time - b.time) < 1e-6 && !graceForward) {
     hintEl.textContent = t('l3.sameTimeBlocked')
     return
   }
-  const from = a.time <= b.time ? idA : idB
-  const to = a.time <= b.time ? idB : idA
+  // 同一拍位的合法倚音步骤以结构顺序定向；其余仍按实际时间定向。
+  const aFirst = a.time < b.time - 1e-6
+    || (Math.abs(a.time - b.time) <= 1e-6 && graceForward)
+  const from = aFirst ? idA : idB
+  const to = aFirst ? idB : idA
   const pair: Pair = [from, to]
   const exists = allPairs().some((x) => x.path.id === p.id && pairEq(x.pair[0], x.pair[1], pair[0], pair[1]))
   if (!exists) p.manual.push(pair)

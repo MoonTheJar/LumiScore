@@ -3,6 +3,8 @@
 // 单个 JSON 数据块。返回时允许 AI 加解释或包多个代码块，解析器只认带
 // lumiscore-link-ai 标记的 JSON；裸 JSON 也接受。先校验，再由页面确认覆盖。
 
+import { isForwardStructuralEdge, type HeadStructure } from './auto-links'
+
 export const LINK_AI_FORMAT = 'lumiscore-link-ai'
 export const LINK_AI_VERSION = 1
 
@@ -20,8 +22,15 @@ export interface LinkAiHead {
   time: number | null
   x: number | null
   y: number | null
-  /** 当前是否有资格作为连线端点（非休止/非 tie 延续/非装饰音） */
+  /** 当前是否有资格作为连线端点（非休止/非 tie 延续；倚音是独立端点） */
   endpoint: boolean
+  chord: boolean
+  chordRootId: string | null
+  grace: boolean
+  graceRole: 'PRE' | 'POST' | 'BRIDGE' | 'UNKNOWN' | null
+  graceMainId: string | null
+  graceOrder: number
+  graceGroup: string | null
 }
 
 export interface LinkAiAnchor {
@@ -135,9 +144,7 @@ export function parseLinkAiText(text: string): ParsedLinkAi {
   throw new Error(`没有找到可解析的 paths 数据：${errors[0] ?? '未知错误'}`)
 }
 
-export interface LinkAiHeadPosition {
-  measure: number
-  onset: number
+export interface LinkAiHeadPosition extends HeadStructure {
   endpoint: boolean
 }
 
@@ -160,8 +167,7 @@ function parsePair(
     const ha = positions.get(a)
     const hb = positions.get(b)
     if (ha && hb) {
-      const forward = ha.measure < hb.measure
-        || (ha.measure === hb.measure && hb.onset > ha.onset + 1e-6)
+      const forward = isForwardStructuralEdge(ha, hb)
       if (!forward) throw new Error(`${pathId} 的 ${where} 存在倒流或同刻边：${a} → ${b}`)
     }
   }
@@ -279,10 +285,10 @@ export function linkAiMarkdown(data: LinkAiData, xml?: string): string {
 ## 给 AI 的修改规范
 
 1. 只使用 \`heads[].id\` 中真实存在的音符 ID，禁止编造、改写或重新编号。
-2. 每条音符连线是 \`[fromNoteId, toNoteId]\`；\`from\` 必须早于 \`to\`，不能自环，也不要连接同一时刻的音。
-3. \`auto\` 与 \`manual\` 都表示最终要保留的音符连线；无法判断来源时统一写入 \`manual\`。
+2. 每条音符连线是 \`[fromNoteId, toNoteId]\`；\`from\` 必须早于 \`to\`，不能自环。普通同刻和弦音不要互连；倚音可按 \`graceGroup/graceOrder/graceMainId\` 连接相邻装饰步骤及其主音，同一步骤的和弦式倚音成员之间仍不要互连。
+3. \`auto\` 与 \`manual\` 都表示最终要保留的音符连线；无法判断来源时统一写入 \`manual\`。倚音的 \`endpoint=true\`，不要因为 \`onset\` 相同就删除其步骤边。
 4. 一条路径通常对应一个 MIDI 轨/声部。不要为了“每音一路”随意拆分路径，除非用户明确要求。
-5. \`heads\` 已包含 measure/onset/midi/trackKey/time/x/y；优先参考 \`trackKey\`、时间和音高，不要仅凭数组顺序猜测。
+5. \`heads\` 已包含 measure/onset/midi/trackKey/time/x/y 及倚音结构；优先参考 \`trackKey\`、时间、装饰步骤和音高，不要仅凭数组顺序猜测。
 6. 首尾锚点通常不需要修改：省略 \`anchors\` 时，导入会保留现有锚点并按新边重算自动侧。只有明确知道自己在做什么时才返回 \`anchors.start/end\`。
 7. 返回时请原样保留 \`format\`、\`version\`、\`score.fingerprint\`，并把**完整 JSON** 放在一个 \`\`\`json 代码块中。可以在代码块外写简短说明。
 8. 默认 \`mode: "replace"\`：返回的 paths 会替换当前全部路径。若只想补充/修改部分路径，设 \`mode: "merge"\`，未列出的路径保留。

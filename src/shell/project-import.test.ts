@@ -50,6 +50,15 @@ describe('project import application', () => {
     expect(sessionStorage.getItem('lumiscore.links')).toBe('{"v":5,"paths":[]}')
   })
 
+  it('treats links restored from a project ZIP as an explicit finished result', () => {
+    const item = inspection()
+    item.core.linksRaw = '{"v":5,"paths":[{"id":"p1","auto":[],"manual":[]}]}'
+    applyInspectedProject(item)
+    const links = JSON.parse(sessionStorage.getItem('lumiscore.links')!)
+    expect(links.paths[0].graceEdgesMigrated).toBe(true)
+    expect(links.paths[0].auto).toEqual([])
+  })
+
   it('does not mutate storage when validation has blocking errors', () => {
     const bad = inspection()
     bad.errors.push('SHA-256 校验失败')
