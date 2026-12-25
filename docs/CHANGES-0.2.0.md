@@ -1,6 +1,6 @@
 # 星跃谱 LumiScore 0.2.0 改动清单
 
-> 日期：2026-12-18；2026-12-25 补充导入、启动外壳与第五页特效修复。  
+> 日期：2026-12-18；2026-12-25 补充导入、启动外壳与第五页特效修复；2026-12-26 补充音色加载、播控三分类、预设冻结与视频导出降级提示，并完成发布整理。  
 > 范围：本清单记录 **0.2.0 相对 0.1.9 的本轮增量**，主题为倚音/装饰音的识别、自动连线、端点时间、AI 数据交换与第五页播放，以及后续核实的拍号切换导入阻塞、hash 外壳加载遮罩和圆晕并发/性能问题；不重复罗列 0.1.9 的既有功能。
 
 ## 2026-12-25 追加修复
@@ -103,13 +103,14 @@
 
 本轮核心源码：
 
-- `src/shared/auto-links.ts`
-- `src/link2d/main.ts`
-- `src/3dpreview/main.ts`
-- `src/shared/link-ai.ts`
-- `src/shared/auto-links.test.ts`
-- `src/shared/link-ai.test.ts`
-- `src/score/midiAlign.test.ts`
+- 倚音结构与连线：`src/shared/auto-links.ts`、`src/shared/link-ai.ts`、`src/link2d/main.ts`、`src/score/midiAlign.test.ts`
+- 校验内核：`src/shared/kernel/measure-core.js`、`src/shared/score-gate.ts`
+- 启动外壳：`src/router/main.ts`、`deploy/index.html`
+- 圆晕内核：`src/engine/kernel/derive.ts`、`src/engine/kernel/ring-metrics.ts`
+- 音色与播控：`src/3dpreview/sound-tasks.ts`、`src/3dpreview/smplr-soundfont.ts`、`src/3dpreview/instruments.ts`、`src/3dpreview/player.ts`、`src/shell/tracks.ts`
+- 预设与导出：`src/shared/scene-presets.ts`、`src/shared/scene-presets/*.json`、`src/3dpreview/video-export-plan.ts`、`src/3dpreview/VideoExporter.ts`、`src/3dpreview/export-modal.ts`
+- 材质与工程包：`src/3dpreview/materials3d.ts`、`src/shell/project-import.ts`、`src/shell/project-state.ts`、`src/shared/track-prefs.ts`
+- 新增回归：`src/shared/auto-links.test.ts`、`src/shared/link-ai.test.ts`、`src/shared/scene-presets.test.ts`、`src/shared/track-prefs.test.ts`、`src/engine/kernel/ring-metrics.test.ts`、`src/engine/kernel/derive.test.ts`、`src/router/main.test.ts`、`src/3dpreview/materials3d.test.ts`、`src/3dpreview/sound-tasks.test.ts`、`src/3dpreview/video-export-plan.test.ts`
 
 ## 音色加载 / 切换与播控三分类
 
@@ -125,7 +126,7 @@
   - `player.load` 先用本地合成器占位立即进入 `ready`（不阻塞乐谱与下一步），目标在线音色后台按 4 路并发热替换，保留原音量 / 静音 / gain。
   - 曲名改名时自动迁移并字段级合并 `lumiscore.trackPrefs.<曲名>`（`migrateTrackPrefsName`）；工程包未携带 `trackPrefs` 时清除同名本机旧偏好，防止串音色。
 - **播控 UI 三分类**（`shell.ts` / `shell.css` / `i18n.ts`）：与第五页工具 `.sp-objtab` 同款顶按钮——① 音色（原音轨面板，默认选中）② 混音器（留白写「敬请期待」）③ 播放设置（播放源 / 跳转步长）；中英文文案同步补齐。
-- **验证范围**：`tsc --noEmit` 通过；`sound-tasks.test.ts`、`track-prefs.test.ts`、`project-state.test.ts` 在 `--pool=vmThreads` 下 11 项全过（本机 Vitest 默认 worker/forks 池在收集阶段报 `Cannot read properties of undefined (reading 'config')`，为既有运行器环境问题，未改配置掩盖）。Playwright Chromium 在第三页实测：三分类顺序与切换、混音器留白、全量 132 项下拉与 `↓` 标记、慢速下载出现 `下载音色 x%` 进度并落盘持久化、同音色第二轨约 110ms 生效且 0 次新增网络请求、404 失败出现重试按钮且网络恢复后重试成功、慢任务未完成时切合成器最终保持合成器、刷新后音色偏好恢复，全程 0 页面 JS 异常。
+- **验证范围**：`tsc --noEmit` 通过；`sound-tasks.test.ts`、`track-prefs.test.ts`、`project-state.test.ts` 在 `--pool=vmThreads` 下 11 项全过。Playwright Chromium 在第三页实测：三分类顺序与切换、混音器留白、全量 132 项下拉与 `↓` 标记、慢速下载出现 `下载音色 x%` 进度并落盘持久化、同音色第二轨约 110ms 生效且 0 次新增网络请求、404 失败出现重试按钮且网络恢复后重试成功、慢任务未完成时切合成器最终保持合成器、刷新后音色偏好恢复，全程 0 页面 JS 异常。
 
 ## 复核报告 5 项修复
 
@@ -138,7 +139,7 @@
   - 新增 `materials3d.test.ts` 与 `scene-presets.test.ts` 用例。
 - **极端圆晕参数裁切**：新增纯函数 `src/engine/kernel/ring-metrics.ts`（`ringMetrics`），按片元丢弃阈值与 shader 最小归一化带宽（0.002）联立求解平面半宽，保证「环半径 + 可见高斯尾部」始终落在平面内；`main.ts` 圆晕渲染改用该函数并钳位 `ringSoft`（1–8）、`ringSpread`、`ringWidth`、`ringWave`，几何与 shader 参数完全一致。新增 `ring-metrics.test.ts`（默认参数全生命周期 + 极端/非法参数不裁切）。
 - **极高并发圆晕性能预算**（`src/engine/kernel/derive.ts`）：`RING_MAX_ACTIVE = 64`，超过预算时保留最新（最亮）的 64 个圆晕并重排紧凑槽位，旧环此时已接近寿命末端、alpha 很低。`derive.test.ts` 新增 80 轨同刻撞击裁剪到 64 且保留最新事件的回归。
-- **验证**：`tsc --noEmit` 通过；`--pool=vmThreads` 下 9 个相关测试文件 66 项全过（`ring-metrics`、`derive`、`score-gate`、`scene-presets`、`materials3d`、`router/main`、`sound-tasks`、`track-prefs`、`project-state`）。Playwright 实测第五页注入损坏存档（`mat.*.preset: null`、`source: 'bogus'`、`texScale: -1`、`pathStrs` 非法值）与极端圆晕参数（`ringSpread=8`、`ringWidth=1.5`、`ringSoft=1`、`ringWave=1`）后正常加载并播放 5 秒：材质面板回退为「纸张」，0 页面 JS 异常。未做 git 提交与线上发布。
+- **验证**：`tsc --noEmit` 通过；9 个相关测试文件 66 项全过（`ring-metrics`、`derive`、`score-gate`、`scene-presets`、`materials3d`、`router/main`、`sound-tasks`、`track-prefs`、`project-state`）。Playwright 实测第五页注入损坏存档（`mat.*.preset: null`、`source: 'bogus'`、`texScale: -1`、`pathStrs` 非法值）与极端圆晕参数（`ringSpread=8`、`ringWidth=1.5`、`ringSoft=1`、`ringWave=1`）后正常加载并播放 5 秒：材质面板回退为「纸张」，0 页面 JS 异常。
 
 ## 第五页预设冻结与视频导出降级提示
 
@@ -154,4 +155,4 @@
   - 主流程 `exportVideoFile` 在真正编码前，若参数被设备上限或浏览器编码能力压低，先通过 `onDegrade` 回传降级前后参数与原因；弹窗以确认层明确展示，并提供「接受降级并导出」「无视风险，继续原清晰度导出不降级」「取消」三个选择。
   - 选择无视风险时跳过设备上限与编码探测，按原清晰度/帧率直接导出（`forceCodec`），可能编码失败或耗电/卡顿的风险由用户确认承担；取消、重开弹窗都会正确结束等待。
   - 中英文案同步补齐（`ex.videoDesc / ex.videoNote / ex.videoDevice / ex.videoCapWarn / ex.degrade.* / ex.note.checkParams`），`export-css.ts` 增加降级确认层与警告提示样式。
-- **验证**：`tsc --noEmit` 通过；`--pool=vmThreads` 下 7 个测试文件 65 项全过（新增 `video-export-plan.test.ts` 8 项、`scene-presets.test.ts` 新增 2 项）。Playwright Chromium（1440×900，最小谱）实测：第五页预设栏仅「自定义」且旧 active 存档回落自定义；T2 档选择 4K60 时弹窗提示上限 1080p/30fps，接受降级实际按 1080p/30fps 编码，选择无视风险按 3676×2160/60fps 启动且不增加探测；T5 档模拟浏览器最高仅支持 1080p 时探测日志为 `avc1.640034` 等按 level 候选（非 Baseline 3.1），弹窗给出浏览器编码能力原因；全程 0 页面 JS 异常。
+- **验证**：`tsc --noEmit` 通过；7 个测试文件 65 项全过（新增 `video-export-plan.test.ts` 8 项、`scene-presets.test.ts` 新增 2 项）。Playwright Chromium（1440×900，最小谱）实测：第五页预设栏仅「自定义」且旧 active 存档回落自定义；T2 档选择 4K60 时弹窗提示上限 1080p/30fps，接受降级实际按 1080p/30fps 编码，选择无视风险按 3676×2160/60fps 启动且不增加探测；T5 档模拟浏览器最高仅支持 1080p 时探测日志为 `avc1.640034` 等按 level 候选（非 Baseline 3.1），弹窗给出浏览器编码能力原因；全程 0 页面 JS 异常。

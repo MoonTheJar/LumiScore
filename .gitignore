@@ -147,7 +147,7 @@ public/samples/*.mid
 public/icons/moonscore-logo.svg
 /icons/
 
-# 开发文档目录：只保留 CHANGES-0.1.8.md 与 README 引用的 images/
+# 开发文档目录：只保留 README 引用的 changelog 与 images/
 /docs/*
 !/docs/CHANGES-0.1.8.md
 !/docs/CHANGES-0.1.9.md
