@@ -15,6 +15,10 @@ import webmscoreMemNamePlugin from './vite-plugin-webmscore-mem'
 const STEPS = ['import', '2dpreview', 'link2d', '3dconfig', '3dpreview', 'bench'] as const
 const MIRROR = '.lumiscore-entry'
 
+// 平台官方 Toy SDK：反馈入口的站内跳转（toy.navigate）依赖 window.toy。
+// 由 B站自家 CDN 提供，属站内资源（非站外跳转链接），平台要求站内跳转统一走它。
+const TOY_SDK_SRC = '//s1.hdslb.com/bfs/seed/toy/app/sdk/toy-sdk.js'
+
 // 给每个入口注入固定 <base>：宿主（托管平台）可能吐 /pages/import 这种不带尾斜杠
 // 也不补 index.html 的 URL，document.baseURI 会把最后一段当文件名丢掉，基准少算
 // 一级 → 所有相对引用（assets chunk / webmscore / icons）多上一级全部 404，页面
@@ -33,7 +37,10 @@ const injectBase = (): Plugin => ({
       //（preconnect + 非阻塞 stylesheet）在静态包内移除，本地 NotoSC 子集兜底。
       return html
         .replace(/^.*fonts\.zeoseven\.com.*$(\r?\n)?/gm, '')
-        .replace(/<head(\s[^>]*)?>/i, (m) => `${m}\n    <base href="${base}">`)
+        .replace(
+          /<head(\s[^>]*)?>/i,
+          (m) => `${m}\n    <base href="${base}">\n    <script src="${TOY_SDK_SRC}"></script>`,
+        )
     },
   },
 })

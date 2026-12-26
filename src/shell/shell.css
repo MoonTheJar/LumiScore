@@ -1127,6 +1127,66 @@ dialog.sh-modal::backdrop { background: rgba(10, 14, 22, 0.45); }
   color: var(--sh-faint);
   line-height: 1.5;
 }
+
+/* 反馈：下拉内再展开二选一（GitHub Issues / B站站内） */
+.sh-fb {
+  display: flex;
+  flex-direction: column;
+}
+.sh-fb__toggle {
+  justify-content: space-between;
+}
+.sh-fb__toggle[aria-expanded='true'] {
+  background: var(--sh-surface-2);
+}
+.sh-fb__caret {
+  margin-left: auto;
+  font-size: 9px;
+  opacity: 0.75;
+  transition: transform var(--sh-dur) var(--sh-ease);
+}
+.sh-fb__toggle[aria-expanded='true'] .sh-fb__caret {
+  transform: rotate(180deg);
+}
+.sh-fb__menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 2px 8px;
+  margin: 2px 0 2px 6px;
+  border-left: 1px solid var(--sh-border);
+}
+.sh-fb__menu[hidden] {
+  display: none;
+}
+.sh-fb__opt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--sh-r-sm);
+  background: transparent;
+  color: var(--sh-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.sh-fb__opt:hover {
+  background: var(--sh-surface-2);
+}
+.sh-fb__opt-title {
+  font-weight: 550;
+}
+.sh-fb__url {
+  font-size: 11px;
+  color: var(--sh-faint);
+  white-space: normal;
+  word-break: break-all;
+  line-height: 1.4;
+}
 /* 音源两行三列：种类 / 状态 */
 .sh-dd-audio {
   display: grid;

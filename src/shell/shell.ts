@@ -90,13 +90,20 @@ initLandscapeChrome()
 initUiMode()
 
 // 平台静态包（vite.lumiscore.config.ts 构建）审核不允许包内出现站外跳转链接：
-// 包内只保留文字说明，不渲染任何可点击的外链入口；网页版 / 桌面版不受影响。
+// 包内不渲染任何可点击的外链入口，但按 GPL 要求以明文保留开源地址与致谢地址；
+// 网页版 / 桌面版仍是可点击链接。
 const TOY_PACKAGE = import.meta.env.VITE_LUMISCORE_TOY === '1'
-// 反馈入口：B站动态
-const FEEDBACK_URL = TOY_PACKAGE ? '' : 'https://b23.tv/uG8sv2m'
-// 开源仓库
-const GITHUB_URL = TOY_PACKAGE ? '' : 'https://github.com/MoonTheJar/LumiScore'
 const APP_VERSION = 'v0.2.0'
+// 开源仓库：指向与当前发布版本一一对应的 tag 源码（GPL 对应源码）
+const REPO_URL = 'https://github.com/MoonTheJar/LumiScore'
+const GITHUB_URL = `${REPO_URL}/tree/${APP_VERSION}`
+const NOTICES_URL = `${REPO_URL}/blob/${APP_VERSION}/THIRD_PARTY_NOTICES.md`
+// 反馈入口二选一：GitHub Issues（站外，明文+复制）与 B站图文（站内，toy.navigate）
+const FEEDBACK_GH_URL = `${REPO_URL}/issues`
+// 仅网页版/桌面版使用；平台静态包在构建期折空，避免包内出现站外短链字符串
+const FEEDBACK_BILI_URL = TOY_PACKAGE ? '' : 'https://b23.tv/uG8sv2m'
+// b23.tv/uG8sv2m → https://www.bilibili.com/opus/1263373464927993863（19 位纯数字，符合 navigate opus 规则）
+const BILI_FEEDBACK_OPUS_ID = '1263373464927993863'
 
 export type ShellStep = 1 | 2 | 3 | 4 | 5
 
@@ -848,7 +855,7 @@ function aboutHtml(): string {
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.author')}</span><span>${it.author}</span></div>
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.license')}</span><span>${it.license}</span></div>
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.usage')}</span><span>${isEn ? it.useEn : it.use}</span></div>
-          ${it.url && !TOY_PACKAGE ? `<div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.home')}</span><a href="${it.url}" target="_blank" rel="noopener">${it.url}</a></div>` : ''}`
+          ${it.url ? `<div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.home')}</span>${TOY_PACKAGE ? `<span>${it.url}</span>` : `<a href="${it.url}" target="_blank" rel="noopener">${it.url}</a>`}</div>` : ''}`
         return `<details class="sh-oss__item${internal ? ' sh-oss__item--internal' : ''}">
           <summary><span class="sh-oss__name">${it.name}</span><em>${lic}</em><i class="sh-oss__chev">▸</i></summary>
           <div class="sh-oss__detail">${detail}</div>
@@ -866,6 +873,7 @@ function aboutHtml(): string {
         <span class="sh-about-gh__text">
           <strong>${t('about.github.label')}</strong>
           <em>${t('about.github.desc')}</em>
+          <em class="sh-about-gh__url">${GITHUB_URL}</em>
         </span>
       </span>` : `<a class="sh-about-gh__link" href="${GITHUB_URL}" target="_blank" rel="noopener" aria-label="${t('settings.github.aria')}">
         <span class="sh-about-gh__icon">${icons.github(18)}</span>
@@ -878,7 +886,7 @@ function aboutHtml(): string {
     <p>${t('about.privacy')}</p>
     <h3 data-i18n="about.legal"></h3>
     <p>${t('about.legal.note')}</p>
-    ${TOY_PACKAGE ? `<p>${t('about.notices.link')}</p>` : `<p><a href="https://github.com/MoonTheJar/LumiScore/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener">${t('about.notices.link')}</a></p>`}
+    ${TOY_PACKAGE ? `<p>${t('about.notices.link')}<br><span>${NOTICES_URL}</span></p>` : `<p><a href="${NOTICES_URL}" target="_blank" rel="noopener">${t('about.notices.link')}</a></p>`}
     ${groups}
     <p style="margin-top:12px;font-size:12px">${t('about.copyright')} · ${APP_VERSION}</p>
   `
@@ -1860,18 +1868,60 @@ export function mountShell(opts: ShellOptions): ShellHandle {
     aboutRow.append(aboutBtn, ghCircle)
     setDrop.append(helpItem, aboutRow)
 
-    // 反馈与建议（测试）：非强制登录，新开 B站私信页（平台静态包内不提供站外跳转）
-    if (!TOY_PACKAGE) {
-      setDrop.append(el('div', 'sh-dd-sep'))
-      const fbItem = el('button', 'sh-dd-item')
-      fbItem.type = 'button'
-      fbItem.textContent = t('settings.feedback')
-      fbItem.addEventListener('click', () => {
-        window.open(FEEDBACK_URL, '_blank', 'noopener')
+    // 反馈与建议：点开二选一 —— GitHub（Issues）优先，B站站内跳转兜底。
+    // 平台静态包（TOY_PACKAGE）禁止站外跳转：GitHub 入口改为「明文地址 + 点击复制」，
+    // B站入口走官方 SDK 的 toy.navigate（站内跳转，仅需用户手势，不要求登录态）。
+    setDrop.append(el('div', 'sh-dd-sep'))
+    const fbWrap = el('div', 'sh-fb')
+    const fbToggle = el('button', 'sh-dd-item sh-fb__toggle')
+    fbToggle.type = 'button'
+    fbToggle.setAttribute('aria-expanded', 'false')
+    fbToggle.textContent = t('settings.feedback')
+    fbToggle.append(el('span', 'sh-fb__caret', '▾'))
+    const fbMenu = el('div', 'sh-fb__menu')
+    fbMenu.hidden = true
+    fbToggle.addEventListener('click', () => {
+      const open = fbMenu.hidden
+      fbMenu.hidden = !open
+      fbToggle.setAttribute('aria-expanded', String(open))
+    })
+
+    const ghOpt = el('button', 'sh-fb__opt')
+    ghOpt.type = 'button'
+    ghOpt.append(el('span', 'sh-fb__opt-title', t('feedback.gh')))
+    ghOpt.append(el('span', 'sh-fb__url', FEEDBACK_GH_URL))
+    ghOpt.addEventListener('click', () => {
+      if (TOY_PACKAGE) {
+        // 站外跳转会被审核拦截：明文给出地址并一键复制，供玩家自行在浏览器打开
+        void copyText(FEEDBACK_GH_URL).then((ok) => {
+          showToast(ok ? t('feedback.gh.copied') : `${t('feedback.gh')}：${FEEDBACK_GH_URL}`, ok ? 'ok' : 'err')
+        })
+        return
+      }
+      window.open(FEEDBACK_GH_URL, '_blank', 'noopener')
+    })
+
+    const biliOpt = el('button', 'sh-fb__opt')
+    biliOpt.type = 'button'
+    biliOpt.append(el('span', 'sh-fb__opt-title', t('feedback.bili')))
+    biliOpt.addEventListener('click', () => {
+      if (!TOY_PACKAGE) {
+        window.open(FEEDBACK_BILI_URL, '_blank', 'noopener')
+        return
+      }
+      const toy = (window as unknown as { toy?: { navigate?: (r: { type: string; id: string }) => Promise<void> } }).toy
+      if (!toy?.navigate) {
+        showToast(t('feedback.bili.failed'), 'err')
+        return
+      }
+      void Promise.resolve(toy.navigate({ type: 'opus', id: BILI_FEEDBACK_OPUS_ID })).catch(() => {
+        showToast(t('feedback.bili.failed'), 'err')
       })
-      bindTip(fbItem, () => t('settings.feedback.desc'))
-      setDrop.append(fbItem)
-    }
+    })
+
+    fbMenu.append(ghOpt, biliOpt)
+    fbWrap.append(fbToggle, fbMenu)
+    setDrop.append(fbWrap)
 
     // 版本号（页脚式注记）
     setDrop.append(el('div', 'sh-dd-sep'))
