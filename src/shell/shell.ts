@@ -89,10 +89,13 @@ initDevicePolicy()
 initLandscapeChrome()
 initUiMode()
 
+// 平台静态包（vite.lumiscore.config.ts 构建）审核不允许包内出现站外跳转链接：
+// 包内只保留文字说明，不渲染任何可点击的外链入口；网页版 / 桌面版不受影响。
+const TOY_PACKAGE = import.meta.env.VITE_LUMISCORE_TOY === '1'
 // 反馈入口：B站动态
-const FEEDBACK_URL = 'https://b23.tv/uG8sv2m'
+const FEEDBACK_URL = TOY_PACKAGE ? '' : 'https://b23.tv/uG8sv2m'
 // 开源仓库
-const GITHUB_URL = 'https://github.com/MoonTheJar/LumiScore'
+const GITHUB_URL = TOY_PACKAGE ? '' : 'https://github.com/MoonTheJar/LumiScore'
 const APP_VERSION = 'v0.2.0'
 
 export type ShellStep = 1 | 2 | 3 | 4 | 5
@@ -845,7 +848,7 @@ function aboutHtml(): string {
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.author')}</span><span>${it.author}</span></div>
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.license')}</span><span>${it.license}</span></div>
           <div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.usage')}</span><span>${isEn ? it.useEn : it.use}</span></div>
-          ${it.url ? `<div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.home')}</span><a href="${it.url}" target="_blank" rel="noopener">${it.url}</a></div>` : ''}`
+          ${it.url && !TOY_PACKAGE ? `<div class="sh-oss__row"><span class="sh-oss__k">${t('about.oss.home')}</span><a href="${it.url}" target="_blank" rel="noopener">${it.url}</a></div>` : ''}`
         return `<details class="sh-oss__item${internal ? ' sh-oss__item--internal' : ''}">
           <summary><span class="sh-oss__name">${it.name}</span><em>${lic}</em><i class="sh-oss__chev">▸</i></summary>
           <div class="sh-oss__detail">${detail}</div>
@@ -858,18 +861,24 @@ function aboutHtml(): string {
     <p style="margin:12px 0 0">${t('about.tagline')}</p>
     <p>${t('about.intro')}</p>
     <div class="sh-about-gh">
-      <a class="sh-about-gh__link" href="${GITHUB_URL}" target="_blank" rel="noopener" aria-label="${t('settings.github.aria')}">
+      ${TOY_PACKAGE ? `<span class="sh-about-gh__link" aria-label="${t('settings.github.aria')}">
         <span class="sh-about-gh__icon">${icons.github(18)}</span>
         <span class="sh-about-gh__text">
           <strong>${t('about.github.label')}</strong>
           <em>${t('about.github.desc')}</em>
         </span>
-      </a>
+      </span>` : `<a class="sh-about-gh__link" href="${GITHUB_URL}" target="_blank" rel="noopener" aria-label="${t('settings.github.aria')}">
+        <span class="sh-about-gh__icon">${icons.github(18)}</span>
+        <span class="sh-about-gh__text">
+          <strong>${t('about.github.label')}</strong>
+          <em>${t('about.github.desc')}</em>
+        </span>
+      </a>`}
     </div>
     <p>${t('about.privacy')}</p>
     <h3 data-i18n="about.legal"></h3>
     <p>${t('about.legal.note')}</p>
-    <p><a href="https://github.com/MoonTheJar/LumiScore/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener">${t('about.notices.link')}</a></p>
+    ${TOY_PACKAGE ? `<p>${t('about.notices.link')}</p>` : `<p><a href="https://github.com/MoonTheJar/LumiScore/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener">${t('about.notices.link')}</a></p>`}
     ${groups}
     <p style="margin-top:12px;font-size:12px">${t('about.copyright')} · ${APP_VERSION}</p>
   `
@@ -1835,26 +1844,34 @@ export function mountShell(opts: ShellOptions): ShellHandle {
       closeDropdowns()
       openAbout()
     })
-    const ghCircle = el('a', 'sh-gh-circle')
-    ghCircle.href = GITHUB_URL
-    ghCircle.target = '_blank'
-    ghCircle.rel = 'noopener'
+    let ghCircle: HTMLElement
+    if (TOY_PACKAGE) {
+      ghCircle = el('span', 'sh-gh-circle')
+    } else {
+      const a = el('a', 'sh-gh-circle')
+      a.href = GITHUB_URL
+      a.target = '_blank'
+      a.rel = 'noopener'
+      ghCircle = a
+    }
     ghCircle.setAttribute('aria-label', t('settings.github.aria'))
     ghCircle.title = t('settings.github.aria')
     ghCircle.innerHTML = icons.github(14)
     aboutRow.append(aboutBtn, ghCircle)
     setDrop.append(helpItem, aboutRow)
 
-    // 反馈与建议（测试）：非强制登录，新开 B站私信页
-    setDrop.append(el('div', 'sh-dd-sep'))
-    const fbItem = el('button', 'sh-dd-item')
-    fbItem.type = 'button'
-    fbItem.textContent = t('settings.feedback')
-    fbItem.addEventListener('click', () => {
-      window.open(FEEDBACK_URL, '_blank', 'noopener')
-    })
-    bindTip(fbItem, () => t('settings.feedback.desc'))
-    setDrop.append(fbItem)
+    // 反馈与建议（测试）：非强制登录，新开 B站私信页（平台静态包内不提供站外跳转）
+    if (!TOY_PACKAGE) {
+      setDrop.append(el('div', 'sh-dd-sep'))
+      const fbItem = el('button', 'sh-dd-item')
+      fbItem.type = 'button'
+      fbItem.textContent = t('settings.feedback')
+      fbItem.addEventListener('click', () => {
+        window.open(FEEDBACK_URL, '_blank', 'noopener')
+      })
+      bindTip(fbItem, () => t('settings.feedback.desc'))
+      setDrop.append(fbItem)
+    }
 
     // 版本号（页脚式注记）
     setDrop.append(el('div', 'sh-dd-sep'))

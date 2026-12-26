@@ -29,7 +29,11 @@ const injectBase = (): Plugin => ({
       if (/<base\s/i.test(html)) return html
       const isPage = /[\\/]pages[\\/][^\\/]+[\\/]index\.html$/.test(ctx.filename ?? '')
       const base = isPage ? '../../' : './'
-      return html.replace(/<head(\s[^>]*)?>/i, (m) => `${m}\n    <base href="${base}">`)
+      // 托管平台审核不允许包内出现站外链接：2dpreview 的 zeoseven 外链字体
+      //（preconnect + 非阻塞 stylesheet）在静态包内移除，本地 NotoSC 子集兜底。
+      return html
+        .replace(/^.*fonts\.zeoseven\.com.*$(\r?\n)?/gm, '')
+        .replace(/<head(\s[^>]*)?>/i, (m) => `${m}\n    <base href="${base}">`)
     },
   },
 })
@@ -101,6 +105,8 @@ const flowMirror = (root: string): Plugin => ({
 export default defineConfig({
   base: './',
   publicDir: 'deploy/public',
+  // 平台静态包标记：外壳据此不渲染站外跳转入口（审核要求「包内不得包含站外跳转链接」）
+  define: { 'import.meta.env.VITE_LUMISCORE_TOY': '"1"' },
   plugins: [injectBase(), flowMirror(process.cwd()), webmscoreMemNamePlugin()],
   build: {
     outDir: 'lumiscore',
